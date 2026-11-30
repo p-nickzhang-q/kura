@@ -205,7 +205,7 @@ function sortState(field: SortField): "none" | "ascending" | "descending" {
   if (sort.value?.field !== field) return "none";
   return sort.value.desc ? "descending" : "ascending";
 }
-const hasFilters = computed(() => Object.keys(filters.value).length > 0);
+const hasFilters = computed(() => Object.keys(filters.value).length > 0 || onlyFavorites.value);
 /** 当前选中的库是不是影视域; 全部库时为 null (按 av 的界面走)。 */
 const currentDomain = computed<"av" | "video" | null>(() => {
   if (selectedId.value === null) return null;
@@ -280,6 +280,9 @@ const llmTest = ref<{ ok: boolean; model: string; endpoint: string; sample: stri
 const translateProgress = ref<{ index: number; total: number; key: string; error?: string } | null>(null);
 const pendingTotal = ref(0);
 const exhaustedTotal = ref(0);
+const favoritesTotal = ref(0);
+/** 只看收藏。布尔而不是塞进 filters: 那张表是「字段 = 值」的字符串。 */
+const onlyFavorites = ref(false);
 const pageCount = computed(() => Math.max(1, Math.ceil(itemTotal.value / pageSize.value)));
 const detail = ref<KuraItem | null>(null);
 const dimension = ref("");
@@ -1674,6 +1677,8 @@ async function refreshItems(): Promise<void> {
       libraryId: selectedId.value ?? undefined,
       // filters 里的值是 string 宽类型, 这里收窄回 IPC 契约上的枚举
       state: filters.value.state as "unscraped" | "scraped" | "exhausted" | undefined,
+      // 收藏是开关不是"字段=值", 所以单独一个 ref 而不是塞进 filters
+      ...(onlyFavorites.value ? { favorite: true } : {}),
       sort: sort.value ? { ...sort.value } : undefined,
       limit: pageSize.value,
       offset: page.value * pageSize.value,
@@ -1685,6 +1690,7 @@ async function refreshItems(): Promise<void> {
     itemTotal.value = result.total;
     pendingTotal.value = result.pending;
     exhaustedTotal.value = result.exhausted;
+    favoritesTotal.value = result.favorites;
 
     // 总数变少 (筛选、刮削后条目合并等) 时, 停在越界的页码上会看到空列表
     if (page.value > pageCount.value - 1) {
@@ -1779,9 +1785,36 @@ async function applySearch(): Promise<void> {
 
 async function clearFilters(): Promise<void> {
   filters.value = {};
+  onlyFavorites.value = false;
   searchDraft.value = "";
   page.value = 0;
   await refreshItems();
+}
+
+/**
+ * 只看收藏。
+ *
+ * 不塞进 filters: 那张表是「字段 = 值」的字符串。收藏是一个开关, 而且它和
+ * 库、筛选是可以叠的 —— 合进去会让 clearFilters、URL 状态、计数口径都变浑。
+ */
+async function toggleFavoritesOnly(): Promise<void> {
+  onlyFavorites.value = !onlyFavorites.value;
+  page.value = 0;
+  await refreshItems();
+}
+
+/**
+ * 点星标。
+ *
+ * 成功后就地改这一条, 不整页重取: 重取会重算三个全表计数 (见 known-issues #1),
+ * 点个星标不该付那个代价。开着「只看收藏」时取消收藏要让行消失, 才重取一页。
+ */
+async function toggleFavorite(item: KuraItem): Promise<void> {
+  const next = !item.favoritedAt;
+  const result = await window.kura.favoriteItem(item.key, next);
+  item.favoritedAt = result.favoritedAt;
+  favoritesTotal.value = Math.max(0, favoritesTotal.value + (next ? 1 : -1));
+  if (onlyFavorites.value && !next) await refreshItems();
 }
 
 
@@ -2908,6 +2941,16 @@ async function testDmm(): Promise<void> {
               >
                 未刮削 {{ pendingTotal }}
               </button>
+              <!-- 收藏是「我自己挑的」, 与刮削状态是两套口径, 所以不放进状态筛选那条尾巴 -->
+              <button
+                type="button"
+                class="chip"
+                :class="{ on: onlyFavorites }"
+                :title="`只看我收藏过的 (共 ${favoritesTotal} 条)`"
+                @click="toggleFavoritesOnly"
+              >
+                ★ 收藏 {{ favoritesTotal }}
+              </button>
               <input
                 v-model="searchDraft"
                 class="search"
@@ -3061,6 +3104,17 @@ async function testDmm(): Promise<void> {
                   <label class="poster-pick" :title="`选中 ${displayTitle(item)}`">
                     <input type="checkbox" :checked="picked.includes(item.key)" @change="toggle(item.key)" />
                   </label>
+                  <!-- 星标常驻: 收藏是“我挑过的”的标记, 靠 hover 才出现等于没有 -->
+                  <button
+                    type="button"
+                    class="poster-fav"
+                    :class="{ on: item.favoritedAt }"
+                    :aria-pressed="Boolean(item.favoritedAt)"
+                    :title="item.favoritedAt ? '取消收藏' : '收藏'"
+                    @click.stop.prevent="toggleFavorite(item)"
+                  >
+                    {{ item.favoritedAt ? "★" : "☆" }}
+                  </button>
                 </article>
               </div>
 
@@ -3102,6 +3156,16 @@ async function testDmm(): Promise<void> {
                       />
                     </td>
                     <td class="num-cell">
+                      <button
+                        type="button"
+                        class="star"
+                        :class="{ on: item.favoritedAt }"
+                        :aria-pressed="Boolean(item.favoritedAt)"
+                        :title="item.favoritedAt ? '取消收藏' : '收藏'"
+                        @click.stop="toggleFavorite(item)"
+                      >
+                        {{ item.favoritedAt ? "★" : "☆" }}
+                      </button>
                       <span class="mono">{{ item.number }}</span>
                       <span v-if="item.contentType" class="type-badge">
                         {{ TYPE_LABEL[item.contentType] ?? item.contentType }}
@@ -6133,6 +6197,58 @@ th .sort:hover {
 
 td.num-cell {
   white-space: nowrap;
+}
+
+/* 星标: 常驻可见但克制 —— 只靠 hover 出现等于没有。
+   未收藏是空心 ☆ 且低对比, 收藏是实心 ★ 用 warn 色, 不用整块背景抢标题的视线。 */
+.star {
+  margin-right: 6px;
+  padding: 0 2px;
+  border: none;
+  background: none;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 160ms var(--ease), transform 160ms var(--ease);
+}
+
+.star:hover {
+  color: var(--text);
+  transform: scale(1.15);
+}
+
+.star.on {
+  color: var(--warn);
+}
+
+/* 海报墙的星标压在右上角: 勾选框在左上角, 两个角各管一件事, 不会点错 */
+.poster-fav {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  background: rgba(15, 17, 21, 0.72);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 160ms var(--ease), border-color 160ms var(--ease);
+}
+
+.poster-fav:hover {
+  color: var(--text);
+  border-color: var(--line-strong);
+}
+
+.poster-fav.on {
+  color: var(--warn);
 }
 
 .num-cell .type-badge {

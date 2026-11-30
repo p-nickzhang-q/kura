@@ -169,6 +169,7 @@ export type { LlmConfig, Translator } from "./llm/translate";
 export type { ItemSort, ItemSortField, ItemView, ScrapeOptions, ScrapePendingOptions, ScrapePendingResult, ScrapeProgress, ScrapeReport, TaskScrapeOptions, TaskScrapeResult } from "./tasks/scrape";
 
 export { detectRetypes, parseFieldList, parseListValue, retypeItem, updateItem } from "./tasks/item";
+export { countFavorites, setFavorite, type FavoriteResult } from "./tasks/favorite";
 export type { RetypeCandidate, UpdateItemOptions } from "./tasks/item";
 
 export {

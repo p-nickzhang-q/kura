@@ -223,6 +223,16 @@ const MIGRATIONS: string[] = [
   create index if not exists media_files_library_number on media_files(library_id, number);
   drop index if exists media_files_library;
   `,
+
+  // v18 — 收藏: 人给条目打的单个标记。
+  //
+  // 不用片单/分组表: 需求是「标一下, 之后能只看这些」, 没有「一个条目进多个片单」的需求。
+  // 放 items 上是纯加法 —— 合并条目、删库、nfo 往返都不用维护第三张表的关系。
+  // 存时间而不是布尔: 以后要「按收藏时间排」时不用再加列。
+  `
+  alter table items add column favorited_at integer;
+  create index if not exists items_favorited on items(favorited_at) where favorited_at is not null;
+  `,
 ];
 
 /**

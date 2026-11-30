@@ -23,7 +23,7 @@ describe("迁移", () => {
     const { db } = await openDb(dbFile);
     try {
       const version = migrate(db);
-      expect(version).toBe(17);
+      expect(version).toBe(18);
 
       const columns = db.all<{ name: string }>("pragma table_info(libraries)").map((row) => row.name);
       expect(columns).toContain("organize_enabled");
@@ -33,10 +33,33 @@ describe("迁移", () => {
       const taskColumns = db.all<{ name: string }>("pragma table_info(tasks)").map((row) => row.name);
       expect(taskColumns).toContain("owner_pid");
       expect(itemColumns).toContain("plot_original");
+      expect(itemColumns).toContain("favorited_at");
 
       db.run("insert into libraries (name, root) values ('主库', '/media')");
       const row = db.get<{ organize_enabled: number }>("select organize_enabled from libraries");
       expect(row?.organize_enabled).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("v18 收藏: 老行是 null, 写进去能拿出来, 且只索引已收藏的", async () => {
+    const { db } = await openDb(dbFile);
+    try {
+      migrate(db);
+      db.run("insert into items (number, content_type, title) values ('SSIS-001', 'censored', '标题')");
+      // 升级前就存在的条目: 没收藏
+      expect(db.get<{ favorited_at: number | null }>("select favorited_at from items")?.favorited_at).toBeNull();
+
+      db.run("update items set favorited_at = 1795000000 where number = 'SSIS-001'");
+      expect(db.get<{ favorited_at: number }>("select favorited_at from items")?.favorited_at).toBe(1795000000);
+
+      // 取消收藏写回 null 而不是 0 —— 0 会被当成“很早以前收藏的”排在前面
+      db.run("update items set favorited_at = null where number = 'SSIS-001'");
+      expect(db.get<{ favorited_at: number | null }>("select favorited_at from items")?.favorited_at).toBeNull();
+
+      const indexes = db.all<{ name: string }>("pragma index_list(items)").map((row) => row.name);
+      expect(indexes).toContain("items_favorited");
     } finally {
       db.close();
     }
@@ -71,7 +94,7 @@ describe("迁移", () => {
       db.run("insert into libraries (name, root) values ('老库', '/old')");
       db.exec("pragma user_version = 3");
 
-      expect(migrate(db)).toBe(17);
+      expect(migrate(db)).toBe(18);
       const row = db.get<{ name: string; organize_enabled: number }>(
         "select name, organize_enabled from libraries",
       );
@@ -97,8 +120,8 @@ describe("迁移", () => {
     const { db } = await openDb(dbFile);
     try {
       migrate(db);
-      expect(migrate(db)).toBe(17);
-      expect(migrate(db)).toBe(17);
+      expect(migrate(db)).toBe(18);
+      expect(migrate(db)).toBe(18);
     } finally {
       db.close();
     }
@@ -168,7 +191,7 @@ describe("迁移", () => {
       db.run("insert into media_files (path, library_id, number, size, mtime_ms) values ('/old/a.mp4', 1, 'SSIS-915', 1, 1)");
       db.exec("pragma user_version = 8");
 
-      expect(migrate(db)).toBe(17);
+      expect(migrate(db)).toBe(18);
 
       // 域列: 老数据全部落在 av 域
       expect(db.get<{ domain: string }>("select domain from libraries")?.domain).toBe("av");

@@ -66,6 +66,8 @@ import {
   todoPlansCached,
   todoRecover,
   countExhausted,
+  countFavorites,
+  setFavorite,
   countPendingTranslation,
   translationStats,
   repairTranslations,
@@ -239,7 +241,8 @@ interface ItemListInput {
   director?: string;
   tag?: string;
   state?: "unscraped" | "scraped" | "exhausted";
-  sort?: { field: "updated" | "number" | "title" | "release" | "studio" | "duration"; desc?: boolean };
+  favorite?: boolean;
+  sort?: { field: "updated" | "number" | "title" | "release" | "studio" | "duration" | "favorited"; desc?: boolean };
 }
 
 /**
@@ -1091,6 +1094,11 @@ function registerIpc(): void {
     mergeItems(mustRuntime(), { from: input.from, into: input.into }),
   );
 
+  // 收藏是单个标记, 不是批量操作 —— 批量要走 exclusive() 锁, 而点一下星标要马上回。
+  handle("item:favorite", (_event, input: { key: string; favorite: boolean }) =>
+    setFavorite(mustRuntime(), input.key, input.favorite === true),
+  );
+
   handle("item:unbind", (_event, input: { key: string }) => {
     const rt = mustRuntime();
     const files = rt.db.all<{ path: string; library_id: number }>(
@@ -1289,6 +1297,7 @@ function registerIpc(): void {
       director: input.director,
       tag: input.tag,
       state: input.state,
+      favorite: input.favorite,
       sort: input.sort,
     };
     const items = listItems(rt, { ...filters, limit: input.limit ?? 100, offset: input.offset ?? 0 });
@@ -1307,6 +1316,8 @@ function registerIpc(): void {
       // 计数与列表同口径: 选了库就只算这个库, 否则"待刮削 N"会把别的库算进来
       pending: countPending(rt, { libraryId: input.libraryId }),
       exhausted: countExhausted(rt, { libraryId: input.libraryId }),
+      // 收藏数不看当前筛选: 侧栏那个入口是"去看收藏", 点进去才套用筛选
+      favorites: countFavorites(rt, { libraryId: input.libraryId }),
     };
   });
 
