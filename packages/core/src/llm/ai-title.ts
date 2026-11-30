@@ -1,7 +1,7 @@
 import { AppError, EXIT } from "../exit";
 import type { HttpClient } from "../net/http";
 import type { Runtime } from "../runtime";
-import { chatEndpoint, openCache, sourceHash, type LlmConfig, type TranslationCache } from "./translate";
+import { chatEndpoint, chatHeaders, openCache, sourceHash, type LlmConfig, type TranslationCache } from "./translate";
 
 /**
  * AI 别名补搜: 让模型给出"这个名字在 TMDB 里可能叫什么"。
@@ -132,7 +132,7 @@ export function createAliasEngine(http: HttpClient, config: LlmConfig, cache: Tr
                   { role: "user", content: buildAliasPrompt(batch) },
                 ],
               },
-              { headers: config.apiKey ? { authorization: `Bearer ${config.apiKey}` } : {} },
+              { headers: chatHeaders(config) },
               (payload) => {
                 const body = payload as { choices?: { message?: { content?: string } }[]; error?: { message?: string } };
                 if (body.error?.message) throw new AppError(`模型返回错误: ${body.error.message}`, EXIT.RETRYABLE);

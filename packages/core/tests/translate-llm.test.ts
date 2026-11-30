@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openRuntime, type Runtime } from "../src/runtime";
 import { HttpClient } from "../src/net/http";
-import { openTranslator } from "../src/llm/translate";
+import { AppError } from "../src/exit";
+import { openTranslator, probeTranslator } from "../src/llm/translate";
 import { countPendingTranslation, pendingTranslationKeys, translatePending, translationStats } from "../src/tasks/translate";
 
 const SAMPLE = [
@@ -14,8 +15,8 @@ const SAMPLE = [
   "夏休みの思い出",
 ];
 
-let mode: "ok" | "unauthorized" | "empty" | "wrong_path" = "ok";
-const requests: { path: string; auth?: string; model?: string }[] = [];
+let mode: "ok" | "unauthorized" | "empty" | "wrong_path" | "bad_request" = "ok";
+const requests: { path: string; auth?: string; model?: string; session?: string }[] = [];
 
 const server = Bun.serve({
   port: 0,
@@ -25,13 +26,25 @@ const server = Bun.serve({
       model?: string;
       messages?: { role: string; content: string }[];
     };
-    requests.push({ path: url.pathname, auth: request.headers.get("authorization") ?? undefined, model: body.model });
+    requests.push({
+      path: url.pathname,
+      auth: request.headers.get("authorization") ?? undefined,
+      model: body.model,
+      session: request.headers.get("x-opencode-session") ?? undefined,
+    });
 
     if (mode === "wrong_path" && url.pathname !== "/v1/chat/completions") {
       return new Response("not found", { status: 404 });
     }
     if (mode === "unauthorized") {
       return Response.json({ error: { message: "Incorrect API key provided" } }, { status: 401 });
+    }
+    if (mode === "bad_request") {
+      // OpenCode Go 的真实回复: 少了 x-opencode-session 就是这个。
+      return Response.json(
+        { type: "error", error: { type: "MissingSessionID", message: "Request is missing x-opencode-session" } },
+        { status: 400 },
+      );
     }
 
     const user = body.messages?.find((message) => message.role === "user")?.content ?? "";
@@ -159,5 +172,41 @@ describe("批量翻译: 走真实 HTTP 链路 (模拟 OpenAI 兼容端点)", () 
     expect(cancelled.cancelled).toBe(true);
     expect(cancelled.count).toBe(0);
     expect(pendingTranslationKeys(rt).length).toBe(20);
+  });
+});
+
+/**
+ * OpenCode Go 的端点少 `x-opencode-session` 就回 400 `MissingSessionID`。
+ *
+ * 这条是真事故: 用户配好 baseUrl / key / model 之后只看到 "模型调用失败: HTTP 400",
+ * 因为上游给的 body 被 catch 丢了, 得手动 curl 才知道差的是个请求头。两件事一起钉住 ——
+ * 头要发出去, 400 的原文要带进错误信息里。
+ */
+describe("模型请求头", () => {
+  test("每个请求都带稳定的 x-opencode-session", async () => {
+    mode = "ok";
+    requests.length = 0;
+    const opened = await translator();
+    const result = await translatePending(rt, { translator: opened, limit: 5 });
+
+    expect(result.translated).toBeGreaterThan(0);
+    expect(requests.length).toBeGreaterThan(0);
+    for (const request of requests) {
+      expect(request.session).toMatch(/^kura-[0-9a-f]+$/);
+    }
+    // 一个进程一个 ID: 上游靠它做路由与 prompt 缓存, 每次变就白费。
+    expect(new Set(requests.map((request) => request.session)).size).toBe(1);
+  });
+
+  test("上游 400 的原文要进错误信息, 不能只剩状态码", async () => {
+    mode = "bad_request";
+    const http = new HttpClient({ minIntervalMs: 0, retries: 0 });
+    const error = await probeTranslator(http, config()).catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(AppError);
+    const message = (error as Error).message;
+    // 只说 "HTTP 400" 的话, 人只能自己去 curl —— 这次就是这么耗掉的。
+    expect(message).toContain("HTTP 400");
+    expect(message).toContain("MissingSessionID");
   });
 });

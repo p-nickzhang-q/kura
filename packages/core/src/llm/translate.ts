@@ -156,9 +156,7 @@ export function createTranslator(http: HttpClient, config: LlmConfig, cache: Tra
               { role: "system", content: prompt },
               { role: "user", content: text },
             ],
-          }, {
-            headers: config.apiKey ? { authorization: `Bearer ${config.apiKey}` } : {},
-          }, (payload) => extractContent(payload));
+          }, { headers: chatHeaders(config) }, (payload) => extractContent(payload));
 
           const cleaned = translated.trim();
           if (!cleaned) return null;
@@ -193,17 +191,46 @@ export async function probeTranslator(http: HttpClient, config: LlmConfig): Prom
         { role: "system", content: prompt },
         { role: "user", content: "テスト用の文章です。" },
       ],
-    }, {
-      headers: config.apiKey ? { authorization: `Bearer ${config.apiKey}` } : {},
-    }, (payload) => extractContent(payload));
+    }, { headers: chatHeaders(config) }, (payload) => extractContent(payload));
     return translated.trim();
   } catch (err) {
     throw new AppError(
-      `模型调用失败: ${err instanceof Error ? err.message : String(err)}`,
+      `模型调用失败: ${err instanceof Error ? err.message : String(err)}${upstreamDetail(err)}`,
       EXIT.NEEDS_INPUT,
       { endpoint: chatEndpoint(config), model: config.model },
     );
   }
+}
+
+/**
+ * OpenCode Go 的端点要求客户端自报一个稳定的会话 ID。
+ *
+ * 实测: 少这个头时 `https://opencode.ai/zen/go/v1/chat/completions` 直接回
+ * 400 `{"type":"MissingSessionID"}` —— 而错误信息里只有 "HTTP 400", 看不出为什么。
+ * (官方文档 /console/go 的 "Where can I use it?" 一节写着: 客户端应当用自己的
+ * user agent 标识自己, 并为每段对话发一个稳定的 `x-opencode-session`。)
+ *
+ * 发给别的 OpenAI 兼容服务是无害的 —— HTTP 明确允许忽略不认识的请求头, 而
+ * 这些服务(DeepSeek、Ollama、各类中转)本来也不检查它。
+ *
+ * 一个进程一个 ID: 我们的"会话"边界就是这一次运行, 同一进程内的请求共享
+ * prompt 缓存对上游路由更友好。
+ */
+const SESSION_ID = `kura-${Math.random().toString(16).slice(2, 14)}`;
+
+export function chatHeaders(config: LlmConfig): Record<string, string> {
+  return {
+    ...(config.apiKey ? { authorization: `Bearer ${config.apiKey}` } : {}),
+    "x-opencode-session": SESSION_ID,
+  };
+}
+
+/** 把上游的响应体塞进错误信息: "HTTP 400" 说不出是哪一步不对。 */
+function upstreamDetail(err: unknown): string {
+  if (!(err instanceof AppError)) return "";
+  const body = err.details?.body;
+  if (typeof body !== "string" || body.trim() === "") return "";
+  return ` — ${body.slice(0, 300)}`;
 }
 
 export function chatEndpoint(config: LlmConfig): string {
