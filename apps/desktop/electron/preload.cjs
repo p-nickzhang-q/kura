@@ -60,6 +60,7 @@ contextBridge.exposeInMainWorld("kura", {
   rebindItem: (key, newKey) => ipcRenderer.invoke("item:rebind", { key, newKey }),
   unbindItem: (key) => ipcRenderer.invoke("item:unbind", { key }),
   mergeItem: (from, into) => ipcRenderer.invoke("item:merge", { from, into }),
+  favoriteItem: (key, favorite) => ipcRenderer.invoke("item:favorite", { key, favorite: favorite === true }),
   scrapeShow: (key) => ipcRenderer.invoke("scrape:show", { key }),
   addLibrary: (domain) => ipcRenderer.invoke("library:add", domain ? { domain } : {}),
   scan: (libraryId, options = {}) => ipcRenderer.invoke("scan:start", { libraryId, force: options.force === true }),

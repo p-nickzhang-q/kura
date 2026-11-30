@@ -528,12 +528,14 @@ export function pendingKeys(
 
 export interface ItemView extends Metadata {
   pinned: string[];
+  /** 收藏时间 (unix 秒); null / undefined = 没收藏。 */
+  favoritedAt?: number | null;
 }
 
 export function getItem(rt: Runtime, key: string): ItemView | null {
   const row = rt.db.get<ItemRow>("select * from items where number = ?", [key]);
   if (!row) return null;
-  return { ...rowToMetadata(row), pinned: pinnedFields(rt.db, key) };
+  return { ...rowToMetadata(row), pinned: pinnedFields(rt.db, key), favoritedAt: row.favorited_at ?? null };
 }
 
 export interface ListItemOptions {
@@ -556,6 +558,8 @@ export interface ListItemOptions {
   series?: string;
   director?: string;
   tag?: string;
+  /** 只看收藏 / 只看没收藏。不给就两边都要。 */
+  favorite?: boolean;
   /** 排序。不给就按更新时间倒序 (最近刮到的在最前)。 */
   sort?: ItemSort;
 }
@@ -565,7 +569,7 @@ export interface ListItemOptions {
  *
  * 字段名会拼进 SQL, 所以只能是这张表里的固定字符串 —— 不接受调用方传列名。
  */
-export type ItemSortField = "updated" | "number" | "title" | "release" | "studio" | "duration";
+export type ItemSortField = "updated" | "number" | "title" | "release" | "studio" | "duration" | "favorited";
 
 export interface ItemSort {
   field: ItemSortField;
@@ -580,6 +584,7 @@ const SORT_COLUMNS: Record<ItemSortField, string> = {
   release: "items.release_date",
   studio: "items.studio",
   duration: "items.duration_min",
+  favorited: "items.favorited_at",
 };
 
 /** 文本列排序时把空值排到最后: 否则"未刮削"的条目会占满第一页。 */
@@ -659,6 +664,11 @@ function itemFilters(options: Omit<ListItemOptions, "limit" | "offset">): { wher
     where.push(`(${pendingWhere("items.")} and items.scrape_attempts >= ${MAX_SCRAPE_ATTEMPTS})`);
   }
 
+  if (options.favorite !== undefined) {
+    // 收藏时间存的是 unix 秒, 取消收藏写回 null —— 所以“收藏”是一个谓词, 不是一个布尔列
+    where.push(options.favorite ? "items.favorited_at is not null" : "items.favorited_at is null");
+  }
+
   if (options.q) {
     const like = `%${options.q}%`;
     where.push(`(
@@ -682,7 +692,11 @@ export function listItems(rt: Runtime, options: ListItemOptions = {}): ItemView[
   const { where, params } = itemFilters(options);
   const sql = `select items.* from items${where.length > 0 ? ` where ${where.join(" and ")}` : ""} ${itemOrderBy(options.sort)} limit ? offset ?`;
   const rows = rt.db.all<ItemRow>(sql, [...params, options.limit ?? 50, options.offset ?? 0]);
-  return rows.map((row) => ({ ...rowToMetadata(row), pinned: parseJson<string[]>(row.pinned) ?? [] }));
+  return rows.map((row) => ({
+    ...rowToMetadata(row),
+    pinned: parseJson<string[]>(row.pinned) ?? [],
+    favoritedAt: row.favorited_at ?? null,
+  }));
 }
 
 /** 分页要显示"第 x/共 N 条", 所以总数得单独算一次。 */

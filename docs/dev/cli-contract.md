@@ -77,6 +77,12 @@ kura organize 主库 --apply --json  # 真的移动
 kura item list --state unscraped --json
 kura item list --sort title --desc --limit 20 --json
 
+# 收藏: 人挑的“之后还看”的片子 (与标签无关, 就是一个标记)
+kura item favorite ABC-123 --json            # 收藏
+kura item favorite ABC-123 --off --json      # 取消
+kura item list --favorite --json             # 只看收藏过的
+kura item list --favorite --sort favorited --desc --json   # 按收藏时间从新到旧
+
 # 内容类型判错了(解析器 bug 留下的历史数据): 先看清单, 再决定要不要改
 kura item retype --detect --json            # 只列, 不动数据
 kura item retype --detect --apply --json    # 真的改
@@ -117,7 +123,8 @@ kura doctor --json
 `--q` 关键词(番号/标题/原名/片商/厂牌/系列/演员/标签/导演)、`--type`、
 `--actor` `--studio` `--label` `--series` `--director` `--tag` `--library`、
 `--state unscraped|scraped|exhausted`(unscraped = 标题为空**或**只被 NFO 种过、从没联网刮过)、
-`--sort number|title|release|studio|duration|updated`(默认 updated)+ `--desc`。
+`--favorite`(只看收藏过的)、
+`--sort number|title|release|studio|duration|favorited|updated`(默认 updated)+ `--desc`。
 排序字段走**白名单**, 未知字段是退出码 2; 文本列的空值永远排最后。
 
 **长时间批量任务**: `scrape --pending` 会逐条把进度写到 **stderr**(`[3/200] ABC-123 ✓ 11 字段`),

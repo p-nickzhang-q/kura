@@ -17,6 +17,7 @@ import {
   cachedPoster,
   cancelTask,
   countExhausted,
+  countFavorites,
   countItems,
   countPending,
   createLibrary,
@@ -77,6 +78,7 @@ import {
   scrapeShows,
   scrapeShowsTask,
   setDirectorySeason,
+  setFavorite,
   setFileEpisode,
   settingsPath,
   syncNfo,
@@ -1185,10 +1187,10 @@ export const COMMANDS: Command[] = [
 
   {
     name: "item",
-    summary: "条目: get <番号> | list [--type] [--actor] | set <番号> --title ... | lock/unlock <番号> 字段,字段 | retype <番号> <类型> | merge <from> --into <to> | prune (清掉没有文件指向的孤儿条目)",
+    summary: "条目: get <番号> | list [--type] [--actor] [--favorite] | set <番号> --title ... | lock/unlock <番号> 字段,字段 | favorite <番号> [--off] | retype <番号> <类型> | merge <from> --into <to> | prune (清掉没有文件指向的孤儿条目)",
     needsDb: true,
     args: [
-      { name: "action", type: "string", description: "get | list | set | lock | unlock | retype | merge | prune", positional: true, required: true },
+      { name: "action", type: "string", description: "get | list | set | lock | unlock | favorite | retype | merge | prune", positional: true, required: true },
       { name: "number", type: "string", description: "番号 (get/set/lock/unlock)", positional: true },
       { name: "fields", type: "string", description: "lock/unlock 的字段, 逗号分隔; retype 时要写的类型", positional: true },
       { name: "type", type: "string", description: "按类型筛选 (list)" },
@@ -1201,7 +1203,9 @@ export const COMMANDS: Command[] = [
       { name: "tag", type: "string", description: "按标签筛选 (list)" },
       { name: "library", type: "string", description: "只看某个媒体库 (list)" },
       { name: "state", type: "string", description: "list: unscraped (还没标题) | scraped | exhausted (刮削失败到上限)" },
-      { name: "sort", type: "string", description: "list: number | title | release | studio | duration | updated (默认 updated)" },
+      { name: "favorite", type: "boolean", description: "list: 只看收藏过的", default: false },
+      { name: "off", type: "boolean", description: "favorite: 取消收藏 (默认是收藏)", default: false },
+      { name: "sort", type: "string", description: "list: number | title | release | studio | duration | favorited | updated (默认 updated)" },
       { name: "desc", type: "boolean", description: "list: 排序方向改为倒序", default: false },
       { name: "detect", type: "boolean", description: "retype: 按当前解析器找出所有可能判错的条目", default: false },
       { name: "apply", type: "boolean", description: "retype --detect: 真的改 (默认只列清单)", default: false },
@@ -1264,6 +1268,9 @@ export const COMMANDS: Command[] = [
           tag: text("tag"),
           libraryId: library?.id,
           state: text("state") as "unscraped" | "scraped" | "exhausted" | undefined,
+          // --favorite 只有两态: 给了就是“只看收藏”, 没给就是不限 —— 没有“只看没收藏”的需求,
+          // 真需要时用 --state 配合手动排, 不必为一个不存在的用法加 --no-favorite。
+          favorite: args.options.favorite === true ? true : undefined,
           sort: (() => {
             const field = text("sort");
             if (!field) return undefined;
@@ -1283,7 +1290,14 @@ export const COMMANDS: Command[] = [
           total: countItems(ctx.rt!, filters),
           pending: countPending(ctx.rt!),
           exhausted: countExhausted(ctx.rt!),
+          favorites: countFavorites(ctx.rt!),
         };
+      }
+
+      if (action === "favorite") {
+        const number = args.positionals.number;
+        if (!number) throw new AppError("用法: item favorite <番号> [--off]", EXIT.USAGE);
+        return { favorite: setFavorite(ctx.rt!, normalizeItemKey(number), args.options.off !== true) };
       }
 
       if (action === "retype") {
@@ -1365,7 +1379,13 @@ export const COMMANDS: Command[] = [
       changes?: { number: string; from: string; to: string; hasTitle: boolean }[];
       merge?: { from: string; into: string; moved: number; removed: boolean };
       prune?: { orphans: string[]; removed: number; applied: boolean };
+      favorite?: { key: string; favoritedAt: number | null };
     }) {
+      if (data.favorite) {
+        return data.favorite.favoritedAt === null
+          ? `${data.favorite.key} 已取消收藏。`
+          : `${data.favorite.key} 已收藏。\n只看收藏的: kura item list --favorite`;
+      }
       if (data.prune) {
         const { orphans, removed, applied } = data.prune;
         if (orphans.length === 0) return "没有无文件指向的条目, 库是干净的。";
@@ -1412,7 +1432,9 @@ export const COMMANDS: Command[] = [
 
       const lines = items.map((item) => {
         const pinned = ((item.pinned as string[] | undefined) ?? []).length > 0 ? "🔒" : "  ";
-        return `${pinned} ${String(item.number).padEnd(13)} ${String(item.contentType).padEnd(10)} ${item.title ?? "(未刮削)"}`;
+        // 收藏用 ★ 顶在番号前: 列表里要能一眼看出哪些是自己挑过的
+        const star = item.favoritedAt ? "★" : " ";
+        return `${pinned}${star} ${String(item.number).padEnd(13)} ${String(item.contentType).padEnd(10)} ${item.title ?? "(未刮削)"}`;
       });
       if (total !== undefined) {
         lines.push(

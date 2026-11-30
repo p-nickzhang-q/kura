@@ -204,6 +204,8 @@ interface KuraItem {
   tags?: string[];
   poster_urls?: string[];
   fieldSources: Record<string, string>;
+  /** 收藏时间 (unix 秒); 没有这个字段 = 没收藏。 */
+  favoritedAt?: number | null;
   pinned: string[];
 }
 
@@ -449,6 +451,8 @@ interface KuraBridge {
    * 同一部片被拆成两个条目(一个 tmdb 身份 + 一个手动加的 local)时的收尾动作。只做电影。
    */
   mergeItem(from: string, into: string): Promise<{ from: string; into: string; moved: number; removed: boolean }>;
+  /** 收藏 / 取消收藏。返回落库后的时间戳 (null = 已取消)。 */
+  favoriteItem(key: string, favorite: boolean): Promise<{ key: string; favoritedAt: number | null }>;
   scrapeShow(key: string): Promise<{ key: string; ok: boolean; fields: string[]; episodes: number; declared: number; bound: number; missing: number; error?: string }>;
   scan(libraryId: number, options?: { force?: boolean }): Promise<KuraScanReport>;
   removeLibrary(libraryId: number): Promise<{ library: KuraLibrary; removedFiles: number; removedItems: number }>;
@@ -496,12 +500,14 @@ interface KuraBridge {
     director?: string;
     tag?: string;
     state?: "unscraped" | "scraped" | "exhausted";
-    sort?: { field: "updated" | "number" | "title" | "release" | "studio" | "duration"; desc?: boolean };
+    favorite?: boolean;
+    sort?: { field: "updated" | "number" | "title" | "release" | "studio" | "duration" | "favorited"; desc?: boolean };
   }): Promise<{
     items: KuraItem[];
     total: number;
     pending: number;
     exhausted: number;
+    favorites: number;
   }>;
   item(number: string): Promise<KuraItem | null>;
   unparsedFiles(params?: { libraryId?: number; limit?: number; offset?: number }): Promise<{

@@ -35,6 +35,8 @@ export interface ItemRow {
   thumb_urls: string | null;
   field_sources: string | null;
   pinned: string | null;
+  /** 收藏时间 (unix 秒); null = 没收藏。老库升级后全为 null。 */
+  favorited_at?: number | null;
 }
 
 export interface MediaFileRow {
