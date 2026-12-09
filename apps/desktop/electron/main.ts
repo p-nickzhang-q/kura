@@ -16,6 +16,7 @@ import {
   reorderLibraries,
   createDmmSource,
   defaultSources,
+  sourceAvailability,
   downloadPoster,
   refillArtworkUrls,
   croppedCoverKey,
@@ -749,7 +750,7 @@ function registerIpc(): void {
       dimensions: DIMENSIONS,
       sources: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings) })
         .list()
-        .map((source) => ({ id: source.id, label: source.label, status: source.status, missing: source.requirements() })),
+        .map((source) => ({ id: source.id, label: source.label, ...sourceAvailability(source) })),
     };
   });
 
@@ -1687,8 +1688,8 @@ function registerIpc(): void {
 
   handle("dmm:test", async (_event, probe?: string) => {
     const source = createDmmSource(createHttp(), resolveDmmEnv(settings));
-    const missing = source.requirements();
-    if (missing.length > 0) return { ok: false, status: "missing-config", missing };
+    const availability = sourceAvailability(source);
+    if (availability.status !== "ready") return { ok: false, ...availability };
 
     const code = (probe || "SSIS-001").toUpperCase();
     try {

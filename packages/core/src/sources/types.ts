@@ -22,6 +22,11 @@ export interface Source {
   fetch(key: ItemKey, ctx: SourceContext): Promise<RawFields | null>;
 }
 
+export function sourceAvailability(source: Source): { status: "ready" | "todo" | "missing-config"; missing: string[] } {
+  const missing = source.requirements();
+  return { status: source.status === "todo" ? "todo" : missing.length > 0 ? "missing-config" : "ready", missing };
+}
+
 export interface Registry {
   list(): Source[];
   get(id: string): Source | undefined;

@@ -8,7 +8,7 @@ import { pruneActors, syncItemActors } from "../db/actors";
 import { normalizeActorName } from "../domain/actors";
 import type { Runtime } from "../runtime";
 import { createTask, runTask, type TaskRow } from "./queue";
-import { PLOT_FALLBACK_SOURCES, routeFor, type Registry, type Source } from "../sources";
+import { PLOT_FALLBACK_SOURCES, routeFor, sourceAvailability, type Registry, type Source } from "../sources";
 import type { Translator } from "../llm/translate";
 
 export interface ScrapeOptions {
@@ -39,7 +39,7 @@ export interface ScrapeReport {
   contentType: string;
   /** 实际参与的来源(按优先级)。 */
   route: string[];
-  /** 路由里声明了但还没实现的来源。 */
+  /** 路由里声明了但未实现或缺配置、未参与请求的来源。 */
   skipped: string[];
   filled: string[];
   empty: string[];
@@ -94,7 +94,7 @@ async function fetchPlotFallback(
   const candidates = PLOT_FALLBACK_SOURCES.map((id) => opts.registry.get(id)).filter(
     (source): source is Source =>
       Boolean(source) &&
-      source!.status === "ready" &&
+      sourceAvailability(source!).status === "ready" &&
       !already.has(source!.id) &&
       // 类型不匹配就不问: 补缺源也只服务它声明支持的类型
       (source!.contentTypes === "all" || source!.contentTypes.includes(opts.key.contentType)),
@@ -132,8 +132,20 @@ function recordFailure(rt: Runtime, key: string, message: string): void {
 async function scrapeOnce(rt: Runtime, opts: ScrapeOptions): Promise<ScrapeReport> {
   const dryRun = opts.dryRun ?? false;
   const declared = routeFor(opts.registry, opts.key.contentType, opts.sources);
-  const usable = declared.filter((source) => source.status === "ready");
-  const skipped = declared.filter((source) => source.status !== "ready").map((source) => source.id);
+  const availability = declared.map((source) => ({ source, ...sourceAvailability(source) }));
+  const usable = availability.filter((entry) => entry.status === "ready").map((entry) => entry.source);
+  const skipped = availability.filter((entry) => entry.status !== "ready").map((entry) => entry.source.id);
+  const missing = availability.filter((entry) => entry.status === "missing-config")
+    .map((entry) => ({ site: entry.source.id, missing: entry.missing }));
+
+  // 默认路由的可选源可跳过; 用户点名的源缺配置时必须明确拒绝, 不能悄悄换源。
+  if (opts.sources && missing.length > 0) {
+    throw new AppError(
+      `指定来源缺少配置: ${missing.map((entry) => `${entry.site}: ${entry.missing.join(", ")}`).join("; ")}`,
+      EXIT.NEEDS_INPUT,
+      { missing, skipped },
+    );
+  }
 
   if (usable.length === 0) {
     // 本地条目(手动加入的 UGC): 没有任何来源能刮到它, 这不是配置问题
@@ -156,9 +168,11 @@ async function scrapeOnce(rt: Runtime, opts: ScrapeOptions): Promise<ScrapeRepor
       );
     }
     throw new AppError(
-      `没有可用来源 (路由: ${declared.map((s) => s.id).join(" → ") || "空"})`,
+      `没有可用来源 (路由: ${declared.map((s) => s.id).join(" → ") || "空"})${
+        missing.length ? `; 缺少配置: ${missing.map((entry) => `${entry.site}: ${entry.missing.join(", ")}`).join("; ")}` : ""
+      }`,
       EXIT.NEEDS_INPUT,
-      { contentType: opts.key.contentType, skipped },
+      { contentType: opts.key.contentType, skipped, missing },
     );
   }
 
@@ -174,6 +188,7 @@ async function scrapeOnce(rt: Runtime, opts: ScrapeOptions): Promise<ScrapeRepor
 
   const records: SourceRecord[] = [];
   const failures: { site: string; error: string; code?: string }[] = [];
+  const notFound: string[] = [];
 
   settled.forEach((result, index) => {
     const site = usable[index]!.id;
@@ -182,23 +197,28 @@ async function scrapeOnce(rt: Runtime, opts: ScrapeOptions): Promise<ScrapeRepor
       failures.push({
         site,
         error: reason instanceof Error ? reason.message : String(reason),
-        code: reason instanceof AppError ? exitCodeName(reason.exitCode) : undefined,
+        code: exitCodeName(reason instanceof AppError ? reason.exitCode : EXIT.INTERNAL),
       });
       return;
     }
     if (result.value) records.push({ site, fields: result.value });
+    else notFound.push(site);
   });
 
   // 一条记录都没拿到时不能落一个空条目: 那会让"缺凭据"看起来像"刮削成功但没字段"。
   if (records.length === 0) {
-    const blocked = failures.find((failure) => failure.code === "NEEDS_INPUT");
-    if (blocked) {
-      throw new AppError(blocked.error, EXIT.NEEDS_INPUT, { source: blocked.site, failures });
-    }
     if (failures.length > 0) {
-      throw new AppError(`所有来源都失败: ${failures.map((failure) => `${failure.site}(${failure.error})`).join("; ")}`, EXIT.RETRYABLE, { failures });
+      const reasons = [
+        ...failures.map((failure) => `${failure.site}(${failure.code}: ${failure.error})`),
+        ...notFound.map((site) => `${site}(NOT_FOUND)`),
+      ];
+      // 还有可重试的来源就不能要求用户只处理登录/凭据, 更不能断言番号不存在。
+      const code = failures.some((failure) => failure.code === "RETRYABLE")
+        ? EXIT.RETRYABLE
+        : failures.some((failure) => failure.code === "NEEDS_INPUT") ? EXIT.NEEDS_INPUT : EXIT.RETRYABLE;
+      throw new AppError(`未取得刮削记录: ${reasons.join("; ")}`, code, { failures, notFound, skipped, missing });
     }
-    throw new AppError(`来源里没有这个番号: ${opts.key.value}`, EXIT.NOT_FOUND, { key: opts.key.value });
+    throw new AppError(`来源里没有这个番号: ${opts.key.value}`, EXIT.NOT_FOUND, { key: opts.key.value, notFound, skipped, missing });
   }
 
   // 简介补缺: javbus / javdb 的详情页**没有简介栏**, 全站都是这个情况。

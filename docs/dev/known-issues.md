@@ -142,7 +142,7 @@ SEARCH m EXISTS USING COVERING INDEX media_files_library_number (library_id=? AN
 3. 加包装时 `replace("ipcMain.handle(", "handle(")` 会把包装自己内部那行也换掉,
    变成自我递归、启动即爆栈。改完要**真的跑一次**,typecheck 不会报这个。
 
-## 4. 刮削失败只显示一条原因, 未配 DMM 时把所有失败都说成「DMM 缺少凭据」 — 未修
+## 4. 刮削失败只显示一条原因, 未配 DMM 时把所有失败都说成「DMM 缺少凭据」 — ✅ 已修 (当前源码)
 
 **来源**:B 站两条评论, 同一天, 两个人撞上同一句话:
 
@@ -150,7 +150,7 @@ SEARCH m EXISTS USING COVERING INDEX media_files_library_number (library_id=? AN
   `刮削 1 条, 失败 1 条 (DMM 缺少凭据: KURA_DMM_API_ID, KURA_DMM_AFFILIATE_ID) 怎么解决`
 - [`BV1FtWo69Eih`](https://www.bilibili.com/video/BV1FtWo69Eih) @BのY:`提示dmm api id  dmm affiliate id`
 
-### 代码上能确认的事实
+### 修前代码上能确认的事实
 
 1. **一条条目只在"所有源都没返回记录"时才判失败**(`scrape.ts` 的 `if (records.length === 0)`)。
 2. 这时错误消息**只取一条**失败:先找 `code === "NEEDS_INPUT"` 的那条, 有就只显示它
@@ -170,20 +170,21 @@ SEARCH m EXISTS USING COVERING INDEX media_files_library_number (library_id=? AN
 
 也就是说: **番号写错 / 站上没有 / 网络不通 / 事出有因的三种情况, 对用户是同一句话**。
 
-### 可选做法
+### 修法
 
-1. **未配置就不参与**: `status` 按 `requirements()` 算, 缺凭据的源直接不进 `usable`
-   (和 `source test` 同一口径)。这样"没配 DMM"根本不是失败。
-2. **列出所有失败**: 抛错时带上每个源的 `site` + `code` + 原因, 别只挑一条。
-   `details.failures` 已经有了, 只是没进消息。
-3. 顺带: 只失败部分源、但拿到了记录时, 这些失败目前也算静默(只在 JSON 里),
-   GUI 是否需要提示"3 个源里 1 个失败"另说 —— 别做成噪音。
+1. `sources/types.ts` 的 `sourceAvailability()` 统一派生实际可用性: 保留 `Source.status` 的已实现含义, 缺凭据对外显示 `missing-config`。刮削、CLI 列表/测试与 GUI 信息/DMM 测试共用。
+2. 默认路由跳过缺配置来源, 报告计入 `skipped`, 不调用 `fetch`、不算请求失败。显式指定的来源缺配置时仍抛 `NEEDS_INPUT`, 列明配置名。
+3. 没拿到记录时, 消息列出所有实际请求的失败原因与错误码, 也列明哪些源查无记录。仅当参与来源全部返回空时才报 `NOT_FOUND`; 混合网络错误与登录阻断时保留 `RETRYABLE`。
+4. 拿到记录则仍成功, 部分来源的失败保留在报告里, 不增加 GUI 弹窗噪音。
 
 ### 验收
 
-- ⬜ 没配 DMM 时刮一个不存在的番号, 报错说的是"来源里没有这个番号", 不是缺凭据
-- ⬜ 网络不通时报错能看出来是网络问题(带上是哪个源、哪种错)
-- ⬜ 没配 DMM 不影响 `source list` 把 dmm 标成 `missing-config`
+- ✅ 离线模拟参与来源全部查无记录: 没配 DMM 时返回 `NOT_FOUND`, 不是缺凭据
+- ✅ 离线模拟连接失败/超时: 消息带各来源与错误码, 不被 DMM 遮盖
+- ✅ `sourceAvailability()` 将未配置 DMM 标成 `missing-config`, CLI/GUI 复用
+- ✅ 显式只用 DMM 仍提示缺少配置; 全部默认来源缺配置不谎报查无记录
+- ✅ 成功时跳过 DMM 不产生失败; 任务结果与失败日志保留完整原因
+- ✅ 回归测试: `packages/core/tests/scrape-errors.test.ts` (全离线, 未声称真实站点可达)
 
 ### 对外怎么说
 

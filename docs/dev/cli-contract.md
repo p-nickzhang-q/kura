@@ -112,6 +112,10 @@ kura source test dmm --json
 kura doctor --json
 ```
 
+`source list` 的 `status` 为 `ready` / `todo` / `missing-config`: 已实现但缺配置的来源不再显示为 `ready`, `missing` 列出缺少的配置名。默认刮削跳过这类来源, 报告的 `skipped` 包含未实现与缺配置的来源; 显式 `--source dmm` 等指定的来源缺配置则返回 `NEEDS_INPUT`(4)。
+
+刮削没有取得任何记录时: 全部参与来源返回空才报 `NOT_FOUND`(5); 有来源出错则消息列出每个来源的错误码与原因, `details.failures` 保留结构化错误, `details.notFound` 列出查无记录的来源。存在 `RETRYABLE` 失败时总退出码为 3, 否则存在登录/凭据阻断则为 4, 其余来源异常仍按 3 处理。某个来源成功时不因其他来源失败而中止。
+
 `doctor --json` 的 `actorDrift` 永远该是 0：非 0 说明有代码路径绕过 `setItemActors` 直接写了 `items.actors`，那批演员在筛选里点不到（升级时 v10 迁移会自愈一次）。
 
 `scan` 有一道**删除安全阀**: 一次扫描要移除的已登记文件超过 30%(且已知文件 ≥20 个)时中止,

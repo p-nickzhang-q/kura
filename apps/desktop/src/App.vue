@@ -2808,7 +2808,7 @@ async function testDmm(): Promise<void> {
         <p v-if="info" class="sources">
           来源:
           <span v-for="source in info.sources" :key="source.id" :class="source.status">
-            {{ source.id }}({{ source.status === "ready" ? "可用" : "待实现" }})
+            {{ source.id }}({{ source.status === "ready" ? "可用" : source.status === "missing-config" ? "未配置" : "待实现" }})
           </span>
         </p>
       </aside>

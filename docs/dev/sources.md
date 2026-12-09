@@ -127,6 +127,7 @@ JavDB 的评分(`span.score-stars` 后面的文本)与剧照、预告片**不进
 
 ## 状态语义
 
-- `ready`: 能运行。缺配置时由 `requirements()` 说明缺什么, `fetch` 抛 `NEEDS_INPUT`。
+- `Source.status = ready`: 已实现, 不代表配置齐全。`sourceAvailability()` 结合 `requirements()` 派生实际状态, 供刮削、CLI 与 GUI 共用。
+- 实际状态 `missing-config`: 默认刮削跳过并计入 `skipped`, 不当成请求失败; 显式指定这个来源时抛 `NEEDS_INPUT`, 点名缺哪些配置。`source list` 与 GUI 如实显示未配置。
 - `todo`: 未实现。**不参与刮削**, `scrape` 会跳过并在报告里列出, 绝不假装成功。
 - `fetch` 返回 `null` = 这个站确实没有这条; 抛异常 = 这个站出问题了。两者在 `scrape` 里分别处理。

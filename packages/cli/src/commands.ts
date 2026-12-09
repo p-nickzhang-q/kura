@@ -23,6 +23,7 @@ import {
   createLibrary,
   createTask,
   defaultSources,
+  sourceAvailability,
   deleteLibrary,
   deleteTask,
   detectContentType,
@@ -1474,8 +1475,7 @@ export const COMMANDS: Command[] = [
             ...registry.list().map((source) => ({
               id: source.id,
               label: source.label,
-              status: source.status,
-              missing: source.requirements(),
+              ...sourceAvailability(source),
               contentTypes: source.contentTypes,
               domains: ["av"],
             })),
@@ -1483,7 +1483,7 @@ export const COMMANDS: Command[] = [
             {
               id: "tmdb",
               label: "TMDB",
-              status: "ready",
+              status: tmdbEnv.apiKey ? "ready" : "missing-config",
               missing: tmdbEnv.apiKey ? [] : ["KURA_TMDB_API_KEY"],
               contentTypes: [],
               domains: ["video"],
@@ -1528,10 +1528,8 @@ export const COMMANDS: Command[] = [
 
         const source = registry.get(id);
         if (!source) throw new AppError(`未知来源: ${id}`, EXIT.NOT_FOUND, { id });
-        if (source.status !== "ready") return { id, ok: false, status: "todo" };
-
-        const missing = source.requirements();
-        if (missing.length > 0) return { id, ok: false, status: "missing-config", missing };
+        const availability = sourceAvailability(source);
+        if (availability.status !== "ready") return { id, ok: false, ...availability };
 
         const probe = String(args.options.probe ?? "SSIS-001").toUpperCase();
         const key = { value: probe, number: probe, contentType: detectContentType(probe) ?? "censored" } as const;

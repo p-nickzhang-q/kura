@@ -58,7 +58,7 @@ export { aggregate, mergeWithPinned } from "./domain/aggregate";
 export { applyPlan, buildNfo, buildPlan, escapeXml, renderTemplate, targetState } from "./domain/materialize";
 export type { ApplyResult, Library, Plan, PlanEntry, PlanInput, TargetState } from "./domain/materialize";
 
-export { defaultSources, DEFAULT_ROUTES, createRegistry, fixtureSource, routeFor } from "./sources";
+export { defaultSources, DEFAULT_ROUTES, createRegistry, fixtureSource, routeFor, sourceAvailability } from "./sources";
 export { buildUrl, createDmmSource, matchDmmItem, normalizeCode, toRawFields } from "./sources/dmm";
 export { assertNotBlocked, assertNotLoginPage, createJavdbSource, parseDetail as parseJavdbDetail, parseSearch as parseJavdbSearch } from "./sources/javdb";
 export {

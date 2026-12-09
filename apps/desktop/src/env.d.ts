@@ -9,7 +9,7 @@ declare module "*.vue" {
 interface KuraSourceInfo {
   id: string;
   label: string;
-  status: "ready" | "todo";
+  status: "ready" | "todo" | "missing-config";
   missing: string[];
 }
 

@@ -3,7 +3,7 @@ import { HttpClient } from "../net/http";
 import { createSources, fixtureSource, type SourceConfig } from "./builtin";
 import { createRegistry, type Registry, type Source } from "./types";
 
-export { createRegistry } from "./types";
+export { createRegistry, sourceAvailability } from "./types";
 export type { Registry, Source, SourceContext } from "./types";
 export { fixtureSource } from "./builtin";
 export type { SourceConfig } from "./builtin";
