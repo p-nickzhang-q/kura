@@ -189,3 +189,38 @@ SEARCH m EXISTS USING COVERING INDEX media_files_library_number (library_id=? AN
 ### 对外怎么说
 
 这条已经有人被误导了。回复里要明确承认这是 Kura 的报错问题, 别让用户去折腾 DMM 凭据。
+
+## 5. 翻译失败只报「title: The operation was aborted」, 看不出是超时还是配错 — 未修
+
+**来源**:B 站 [`BV13BkSzUEBR`](https://www.bilibili.com/video/BV13BkSzUEBR) @抵过岁月山河(2026-12-08):
+`翻译时总是提示这个title: The operation was aborted`
+
+### 代码上能确认的事实
+
+1. 这串报错是 fetch 被 abort 时的**原始 message**, 由 `translate.ts` 原样拼成
+   `` `${field}: ${err.message}` `` 收进 `errors`。
+2. 掐断它的是 `HttpClient` 的**单请求超时**: `timeoutMs ?? 15_000`, 重试 `?? 2`
+   (`net/http.ts`)。15 秒是写死的, **设置里没有任何地方能改**, CLI 也没参数。
+3. 翻译是**逐字段**调模型(`translate.ts`), 所以一个慢模型会把 title / plot / actors
+   各拖满一次 15 秒 × 最多 3 次。
+4. GUI 汇总时只取**第一条**带 error 的报告(`App.vue` 的 `firstError`), 其余字段的失败不显示。
+5. 同一条链路上的 `probeTranslator`("测试 LLM")反而带 `upstreamDetail`, 比这里的报错信息多。
+
+### 复现
+
+填一个响应很慢或不通的模型接口(或把 baseUrl 指到本地无服务的端口), 刮削或翻译一条
+带 title 的条目: 得到 `title: The operation was aborted`, 既没说超时多少秒, 也没说调的是哪个地址。
+
+### 可选做法
+
+1. **把 abort 翻成人话**: 捕获 `TimeoutError`/`AbortError` 时换成
+   `模型 15 秒内没返回(接口 xxx, 模型 yyy)`, 并把 `upstreamDetail` 一起带上。
+2. **超时可配**: 有些模型(带思考的)本来就慢, 写死 15 秒等于逼用户换模型。
+   加一个 `llm.timeoutMs` 设置, 默认还是 15 秒。
+3. 汇总别只报第一条: 至少附一句"N 个字段翻译失败"。
+
+### 验收
+
+- ⬜ 模型超时时的报错能一眼看出是超时, 且带上接口地址
+- ⬜ 慢模型能把超时调大, 不用改代码
+- ⬜ 多个字段失败时汇总能看到总数, 不是只有 title 一条
