@@ -199,3 +199,50 @@ SEARCH m EXISTS USING COVERING INDEX media_files_library_number (library_id=? AN
 
 评论里**不要**说"可以绑一下" —— 现在没有这个功能。可以说的是"文件名里要有能认出来的番号,
 暂时得改名重扫";欧美能不能刮到目前没有把握,别替用户打包票。
+
+## 4. 刮削失败只显示一条原因, 未配 DMM 时把所有失败都说成「DMM 缺少凭据」 — 未修
+
+**来源**:B 站两条评论, 同一天, 两个人撞上同一句话:
+
+- [`BV13BkSzUEBR`](https://www.bilibili.com/video/BV13BkSzUEBR) @大道-始终:
+  `刮削 1 条, 失败 1 条 (DMM 缺少凭据: KURA_DMM_API_ID, KURA_DMM_AFFILIATE_ID) 怎么解决`
+- [`BV1FtWo69Eih`](https://www.bilibili.com/video/BV1FtWo69Eih) @BのY:`提示dmm api id  dmm affiliate id`
+
+### 代码上能确认的事实
+
+1. **一条条目只在"所有源都没返回记录"时才判失败**(`scrape.ts` 的 `if (records.length === 0)`)。
+2. 这时错误消息**只取一条**失败:先找 `code === "NEEDS_INPUT"` 的那条, 有就只显示它
+   (`const blocked = failures.find(...)`), 其余源的真实失败不进消息, 只留在 `details.failures`。
+3. **DMM 的 `status` 硬写成 `"ready"`**(`dmm.ts`), 没配凭据也算"可用源", 所以每次刮削
+   都会真的去调它; 缺凭据是在**本地立刻抛** `NEEDS_INPUT`, 不走网络 —— 于是它永远是最先
+   "有话说"的那条。
+4. `source test dmm` / `dmm:test` 才用 `requirements()` 判 `missing-config`, 和刮削路径两套口径。
+
+### 复现(2026-12-07 实测, 新建库一条 `ZZZZ-99999.mp4`)
+
+| 场景 | 实际输出 |
+|---|---|
+| 直连, 刮不存在的番号 | `NEEDS_INPUT: DMM 缺少凭据: KURA_DMM_API_ID, KURA_DMM_AFFILIATE_ID` |
+| `KURA_PROXY=http://127.0.0.1:1`(等于网络不通) | 同一句 |
+| 直连刮真实番号 `SSIS-001` | 成功(javbus 给全字段), 但 `failures` 里照样列着 dmm 缺凭据 |
+
+也就是说: **番号写错 / 站上没有 / 网络不通 / 事出有因的三种情况, 对用户是同一句话**。
+
+### 可选做法
+
+1. **未配置就不参与**: `status` 按 `requirements()` 算, 缺凭据的源直接不进 `usable`
+   (和 `source test` 同一口径)。这样"没配 DMM"根本不是失败。
+2. **列出所有失败**: 抛错时带上每个源的 `site` + `code` + 原因, 别只挑一条。
+   `details.failures` 已经有了, 只是没进消息。
+3. 顺带: 只失败部分源、但拿到了记录时, 这些失败目前也算静默(只在 JSON 里),
+   GUI 是否需要提示"3 个源里 1 个失败"另说 —— 别做成噪音。
+
+### 验收
+
+- ⬜ 没配 DMM 时刮一个不存在的番号, 报错说的是"来源里没有这个番号", 不是缺凭据
+- ⬜ 网络不通时报错能看出来是网络问题(带上是哪个源、哪种错)
+- ⬜ 没配 DMM 不影响 `source list` 把 dmm 标成 `missing-config`
+
+### 对外怎么说
+
+这条已经有人被误导了。回复里要明确承认这是 Kura 的报错问题, 别让用户去折腾 DMM 凭据。
