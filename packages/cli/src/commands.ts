@@ -967,7 +967,7 @@ export const COMMANDS: Command[] = [
 
   {
     name: "resource",
-    summary: "资源: fetch <番号> 下载海报(竖版)+缩略图(横版)到本地缓存 (整理时再复制进库)",
+    summary: "资源: fetch <番号> 下载海报(展开图裁成竖版)+背景(横版展开图)到本地缓存 (整理时再复制进库)",
     needsDb: true,
     args: [
       { name: "action", type: "string", description: "目前只有 fetch", positional: true, default: "fetch" },

@@ -41,6 +41,40 @@ describe("buildNfo", () => {
   });
 });
 
+describe("buildPlan 的三张图", () => {
+  const plan = (input: { posterPath?: string; thumbPath?: string; fanartPath?: string }) =>
+    buildPlan(library, [
+      {
+        path: "/media/library/in/ABC-123.mkv",
+        metadata,
+        phase: { cd: null, part: null, hasSubtitle: false, mosaic: null, definition: null },
+        ...input,
+      },
+    ]);
+
+  test("poster / thumb / fanart 各写一张, 命名符合 Emby 约定", async () => {
+    const built = await plan({
+      posterPath: "/cache/cover.jpg",
+      thumbPath: "/cache/cover.jpg",
+      fanartPath: "/cache/panorama.jpg",
+    });
+    const images = built.entries.filter((entry) => entry.action === "copy-image").map((entry) => entry.to);
+    expect(images).toEqual([
+      "/media/library/有码/某片商/ABC-123/ABC-123-poster.jpg",
+      "/media/library/有码/某片商/ABC-123/ABC-123-thumb.jpg",
+      "/media/library/有码/某片商/ABC-123/ABC-123-fanart.jpg",
+    ]);
+    // thumb 与 poster 同源也要写: 两个位子在媒体服务器里是两张图
+    expect(built.summary.copyImage).toBe(3);
+  });
+
+  test("没有展开图时不出 fanart", async () => {
+    const built = await plan({ posterPath: "/cache/cover.jpg" });
+    const images = built.entries.filter((entry) => entry.action === "copy-image").map((entry) => entry.to);
+    expect(images).toEqual(["/media/library/有码/某片商/ABC-123/ABC-123-poster.jpg"]);
+  });
+});
+
 describe("buildPlan / applyPlan", () => {
   test("计划默认不动磁盘, apply 才动", async () => {
     const root = await mkdtemp(join(tmpdir(), "kura-org-"));

@@ -5,7 +5,7 @@ import { moveIndexPath } from "../db/rows";
 import { dirname, extname, sep } from "node:path";
 import { parsePhase, rowToMetadata, type ItemRow } from "../db/rows";
 import type { Runtime } from "../runtime";
-import { cachedPoster, cachedThumb, findSidecarImages } from "./resources";
+import { cachedPanorama, cachedPoster, cachedThumb, cachedWideThumb, findSidecarImages } from "./resources";
 
 export interface OrganizeOptions {
   library: Library;
@@ -75,7 +75,9 @@ export async function organize(rt: Runtime, opts: OrganizeOptions): Promise<Orga
       metadata,
       phase: parsePhase(row.phase),
       posterPath: cachedPoster(rt, metadata)?.path ?? sidecar.poster ?? undefined,
-      thumbPath: cachedThumb(rt, metadata)?.path ?? sidecar.thumb ?? undefined,
+      // thumb 与 poster 同源 (展开图裁出的竖版封面): 来源那张 147×200 太糊。
+      thumbPath: cachedPoster(rt, metadata)?.path ?? cachedThumb(rt, metadata)?.path ?? sidecar.thumb ?? undefined,
+      fanartPath: cachedPanorama(rt, metadata)?.path ?? cachedWideThumb(rt, metadata)?.path ?? undefined,
     });
   }
 

@@ -42,17 +42,17 @@ describe("图片复制到视频旁边", () => {
 
     expect(result.errors).toEqual([]);
     expect(existsSync(join(media, "SSIS-100-poster.jpg"))).toBe(true);
-    // 横版图写 fanart, 不再写 -thumb —— Emby 的 thumb 位要的就是横图。
+    // 番号域三个位子都写: 竖版海报、横版背景、竖版缩略图
     expect(existsSync(join(media, "SSIS-100-fanart.jpg"))).toBe(true);
-    expect(existsSync(join(media, "SSIS-100-thumb.jpg"))).toBe(false);
+    expect(existsSync(join(media, "SSIS-100-thumb.jpg"))).toBe(true);
     expect(existsSync(join(media, "SSIS-100-cd2-poster.jpg"))).toBe(true);
 
-    // 再复制一次: 大小相同就跳过, 不反复写盘
+    // 再复制一次: 大小相同就跳过, 不反复写盘 (这次只给 poster, 每部 2 张 × 2 个文件)
     const again = await placeImagesBesideVideo(rt, getItem(rt, "SSIS-100")!, {
       poster: { url: "u1", path: posterSource, contentType: "image/jpeg", size: 12 },
     });
     expect(again.saved).toEqual([]);
-    expect(again.skipped.length).toBe(2);
+    expect(again.skipped.length).toBe(4);
 
     rt.close();
     rmSync(dir, { recursive: true, force: true });
@@ -87,9 +87,9 @@ describe("图片复制到视频旁边", () => {
     expect(existsSync(join(media, "SSIS-100-poster.jpg"))).toBe(true);
     // 展开图进 fanart 位 —— 它才是横的
     expect(existsSync(join(media, "SSIS-100-fanart.jpg"))).toBe(true);
-    // 旧的竖版 -thumb 被清掉, 不再有新写入
-    expect(existsSync(join(media, "SSIS-100-thumb.jpg"))).toBe(false);
-    expect(result.removed).toEqual([join(media, "SSIS-100-thumb.jpg")]);
+    // 旧版本那张 147×200 的竖版小图被本次裁出的 400×537 海报顶掉
+    expect(existsSync(join(media, "SSIS-100-thumb.jpg"))).toBe(true);
+    expect(result.removed).toEqual([]);
 
     rt.close();
     rmSync(dir, { recursive: true, force: true });

@@ -121,15 +121,17 @@ describe("包装展开图 → 封面", () => {
     expect(findResource(rt, `${base}/pl.jpg`)).not.toBeNull();
   });
 
-  test("没有缩略图当尺子时不裁, 原样返回展开图", async () => {
+  test("没有缩略图当尺子时直接取右半, 不把展开图当海报", async () => {
     const http = new HttpClient({ minIntervalMs: 0, retries: 0 });
     const result = await downloadPoster(rt, http, metadata({ thumb_urls: undefined }));
 
-    expect(result.poster!.url).toBe(`${base}/pl.jpg`);
-    expect(findResource(rt, croppedCoverKey(`${base}/pl.jpg`))).toBeNull();
+    // 展开图 = 左封底 + 右封面, 没尺子也按右半裁
+    expect(result.poster!.url).toBe(croppedCoverKey(`${base}/pl.jpg`));
+    expect(result.panorama!.url).toBe(`${base}/pl.jpg`);
+    expect(findResource(rt, croppedCoverKey(`${base}/pl.jpg`))).not.toBeNull();
   });
 
-  test("缩略图与展开图对不上时不裁, 退回竖版小图而不是展开图", async () => {
+  test("缩略图与展开图对不上时仍裁右半, 不退成竖版小图", async () => {
     const unrelated = encodeJpeg(
       { data: paint(147, 200, (u, v) => ((u * 7 + v * 13) % 1) * 255), width: 147, height: 200 },
       85,
@@ -145,9 +147,9 @@ describe("包装展开图 → 封面", () => {
       const http = new HttpClient({ minIntervalMs: 0, retries: 0 });
       const result = await downloadPoster(rt, http, metadata({ thumb_urls: [thumbUrl] }));
 
-      // 没裁, 但也不把展开图交出去 —— 147×200 放大怱是怱, 版面至少是对的。
-      expect(result.poster!.url).toBe(thumbUrl);
-      expect(findResource(rt, croppedCoverKey(`${base}/pl.jpg`))).toBeNull();
+      // 对不上也仍按右半裁: 不把展开图交出去, 也不用 147×200 的小图放大。
+      expect(result.poster!.url).toBe(croppedCoverKey(`${base}/pl.jpg`));
+      expect(result.thumb!.url).toBe(croppedCoverKey(`${base}/pl.jpg`));
     } finally {
       local.stop(true);
     }

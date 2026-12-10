@@ -288,7 +288,7 @@ function coverUrlsFor(rt: Runtime, items: CoverItem[], reachable: Set<number>): 
   for (const item of items) {
     const urls = [...(item.poster_urls ?? []), ...(item.cover_urls ?? []), ...(item.thumb_urls ?? [])];
     urlsByItem.set(item.key, urls);
-    allUrls.push(...urls, ...urls.map(croppedCoverKey));
+    allUrls.push(...urls, ...urls.map((url) => croppedCoverKey(url)));
   }
   const cache = findResources(rt, allUrls);
 
@@ -316,7 +316,7 @@ function coverUrlsFor(rt: Runtime, items: CoverItem[], reachable: Set<number>): 
   for (const item of items) {
     const urls = urlsByItem.get(item.key) ?? [];
     // 裁好的优先: poster_urls 是 800×537 的包装展开图, 只有 `#cover` 那份是竖版。
-    const cropped = urls.map(croppedCoverKey).find((url) => cache.has(url));
+    const cropped = urls.map((url) => croppedCoverKey(url)).find((url) => cache.has(url));
     if (cropped) {
       const hit = cache.get(cropped)!;
       result.set(item.key, versioned("kura-res", hit.path, hit.mtime));

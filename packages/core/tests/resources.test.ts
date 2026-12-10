@@ -219,7 +219,7 @@ describe("整理时的海报落地", () => {
     expect(nfo.content).toContain("<thumb>ABC-123-thumb.jpg</thumb>");
   });
 
-  test("缩略图与海报是同一张时只复制一次", async () => {
+  test("缩略图与海报同源时也各写一张 (poster 与 thumb 两个位子)", async () => {
     const http = new HttpClient({ minIntervalMs: 0 });
     await downloadResource(rt, http, `${base}/poster.jpg`);
     const poster = cachedPoster(rt, metadata)!;
@@ -237,9 +237,9 @@ describe("整理时的海报落地", () => {
       ],
     );
 
-    expect(plan.summary.copyImage).toBe(1);
+    expect(plan.summary.copyImage).toBe(2);
     const nfo = plan.entries.find((entry) => entry.action === "write-nfo")!;
-    expect(nfo.content).toContain("<thumb>ABC-123-poster.jpg</thumb>");
+    expect(nfo.content).toContain("<thumb>ABC-123-thumb.jpg</thumb>");
   });
 
   test("没有缓存海报时不产生 copy-image, NFO 里也没有 thumb", async () => {

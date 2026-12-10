@@ -46,6 +46,8 @@ export interface PlanInput {
   phase: FileInfo;
   /** 已缓存的本地海报 (竖版); 没有就不产生 copy-image 条目。 */
   posterPath?: string;
+  /** 横版背景图 (包装展开图) —— 写到 `<视频名>-fanart`。 */
+  fanartPath?: string;
   /** 已缓存的本地缩略图 (横版); 没有就退回用海报那张。 */
   thumbPath?: string;
 }
@@ -212,13 +214,22 @@ export async function buildPlan(library: Library, inputs: PlanInput[]): Promise<
       thumbFile = posterName;
     }
 
-    // 缩略图单独一张; 和海报是同一个文件时不再复制第二次。
-    if (input.thumbPath && input.thumbPath !== input.posterPath) {
+    // 缩略图单独一张。与海报同源时**也要写**: Emby 的 thumb 位与 poster 位是两张,
+    // 少一张就有一只眼睛看不到图。
+    if (input.thumbPath) {
       const extension = extname(input.thumbPath) || ".jpg";
       const thumbName = `${baseName}-thumb${extension}`;
       entries.push({ action: "copy-image", from: input.thumbPath, to: resolve(join(root, directory, thumbName)) });
       summary.copyImage++;
       thumbFile = thumbName;
+    }
+
+    // 背景图 (横版展开图)。之前番号域根本不出这一项, 于是整理完只剩 poster/thumb,
+    // 媒体服务器里每个条目都是空背景。
+    if (input.fanartPath) {
+      const extension = extname(input.fanartPath) || ".jpg";
+      entries.push({ action: "copy-image", from: input.fanartPath, to: resolve(join(root, directory, `${baseName}-fanart${extension}`)) });
+      summary.copyImage++;
     }
 
     entries.push({

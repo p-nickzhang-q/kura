@@ -1,8 +1,8 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { moveIndexPath, parsePhase } from "../db/rows";
 import { readdir, rmdir, unlink } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
-import { findSidecarImages } from "./resources";
+import { croppedCoverKey, findSidecarImages } from "./resources";
 import { isVideoFile } from "./scan";
 import {
   applyPlan,
@@ -19,6 +19,7 @@ import {
 import { renderEpisodeNfo, renderMovieNfo, renderTvShowNfo } from "../domain/nfo-tv";
 import type { Runtime } from "../runtime";
 import { findResource } from "./resources";
+import { parseImageSize } from "../domain/image";
 
 /**
  * 影视库的整理: 把文件搬成媒体服务器认得的**目录结构**。
@@ -450,8 +451,19 @@ function addImages(
   const first = (...urls: string[]): string | null => urls.find((url) => findResource(rt, url) !== null) ?? null;
   const posterUrl = first(...parseList(row?.poster_urls ?? null), ...parseList(row?.cover_urls ?? null));
   const thumbUrl = first(...parseList(row?.thumb_urls ?? null));
-  const poster = findResource(rt, posterUrl ?? undefined);
-  const thumb = findResource(rt, thumbUrl ?? undefined);
+  // 「下载图片」已经把展开图裁好存进缓存了, 但那是**另一个 key**。
+  // 直接拿原 URL 的缓存 = 拿到 800×537 的展开图, 写进目录当 -poster 会被
+  // Emby 的 2:3 槽位裁成中间一条缝。
+  const cropped = posterUrl
+    ? findResource(rt, croppedCoverKey(posterUrl, "right")) ?? findResource(rt, croppedCoverKey(posterUrl, "left"))
+    : null;
+  const rawPoster = findResource(rt, posterUrl ?? undefined);
+  const rawThumb = findResource(rt, thumbUrl ?? undefined);
+  const poster = cropped ?? (rawPoster && !isLandscapePath(rawPoster.path) ? rawPoster : null);
+  // fanart 要的是那张完整展开图 (横的); 没展开图时用缓存里的横版缩略图。
+  const fanart = (rawPoster && isLandscapePath(rawPoster.path) ? rawPoster : null) ?? (rawThumb && isLandscapePath(rawThumb.path) ? rawThumb : null);
+  // thumb 与 poster 同源 (裁出的右半); 没裁过就用缓存里那张原图。
+  const thumb = poster ?? rawThumb ?? null;
   // 盘上已有的图: 从 nfo 恢复的条目没有 poster_urls, 但上次整理(或别的工具)已经把图放在
   // 目录里了。只看缓存的话会警告"目录里不会有 xxx-poster.jpg" —— 而它就躺在那儿。
   const sidecar = findSidecarImages(sourcePath);
@@ -471,11 +483,21 @@ function addImages(
         : `${title}: 缺竖版海报 (先「下载图片」), 不会有 ${posterBase}.jpg`,
     );
   }
-  if (thumb) {
-    push({ action: "copy-image", from: thumb.path, to: resolve(join(dir, `${fanartBase}${extname(thumb.path) || ".jpg"}`)) });
-  } else if (sidecar.thumb) {
-    const target = resolve(join(dir, `${fanartBase}${extname(sidecar.thumb) || ".jpg"}`));
-    if (resolve(sidecar.thumb) !== target) push({ action: "copy-image", from: sidecar.thumb, to: target });
+  // 背景位只要横图: 展开图 (800×537) 优先, 其次是缓存里的横版缩略图。
+  const background = fanart ?? (sidecar.thumb && isLandscapePath(sidecar.thumb) ? { path: sidecar.thumb } : null);
+  if (background) {
+    const target = resolve(join(dir, `${fanartBase}${extname(background.path) || ".jpg"}`));
+    if (resolve(background.path) !== target) push({ action: "copy-image", from: background.path, to: target });
+  }
+}
+
+/** 盘上这张图是不是横的。读不出尺寸时按"不是"算 —— 不拿一张可能错的图当海报。 */
+function isLandscapePath(path: string): boolean {
+  try {
+    const size = parseImageSize(readFileSync(path));
+    return size ? size.width > size.height : false;
+  } catch {
+    return false;
   }
 }
 

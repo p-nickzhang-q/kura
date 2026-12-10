@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import { decode as decodeJpeg, encode as encodeJpeg } from "jpeg-js";
-import { cropHalf, guessCoverHalf } from "../domain/crop";
+import { cropHalf, guessCoverHalf, type Half } from "../domain/crop";
 import { isLandscape, parseImageSize } from "../domain/image";
 import { locateEpisode, showDirOf } from "../domain/episodes";
 import { parseTmdbKey } from "../sources/tmdb";
@@ -155,8 +155,8 @@ async function storeResource(
  * 尾缀用 `#` 而不是查询参数 —— `new URL()` 会把 fragment 当同一资源, 不影响
  * referer 推断与扩展名判断。
  */
-export function croppedCoverKey(url: string): string {
-  return `${url}#cover`;
+export function croppedCoverKey(url: string, half: Half = "right"): string {
+  return half === "right" ? `${url}#cover` : `${url}#cover-left`;
 }
 
 /**
@@ -176,47 +176,60 @@ async function portraitOnly(rt: Runtime, image: LocalResource | null | undefined
 }
 
 /**
- * 从「包装展开图 + 竖版缩略图」里裁出真正的封面。
+ * 从「包装展开图」里裁出真正的封面 (右半)。
  *
- * 返回 null 表示不裁 (不是失败) —— 原图本来就是竖版、不是 JPEG、或证据不足以
- * 判定哪半是封面。调用方拿到 null 就用原图, 宁可糊一点也不要裁错。
+ * 有竖版缩略图当尺子时按构图判定左右 (少数片子的封面确实在左); 没有尺子时
+ * **直接取右半** —— DMM / JavBus / JavDB 的展开图都是左封底(条码、演职员表)
+ * 右封面。之前没尺子就不裁, 结果展开图被当成竖版海报往下传, 网格一裁就成了
+ * 中间那条缝。
+ *
+ * 返回 null 表示裁不了 (原图本来就是竖版 / 不是 JPEG), 调用方才退回原图。
  */
 async function cropCoverFromPanorama(
   rt: Runtime,
   panorama: LocalResource,
   thumb: LocalResource | null,
 ): Promise<LocalResource | null> {
-  if (!thumb) return null;
-
-  const key = croppedCoverKey(panorama.url);
-  const cached = findResource(rt, key);
-  if (cached) return cached;
-
   // jpeg-js 只认 JPEG。WebP/PNG 的展开图在这里直接放过。
-  if (![panorama.contentType, thumb.contentType].every((type) => type.includes("jpeg") || type.includes("jpg"))) {
-    return null;
-  }
+  if (!["jpeg", "jpg"].some((type) => panorama.contentType.includes(type))) return null;
 
-  const [panoramaBytes, thumbBytes] = await Promise.all([readFile(panorama.path), readFile(thumb.path)]);
+  const panoramaBytes = await readFile(panorama.path);
   const panoramaSize = parseImageSize(panoramaBytes);
   if (!panoramaSize || !isLandscape(panoramaSize)) return null;
-  if (!parseImageSize(thumbBytes)) return null;
 
-  const panoramaImage = decodeJpeg(panoramaBytes, { useTArray: true });
-  const thumbImage = decodeJpeg(thumbBytes, { useTArray: true });
-  const guess = guessCoverHalf(panoramaImage, thumbImage);
-  if (!guess) return null;
+  // 先看有没有裁好的缓存: 两个 key 都是本函数写进去的, 命中哪个用哪个。
+  const cachedRight = findResource(rt, croppedCoverKey(panorama.url, "right"));
+  const cachedLeft = findResource(rt, croppedCoverKey(panorama.url, "left"));
+  if (cachedRight) return cachedRight;
+  if (cachedLeft) return cachedLeft;
 
-  const cut = cropHalf(panoramaImage, guess.half);
+  let half: Half = "right";
+  if (thumb && ["jpeg", "jpg"].some((type) => thumb.contentType.includes(type))) {
+    try {
+      const thumbBytes = await readFile(thumb.path);
+      if (parseImageSize(thumbBytes)) {
+        const decode = (bytes: Uint8Array) => decodeJpeg(bytes, { useTArray: true });
+        const guess = guessCoverHalf(decode(panoramaBytes), decode(thumbBytes));
+        if (guess) half = guess.half;
+      }
+    } catch {
+      // 缩略图坏了就当没有尺子, 退回右半
+    }
+  }
+
+  const cut = cropHalf(decodeJpeg(panoramaBytes, { useTArray: true }), half);
   const encoded = encodeJpeg({ data: cut.data, width: cut.width, height: cut.height }, 92);
-  return storeResource(rt, key, encoded.data, "image/jpeg");
+  return storeResource(rt, croppedCoverKey(panorama.url, half), encoded.data, "image/jpeg");
 }
 
 export interface PosterDownloadResult {
   key: string;
   /** 竖版海报 (Emby 的 poster 位)。展开图会被裁成这个。 */
   poster: LocalResource | null;
-  /** 来源给的缩略图。AV 站给的是 147×200 竖版小图, 当缩略图位不合适, 只用来做裁切判据。 */
+  /**
+   * 缩略图位 (`-thumb`)。优先用展开图裁出的封面 —— 和 poster 同源, 清楚且是竖版;
+   * 只有拿不到展开图时才用来源给的 147×200 小图 (糊, 但至少是这一部的脸)。
+   */
   thumb: LocalResource | null;
   /**
    * 裁切的**来源图**, 也就是包装展开图本身 (800×537 那种)。
@@ -274,8 +287,9 @@ export async function downloadPoster(
   // DMM 系站点给的"大图"是左封底+右封面的平铺图, 拿它当海报, Emby 的 2:3
   // 槽位会把两侧裁掉只剩中间接缝。用缩略图当尺子裁出封面那一半。
   let cover = poster;
+  let cropped: LocalResource | null = null;
   if (poster) {
-    const cropped = await cropCoverFromPanorama(rt, poster, thumb).catch(() => null);
+    cropped = await cropCoverFromPanorama(rt, poster, thumb).catch(() => null);
     // 裁不出来 (非 JPEG / 证据不足) 就退回**竖版小图**, 而不是展开图:
     // 147×200 放大后会糊, 但版面是对的; 展开图是又糊又错。
     cover = cropped ?? (await portraitOnly(rt, thumb)) ?? poster;
@@ -284,7 +298,16 @@ export async function downloadPoster(
   // 展开图只在这一份是横的时才留着当 fanart 用 —— 竖版海报本来就不该出现两次。
   const panorama = poster && poster !== cover ? poster : null;
 
-  return { key: metadata.key, poster: cover, thumb, panorama, tried: [...posterCandidates, ...thumbCandidates], failures };
+  // thumb 也用裁出来的封面: 来源那张 147×200 放进缩略图位只有糊, 而裁出的
+  // 400×537 与 poster 同源, 版面和清晰度都对。
+  return {
+    key: metadata.key,
+    poster: cover,
+    thumb: cropped ?? thumb,
+    panorama,
+    tried: [...posterCandidates, ...thumbCandidates],
+    failures,
+  };
 }
 
 /**
@@ -490,6 +513,41 @@ export function cachedThumb(rt: Runtime, metadata: Metadata): LocalResource | nu
   return null;
 }
 
+/**
+ * 整理时用的背景图: 缓存的**原图**(包装展开图 800×537)。
+ *
+ * 它不能当海报 (网格会裁成一条缝), 但当 fanart 正好 —— 番号域以前
+ * 整理时只写 poster/thumb, 于是媒体服务器里全是空背景。
+ */
+export function cachedPanorama(rt: Runtime, metadata: Metadata): LocalResource | null {
+  for (const url of [...(metadata.poster_urls ?? []), ...(metadata.cover_urls ?? [])]) {
+    const found = findResource(rt, url);
+    if (!found) continue;
+    try {
+      const size = parseImageSize(readFileSync(found.path));
+      if (size && size.width > size.height) return found;
+    } catch {
+      // 读不出来就当它不是展开图
+    }
+  }
+  return null;
+}
+
+/** 缓存里真正横版的缩略图 (TMDB backdrop 之类); AV 站给的 147×200 不算。 */
+export function cachedWideThumb(rt: Runtime, metadata: Metadata): LocalResource | null {
+  for (const url of metadata.thumb_urls ?? []) {
+    const found = findResource(rt, url);
+    if (!found) continue;
+    try {
+      const size = parseImageSize(readFileSync(found.path));
+      if (size && size.width > size.height) return found;
+    } catch {
+      // 读不出来就跳过
+    }
+  }
+  return null;
+}
+
 /** 整理时用: 已缓存的海报/封面里取第一张, 不做任何网络请求。 */
 export function cachedPoster(rt: Runtime, metadata: Metadata): LocalResource | null {
   const candidates = [...(metadata.poster_urls ?? []), ...(metadata.cover_urls ?? [])];
@@ -607,12 +665,15 @@ export async function placeImagesBesideVideo(
     if (!existsSync(video.path)) continue;
     const base = video.path.slice(0, video.path.length - extname(video.path).length);
 
-    // 旧版本把缩略图写成 `<番号>-thumb`; 现在横图走 `-fanart`, 这个后缀不再产出。
-    // 留下的只有旧版本写错的竖版小图 (147×200 当背景会被拉变形), 删掉。
-    //
-    // 判断的是**那个文件本身**是不是竖版, 而不是这次拿到的 thumb —— 用户可能自己
-    // 放了一张横版 `<番号>-thumb.jpg`, 那种是对的, 不该动。
-    if (images.thumb) {
+    // 番号域三个位子都写, 影视域只写两个:
+    //   -poster  展开图裁出的竖版封面 (右半)
+    //   -fanart  完整展开图 (800×537 横图, 当背景)
+    //   -thumb   与 poster 同源的竖版封面 —— 只有番号域要; 影视域 Emby 的 thumb
+    //            位要横图, 塞竖图进去反而变形, 沿用旧行为 (只写 poster/fanart)。
+    const isAv = domain === "av";
+    // 影视域: 旧版本把 147×200 的竖版小图写在 `-thumb` 位, 现在横图走 `-fanart`,
+    // 那个后缀不再产出, 把盘上遗留的竖版小图清掉。
+    if (!isAv && images.thumb) {
       for (const ext of [".jpg", ".png", ".webp"]) {
         const stale = `${base}-thumb${ext}`;
         if (!existsSync(stale)) continue;
@@ -626,15 +687,21 @@ export async function placeImagesBesideVideo(
       }
     }
 
-    for (const [suffix, image] of [
-      ["-poster", images.poster],
-      ["-fanart", background],
-    ] as const) {
+    const slots = isAv
+      ? ([["-poster", images.poster], ["-fanart", background], ["-thumb", images.poster]] as const)
+      : ([["-poster", images.poster], ["-fanart", background]] as const);
+
+    for (const [suffix, image] of slots) {
       if (!image) continue;
       const target = `${base}${suffix}${extname(image.path) || ".jpg"}`;
       try {
         const existing = statSync(target, { throwIfNoEntry: false });
         if (existing && existing.size === image.size) {
+          skipped.push(target);
+          continue;
+        }
+        // 盘上已有的 `-thumb` 比新图大: 是用户自己的或更好的图, 不盖。
+        if (existing && suffix === "-thumb" && existing.size > image.size) {
           skipped.push(target);
           continue;
         }

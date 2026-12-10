@@ -173,8 +173,10 @@ export { countFavorites, setFavorite, type FavoriteResult } from "./tasks/favori
 export type { RetypeCandidate, UpdateItemOptions } from "./tasks/item";
 
 export {
+  cachedPanorama,
   cachedPoster,
   cachedThumb,
+  cachedWideThumb,
   croppedCoverKey,
   downloadPoster,
   downloadResource,
