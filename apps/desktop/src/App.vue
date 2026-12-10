@@ -1840,6 +1840,15 @@ async function setViewMode(next: "list" | "wall"): Promise<void> {
   await goPage(0);
 }
 
+/**
+ * IPC 抛出来的错误会被 Electron 包一层 `Error invoking remote method 'x': AppError: 真正原因`。
+ * 直接把整串丢到界面上, 用户看到的就是一坨; 这里只留真正的原因。
+ */
+function ipcErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  return raw.replace(/^Error invoking remote method '[^']*':\s*/, "").replace(/^AppError:\s*/, "");
+}
+
 async function run<T>(label: string, fn: () => Promise<T>): Promise<T | null> {
   busy.value = true;
   error.value = null;
@@ -2274,14 +2283,26 @@ async function scrapePicked(): Promise<void> {
 
 async function postersPicked(): Promise<void> {
   if (picked.value.length === 0) return;
+  // 一条失败不能带走整批: TMDB 上没有海报的条目、本地(ugc)条目根本没有图片来源,
+  // 这些是**预期内**的结果, 报个数字就行, 不该让其余几十条一张都下不了。
+  const keys = [...picked.value];
   const result = await run("下载图片", async () => {
-    const outputs = [];
-    for (const key of picked.value) outputs.push(await window.kura.fetchPoster(key));
-    return outputs;
+    const outputs: { key: string; poster: unknown; thumb: unknown }[] = [];
+    const failed: { key: string; error: string }[] = [];
+    for (const key of keys) {
+      try {
+        outputs.push(await window.kura.fetchPoster(key));
+      } catch (err) {
+        failed.push({ key, error: ipcErrorMessage(err) });
+      }
+    }
+    return { outputs, failed };
   });
   if (result) {
-    const thumbs = result.filter((entry) => entry.thumb).length;
-    note.value = `已缓存 ${result.length} 条: 海报 ${result.filter((entry) => entry.poster).length} 张, 缩略图 ${thumbs} 张 —— 整理时会复制进库`;
+    const { outputs, failed } = result;
+    const thumbs = outputs.filter((entry) => entry.thumb).length;
+    const tail = failed.length > 0 ? `, 失败 ${failed.length} 条 (如 ${failed[0]!.key}: ${failed[0]!.error})` : "";
+    note.value = `已缓存 ${outputs.length} 条: 海报 ${outputs.filter((entry) => entry.poster).length} 张, 缩略图 ${thumbs} 张${tail} —— 整理时会复制进库`;
   }
 }
 
