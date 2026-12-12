@@ -501,6 +501,8 @@ interface KuraBridge {
     tag?: string;
     state?: "unscraped" | "scraped" | "exhausted";
     favorite?: boolean;
+    /** 只看缓存里还没下到海报的条目 —— 「补图」入口用的那个口径。 */
+    missing?: "poster";
     sort?: { field: "updated" | "number" | "title" | "release" | "studio" | "duration" | "favorited"; desc?: boolean };
   }): Promise<{
     items: KuraItem[];
@@ -508,6 +510,7 @@ interface KuraBridge {
     pending: number;
     exhausted: number;
     favorites: number;
+    missingPoster: number;
   }>;
   item(number: string): Promise<KuraItem | null>;
   unparsedFiles(params?: { libraryId?: number; limit?: number; offset?: number }): Promise<{
@@ -523,7 +526,14 @@ interface KuraBridge {
   onWindowState(callback: (state: { maximized: boolean }) => void): () => void;
   /** 打开位置: 文件不在盘上时 ok=false (索引比磁盘旧), 界面要说话而不是静默。 */
   revealFile(path: string): Promise<{ ok: boolean; path: string; reason?: "missing" }>;
-  proxyTest(): Promise<{ configured: string; effective: string; reachable: string[] }>;
+  proxyTest(): Promise<{
+    configured: string;
+    effective: string;
+    /** 配置里那个地址通不通; null = 没填具体地址(跟随系统), 不探 */
+    configuredReachable: boolean | null;
+    /** `auto` 模式下本机监听中的候选端口 */
+    reachable: string[];
+  }>;
   itemFiles(key: string): Promise<{ path: string; size: number }[]>;
   retypeItem(
     key: string,

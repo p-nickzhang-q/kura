@@ -82,6 +82,7 @@ kura item favorite ABC-123 --json            # 收藏
 kura item favorite ABC-123 --off --json      # 取消
 kura item list --favorite --json             # 只看收藏过的
 kura item list --favorite --sort favorited --desc --json   # 按收藏时间从新到旧
+kura item list --missing poster --json       # 只看缓存里还没下到海报的 (补图用)
 
 # 内容类型判错了(解析器 bug 留下的历史数据): 先看清单, 再决定要不要改
 kura item retype --detect --json            # 只列, 不动数据
@@ -128,7 +129,11 @@ kura doctor --json
 `--actor` `--studio` `--label` `--series` `--director` `--tag` `--library`、
 `--state unscraped|scraped|exhausted`(unscraped = 标题为空**或**只被 NFO 种过、从没联网刮过)、
 `--favorite`(只看收藏过的)、
+`--missing poster`(只看**缓存里还没下到海报**的条目 —— 判据是 `resources` 表里有没有这张图,
+不碰文件系统; 只支持 `poster`: 缩略图与背景都是海报的副产品, 不存在单独缺一个的情况)、
 `--sort number|title|release|studio|duration|favorited|updated`(默认 updated)+ `--desc`。
+`item list` 的结果信封里除 `total` / `pending` / `exhausted` / `favorites` 外还有 `missingPoster`,
+与 `--missing poster` 同口径 —— 界面上的「缺封面 N」点进去必须正好 N 条。
 排序字段走**白名单**, 未知字段是退出码 2; 文本列的空值永远排最后。
 
 **长时间批量任务**: `scrape --pending` 会逐条把进度写到 **stderr**(`[3/200] ABC-123 ✓ 11 字段`),

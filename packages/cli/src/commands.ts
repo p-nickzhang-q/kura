@@ -18,6 +18,7 @@ import {
   cancelTask,
   countExhausted,
   countFavorites,
+  countMissingPoster,
   countItems,
   countPending,
   createLibrary,
@@ -1188,7 +1189,7 @@ export const COMMANDS: Command[] = [
 
   {
     name: "item",
-    summary: "条目: get <番号> | list [--type] [--actor] [--favorite] | set <番号> --title ... | lock/unlock <番号> 字段,字段 | favorite <番号> [--off] | retype <番号> <类型> | merge <from> --into <to> | prune (清掉没有文件指向的孤儿条目)",
+    summary: "条目: get <番号> | list [--type] [--actor] [--favorite] [--missing poster] | set <番号> --title ... | lock/unlock <番号> 字段,字段 | favorite <番号> [--off] | retype <番号> <类型> | merge <from> --into <to> | prune (清掉没有文件指向的孤儿条目)",
     needsDb: true,
     args: [
       { name: "action", type: "string", description: "get | list | set | lock | unlock | favorite | retype | merge | prune", positional: true, required: true },
@@ -1205,6 +1206,7 @@ export const COMMANDS: Command[] = [
       { name: "library", type: "string", description: "只看某个媒体库 (list)" },
       { name: "state", type: "string", description: "list: unscraped (还没标题) | scraped | exhausted (刮削失败到上限)" },
       { name: "favorite", type: "boolean", description: "list: 只看收藏过的", default: false },
+      { name: "missing", type: "string", description: "list: poster = 只看缓存里还没下到海报的 (整理前要补图的那批)" },
       { name: "off", type: "boolean", description: "favorite: 取消收藏 (默认是收藏)", default: false },
       { name: "sort", type: "string", description: "list: number | title | release | studio | duration | favorited | updated (默认 updated)" },
       { name: "desc", type: "boolean", description: "list: 排序方向改为倒序", default: false },
@@ -1272,6 +1274,15 @@ export const COMMANDS: Command[] = [
           // --favorite 只有两态: 给了就是“只看收藏”, 没给就是不限 —— 没有“只看没收藏”的需求,
           // 真需要时用 --state 配合手动排, 不必为一个不存在的用法加 --no-favorite。
           favorite: args.options.favorite === true ? true : undefined,
+          // 只认 poster: 缩略图与背景都是海报的副产品, 单独缺一个的情况不存在
+          missing: (() => {
+            const missing = text("missing");
+            if (!missing) return undefined;
+            if (missing !== "poster") {
+              throw new AppError(`--missing 只支持 poster: ${missing}`, EXIT.USAGE, { field: "missing", allowed: "poster" });
+            }
+            return "poster" as const;
+          })(),
           sort: (() => {
             const field = text("sort");
             if (!field) return undefined;
@@ -1292,6 +1303,8 @@ export const COMMANDS: Command[] = [
           pending: countPending(ctx.rt!),
           exhausted: countExhausted(ctx.rt!),
           favorites: countFavorites(ctx.rt!),
+          // 与列表同口径: 界面上「缺封面 N」点进去必须正好 N 条
+          missingPoster: countMissingPoster(ctx.rt!, { libraryId: library?.id }),
         };
       }
 

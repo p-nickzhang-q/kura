@@ -205,7 +205,7 @@ function sortState(field: SortField): "none" | "ascending" | "descending" {
   if (sort.value?.field !== field) return "none";
   return sort.value.desc ? "descending" : "ascending";
 }
-const hasFilters = computed(() => Object.keys(filters.value).length > 0 || onlyFavorites.value);
+const hasFilters = computed(() => Object.keys(filters.value).length > 0 || onlyFavorites.value || onlyMissing.value);
 /** 当前选中的库是不是影视域; 全部库时为 null (按 av 的界面走)。 */
 const currentDomain = computed<"av" | "video" | null>(() => {
   if (selectedId.value === null) return null;
@@ -275,12 +275,26 @@ const lightboxEl = ref<HTMLElement | null>(null);
 watch(zoom, (value) => {
   if (value) void nextTick(() => lightboxEl.value?.focus());
 });
-const proxyTest = ref<{ configured: string; effective: string; reachable: string[] } | null>(null);
+const proxyTest = ref<{
+  configured: string;
+  effective: string;
+  configuredReachable: boolean | null;
+  reachable: string[];
+} | null>(null);
 const llmTest = ref<{ ok: boolean; model: string; endpoint: string; sample: string } | null>(null);
 const translateProgress = ref<{ index: number; total: number; key: string; error?: string } | null>(null);
 const pendingTotal = ref(0);
 const exhaustedTotal = ref(0);
 const favoritesTotal = ref(0);
+/** 缓存里没有海报的条目数 —— 「补图」按钮上的那个数字。 */
+const missingTotal = ref(0);
+/**
+ * 只看缺封面。
+ *
+ * 与收藏同理: 这是开关不是「字段 = 值」, 所以单独一个 ref, 不塞进 filters ——
+ * 塞进去会让 clearFilters 与计数口径都变浑。
+ */
+const onlyMissing = ref(false);
 /** 只看收藏。布尔而不是塞进 filters: 那张表是「字段 = 值」的字符串。 */
 const onlyFavorites = ref(false);
 const pageCount = computed(() => Math.max(1, Math.ceil(itemTotal.value / pageSize.value)));
@@ -1679,6 +1693,7 @@ async function refreshItems(): Promise<void> {
       state: filters.value.state as "unscraped" | "scraped" | "exhausted" | undefined,
       // 收藏是开关不是"字段=值", 所以单独一个 ref 而不是塞进 filters
       ...(onlyFavorites.value ? { favorite: true } : {}),
+      ...(onlyMissing.value ? { missing: "poster" as const } : {}),
       sort: sort.value ? { ...sort.value } : undefined,
       limit: pageSize.value,
       offset: page.value * pageSize.value,
@@ -1691,6 +1706,7 @@ async function refreshItems(): Promise<void> {
     pendingTotal.value = result.pending;
     exhaustedTotal.value = result.exhausted;
     favoritesTotal.value = result.favorites;
+    missingTotal.value = result.missingPoster;
 
     // 总数变少 (筛选、刮削后条目合并等) 时, 停在越界的页码上会看到空列表
     if (page.value > pageCount.value - 1) {
@@ -1786,6 +1802,7 @@ async function applySearch(): Promise<void> {
 async function clearFilters(): Promise<void> {
   filters.value = {};
   onlyFavorites.value = false;
+  onlyMissing.value = false;
   searchDraft.value = "";
   page.value = 0;
   await refreshItems();
@@ -1799,6 +1816,19 @@ async function clearFilters(): Promise<void> {
  */
 async function toggleFavoritesOnly(): Promise<void> {
   onlyFavorites.value = !onlyFavorites.value;
+  page.value = 0;
+  await refreshItems();
+}
+
+/**
+ * 只看缺封面。
+ *
+ * 这就是「下载图片」报了一串失败之后, 人想做的事: 把那几条筛出来一键补。
+ * 口径是**缓存里没有海报**(见 core 的 `missing: "poster"`), 不是"来源没给 url" ——
+ * 后者会把还没下载的条目也算进来, 筛出来的清单没人敢全选。
+ */
+async function toggleMissingOnly(): Promise<void> {
+  onlyMissing.value = !onlyMissing.value;
   page.value = 0;
   await refreshItems();
 }
@@ -2303,6 +2333,8 @@ async function postersPicked(): Promise<void> {
     const thumbs = outputs.filter((entry) => entry.thumb).length;
     const tail = failed.length > 0 ? `, 失败 ${failed.length} 条 (如 ${failed[0]!.key}: ${failed[0]!.error})` : "";
     note.value = `已缓存 ${outputs.length} 条: 海报 ${outputs.filter((entry) => entry.poster).length} 张, 缩略图 ${thumbs} 张${tail} —— 整理时会复制进库`;
+    // 补完图要让「缺封面 N」跟着降下来, 否则数字停在原地看着像没生效
+    await refreshItems();
   }
 }
 
@@ -2971,6 +3003,19 @@ async function testDmm(): Promise<void> {
                 @click="toggleFavoritesOnly"
               >
                 ★ 收藏 {{ favoritesTotal }}
+              </button>
+              <!--
+                缺封面是「要干活」的入口, 与浏览类筛选分开: 点它 → 全选 → 下载图片。
+                数字只统计缓存里没有海报的条目, 点进去必须正好这么多条。
+              -->
+              <button
+                type="button"
+                class="chip"
+                :class="{ on: onlyMissing }"
+                :title="`只看缓存里还没有海报的条目 (共 ${missingTotal} 条) —— 全选后用「下载图片」补`"
+                @click="toggleMissingOnly"
+              >
+                缺封面 {{ missingTotal }}
               </button>
               <input
                 v-model="searchDraft"
@@ -4053,11 +4098,22 @@ async function testDmm(): Promise<void> {
           </p>
           <div class="row">
             <button type="button" :disabled="busy" @click="testProxy">测试代理</button>
+            <!--
+              三句话分开说: 配置的那个地址通不通 / 实际在用哪一个 / 本机哪些端口在听。
+              以前只要本机没端口就一律报"没有代理在监听", 填局域网地址的人会被误导。
+            -->
             <span v-if="proxyTest" class="muted">
               配置: {{ proxyTest.configured || "(跟随系统)" }} · 实际在用:
               {{ proxyTest.effective }} ·
-              <template v-if="proxyTest.reachable.length">监听中: {{ proxyTest.reachable.join(", ") }}</template>
-              <span v-else class="warn">没有任何常见代理端口在监听 —— 代理软件没开, 或端口不是 7890/7891/7897/1080/10808</span>
+              <template v-if="proxyTest.configuredReachable === true">该地址可达</template>
+              <span v-else-if="proxyTest.configuredReachable === false" class="warn">
+                连不上 {{ proxyTest.configured }} —— 检查 IP/端口, 或代理软件是否允许局域网连接
+              </span>
+              <template v-else-if="proxyTest.configured === 'auto'">
+                <template v-if="proxyTest.reachable.length">本机监听中: {{ proxyTest.reachable.join(", ") }}</template>
+                <span v-else class="warn">本机没有常见代理端口在监听 —— 代理软件没开, 或端口不是 7890/7891/7897/1080/10808</span>
+              </template>
+              <template v-else>跟随系统代理, 不单独探测</template>
             </span>
           </div>
 

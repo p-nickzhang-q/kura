@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLibrary } from "../src/db/rows";
 import { openRuntime, type Runtime } from "../src/runtime";
-import { countExhausted, countPending } from "../src/tasks/scrape";
+import { MISSING_POSTER_WHERE, countExhausted, countMissingPoster, countPending } from "../src/tasks/scrape";
 
 /**
  * 守住"按库限定条目"那条查询的复杂度。
@@ -79,6 +79,16 @@ describe("按库限定条目的查询不许退化成全表扫", () => {
     const joined = lines.join("\n");
     expect(joined).toContain("LIST SUBQUERY");
     expect(joined).toContain("media_files_library_number");
+  });
+
+  test("缺封面筛选靠 resources 主键做点查, 不扫 resources 表", () => {
+    const joined = plan(`select count(*) from items where ${MISSING_POSTER_WHERE}`).join("\n");
+    // 缺封面本身要扫 items (没有对应的索引列), 但每条只有 1~3 个 url, 点查足够快
+    expect(joined).toContain("SCAN items");
+    expect(joined).toContain("sqlite_autoindex_resources_1");
+    expect(joined).not.toContain("SCAN r");
+    // 真调用不报错, 且与计数一致
+    expect(countMissingPoster(rt)).toBe(50);
   });
 
   test("真调用能跑, 且库过滤真的在生效 (不是算全库)", () => {

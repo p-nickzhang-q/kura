@@ -580,6 +580,13 @@ export interface ListItemOptions {
   tag?: string;
   /** 只看收藏 / 只看没收藏。不给就两边都要。 */
   favorite?: boolean;
+  /**
+   * 只看**还没下到图**的条目。
+   *
+   * 只支持 `poster`: 缩略图与背景都是海报的副产品(裁切/同源), 单独缺一个的情况
+   * 不存在, 所以不给第二个值 —— 多选题会让界面和 CLI 各写一套口径。
+   */
+  missing?: "poster";
   /** 排序。不给就按更新时间倒序 (最近刮到的在最前)。 */
   sort?: ItemSort;
 }
@@ -622,6 +629,27 @@ function itemOrderBy(sort: ItemSort | undefined): string {
   // 空值固定排最后, 与方向无关
   return `order by (${column} is null or ${column} = '') asc, ${column} collate nocase ${direction}`;
 }
+
+/**
+ * 「缺封面」的谓词。
+ *
+ * 口径与 `cachedPoster()` 一致: 展开图裁出来的两份(`#cover` / `#cover-left`)或原图,
+ * 任何一份在 `resources` 表里就算"有海报"。**不碰文件系统** —— 缓存本身就是 resources
+ * 表里的一行, 逐条 stat 在 2 万条目上会把列表拖死(见 known-issues #1)。
+ *
+ * 导出是给查询计划测试用的: 那里的断言必须针对**真实这段 SQL**, 抄一份进测试就成了
+ * 两处会各自漂移的代码。
+ */
+export const MISSING_POSTER_WHERE = (() => {
+  const cached = (column: "poster_urls" | "cover_urls") => `exists (
+    select 1 from json_each(items.${column}) u
+    where exists (
+      select 1 from resources r
+      where r.url = u.value or r.url = u.value || '#cover' or r.url = u.value || '#cover-left'
+    )
+  )`;
+  return `not (${cached("poster_urls")} or ${cached("cover_urls")})`;
+})();
 
 /**
  * 过滤条件集中在一处: listItems 与 countItems 必须用同一套 where,
@@ -689,6 +717,8 @@ function itemFilters(options: Omit<ListItemOptions, "limit" | "offset">): { wher
     where.push(options.favorite ? "items.favorited_at is not null" : "items.favorited_at is null");
   }
 
+  if (options.missing === "poster") where.push(MISSING_POSTER_WHERE);
+
   if (options.q) {
     const like = `%${options.q}%`;
     where.push(`(
@@ -746,6 +776,16 @@ function libraryClause(libraryId: number | undefined): { sql: string; params: un
     sql: " and items.number in (select number from media_files where library_id = ? and number is not null)",
     params: [libraryId],
   };
+}
+
+/**
+ * 缓存里没有海报的条目数。
+ *
+ * 刻意走 countItems 而不是另写一句 count: 界面上的「缺封面 N」和点进去的列表
+ * 必须同口径(尤其"按库"这条), 分两处写迟早对不上。
+ */
+export function countMissingPoster(rt: Runtime, options: { libraryId?: number } = {}): number {
+  return countItems(rt, { missing: "poster", libraryId: options.libraryId });
 }
 
 export function countPending(rt: Runtime, options: { libraryId?: number } = {}): number {

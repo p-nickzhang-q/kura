@@ -68,6 +68,7 @@ import {
   todoRecover,
   countExhausted,
   countFavorites,
+  countMissingPoster,
   setFavorite,
   countPendingTranslation,
   translationStats,
@@ -243,6 +244,7 @@ interface ItemListInput {
   tag?: string;
   state?: "unscraped" | "scraped" | "exhausted";
   favorite?: boolean;
+  missing?: "poster";
   sort?: { field: "updated" | "number" | "title" | "release" | "studio" | "duration" | "favorited"; desc?: boolean };
 }
 
@@ -1299,6 +1301,7 @@ function registerIpc(): void {
       tag: input.tag,
       state: input.state,
       favorite: input.favorite,
+      missing: input.missing,
       sort: input.sort,
     };
     const items = listItems(rt, { ...filters, limit: input.limit ?? 100, offset: input.offset ?? 0 });
@@ -1319,6 +1322,8 @@ function registerIpc(): void {
       exhausted: countExhausted(rt, { libraryId: input.libraryId }),
       // 收藏数不看当前筛选: 侧栏那个入口是"去看收藏", 点进去才套用筛选
       favorites: countFavorites(rt, { libraryId: input.libraryId }),
+      // 缺封面数同理: 它是「去补图」的入口, 不是在当前筛选里再数一遍
+      missingPoster: countMissingPoster(rt, { libraryId: input.libraryId }),
     };
   });
 
@@ -1673,16 +1678,25 @@ function registerIpc(): void {
    */
   handle("proxy:test", async () => {
     const configured = resolveProxy(settings) ?? "";
-    const targets = await Promise.all(
-      proxyCandidates(process.platform).map(async (candidate) => ({
-        candidate,
-        reachable: await probeProxyTarget(candidate, 700),
-      })),
-    );
+    const isAuto = configured === AUTO_PROXY;
+    // 显式地址要探**它自己**: 以前一律探 127.0.0.1 的六个常见端口, 所以填
+    // http://192.168.1.5:7890 时永远报"没有任何常见代理端口在监听" —— 配置其实是好的,
+    // 错的是那句判定。本机候选只在 `auto` 下才有意义: 它要回答的是"该用哪个端口"。
+    const configuredReachable = configured && !isAuto ? await probeProxyTarget(configured, 700) : null;
+    const local = isAuto
+      ? await Promise.all(
+          proxyCandidates(process.platform).map(async (candidate) => ({
+            candidate,
+            reachable: await probeProxyTarget(candidate, 700),
+          })),
+        )
+      : [];
     return {
       configured,
       effective: effectiveProxy.mode === "fixed" ? effectiveProxy.rules : "(Windows 系统代理 / 直连)",
-      reachable: targets.filter((entry) => entry.reachable).map((entry) => entry.candidate),
+      // null = 没填具体地址(跟随系统), 不是"不可达"
+      configuredReachable,
+      reachable: local.filter((entry) => entry.reachable).map((entry) => entry.candidate),
     };
   });
 

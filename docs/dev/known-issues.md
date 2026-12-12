@@ -255,7 +255,7 @@ SEARCH m EXISTS USING COVERING INDEX media_files_library_number (library_id=? AN
 ### 可选做法
 
 1. 界面批量结果里带上图片结果: 至少 `图片 N 张失败`, 点开能看到 `images.error`。
-2. 条目列表给"缺封面"一个可见标记(与下面 roadmap 的筛选配套)。
+2. 条目列表给"缺封面"一个可见标记 —— **已实现 `item list --missing poster` 与界面「缺封面 N」按钮**(0.6.49)。
 
 ### 验收
 

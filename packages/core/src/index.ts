@@ -170,6 +170,7 @@ export type { ItemSort, ItemSortField, ItemView, ScrapeOptions, ScrapePendingOpt
 
 export { detectRetypes, parseFieldList, parseListValue, retypeItem, updateItem } from "./tasks/item";
 export { countFavorites, setFavorite, type FavoriteResult } from "./tasks/favorite";
+export { countMissingPoster } from "./tasks/scrape";
 export type { RetypeCandidate, UpdateItemOptions } from "./tasks/item";
 
 export {
