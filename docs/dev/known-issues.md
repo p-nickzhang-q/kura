@@ -224,3 +224,40 @@ SEARCH m EXISTS USING COVERING INDEX media_files_library_number (library_id=? AN
 - ⬜ 模型超时时的报错能一眼看出是超时, 且带上接口地址
 - ⬜ 慢模型能把超时调大, 不用改代码
 - ⬜ 多个字段失败时汇总能看到总数, 不是只有 title 一条
+
+## 6. 界面批量刮削后没有图, 也看不出图为什么没下 — 未复现
+
+**来源**:B 站 [`BV13BkSzUEBR`](https://www.bilibili.com/video/BV13BkSzUEBR) @SleepySeals(2026-12-12):
+
+> json里的saveImages已经是true，但是刮削时不下载图，需要手动选中再下图。
+
+**状态**:用户报的现象**没有复现**。下面只写代码上能确认的部分, 复现步骤待补。
+
+### 代码上能确认的事实
+
+1. 界面「勾选 → 刮削」走 `scrape:keys` → `scrapeKeysTask`, 里面
+   `saveImages: rest.saveImages ?? rt.settings.saveImages !== false`(`scrape.ts:440`),
+   也就是**默认跟随设置**, 设置的默认值是 `true`(`config.ts:55`)。
+2. 真正下不下图由 `scrapeOnce` 的 `opts.saveImages !== true` 决定(`scrape.ts:265`);
+   下载本身在 `saveItemImages`(`tasks/resources.ts`), 只在"字段落库之后"作为独立一步执行。
+3. 失败**有**返回值: `ImageSaveResult` 带 `error`(种类是网络/403), 或者 `skipped`
+   = `disabled` / `no-url`(`resources.ts`)。
+4. 但这层结果**只进了 CLI 的 JSON**(`scrape` 的结果里有 `images` 字段); 界面批量刮削的
+   报告只收集 `key / ok / fields / error`(`main.ts` 的 `scrape:keys` 里手拼的对象),
+   **`images` 被丢掉**。所以"图没下"在界面上没有任何痕迹, 成功失败都是"刮削完成"。
+
+### 待查(复现后再定论)
+
+- 是**没下**(下载失败: 图床 403 / 没走代理)还是**下了但界面没显示**(`coverUrlsFor` 缓存路径)。
+- CLI 实测对照(2026-12-07, 本机直连): `scrape SSIS-001` 的 `images` 是
+  `{"poster":true,"thumb":true}` —— 说明这条链路本身是通的, 问题更可能出在界面路径或网络。
+
+### 可选做法
+
+1. 界面批量结果里带上图片结果: 至少 `图片 N 张失败`, 点开能看到 `images.error`。
+2. 条目列表给"缺封面"一个可见标记(与下面 roadmap 的筛选配套)。
+
+### 验收
+
+- ⬜ GUI 批量刮削后, 结果里能看到图片下没下、失败原因
+- ⬜ 用 demo 数据复现一次, 把"下了没显示"和"根本没下"分开定性
