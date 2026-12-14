@@ -464,29 +464,28 @@ describe("番号兜底只看库根以内", () => {
   });
 });
 
-describe("待刮削: 缺标题或缺简介, 两个域一样", () => {
-  test("从 nfo 恢复的条目(有标题有简介)不算待刮 —— 番号域也一样", async () => {
+describe("待刮削: 只看有没有标题", () => {
+  test("有标题就算刮过 —— 简介为空、来源只有 nfo 都不算待刮", async () => {
     const rt = await openRuntime({ dataDir: await mkdtemp(join(tmpdir(), "kura-pending-")) });
-    // 影视域: field_sources 只有 nfo(从盘上的 nfo 恢复来的), 标题和简介都有
+    // 影视域: field_sources 只有 nfo(从盘上的 nfo 恢复来的)
     rt.db.run(
       "insert into items (number, content_type, domain, title, plot, field_sources) values ('tmdb:tv:1', '', 'tv', '死神', '简介', '{\"title\":\"nfo\",\"plot\":\"nfo\"}')",
     );
     expect(countPending(rt)).toBe(0);
 
-    // 缺简介 → 仍然待刮
+    // 简介为空 → 不算待刮: 来源本来就可能没有简介, 那些条目永远刮不完
     rt.db.run("update items set plot = null where number = 'tmdb:tv:1'");
-    expect(countPending(rt)).toBe(1);
+    expect(countPending(rt)).toBe(0);
 
-    // 番号域: 以前"只有 nfo 来源"本身就算待刮, 于是从旧库迁移的整库永远挂在待刮削里。
-    // 现在同样只看缺不缺字段。
+    // 番号域: 以前"只有 nfo 来源"本身就算待刮, 于是从旧库迁移的整库永远挂在待刮削里
     rt.db.run(
-      "insert into items (number, content_type, domain, title, plot, field_sources) values ('ABP-123', 'censored', 'av', '某片', '简介', '{\"title\":\"nfo\",\"plot\":\"nfo\"}')",
+      "insert into items (number, content_type, domain, title, plot, field_sources) values ('ABP-123', 'censored', 'av', '某片', null, '{\"title\":\"nfo\"}')",
     );
-    expect(countPending(rt)).toBe(1);
+    expect(countPending(rt)).toBe(0);
 
-    // 有标题没简介 → 待刮 (只有刮削能把简介补回来)
-    rt.db.run("update items set plot = null where number = 'ABP-123'");
-    expect(countPending(rt)).toBe(2);
+    // 标题没了 → 待刮 (没有标题什么都认不出来)
+    rt.db.run("update items set title = null where number = 'ABP-123'");
+    expect(countPending(rt)).toBe(1);
     await rt.close();
   });
 });

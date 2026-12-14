@@ -515,19 +515,19 @@ export async function scrapePending(
 function pendingWhere(prefix = ""): string {
   // 本地条目(ugc)永远不会有来源把它刮干净, 留在待刮清单里只会把批次卡在失败计数上。
   //
-  // 判据只有一条: **缺标题或缺简介**。两个域一样。
+  // 判据只有一条: **没有标题**。两个域一样。
   //
-  // 历史: 番号域以前多看一条"field_sources 里有没有 nfo 之外的来源", 理由是 nfo 只是
-  // 别的工具写的旧快照, 得联网核对一次。可这条规则让"从旧库 nfo 迁移过来"的库永远挂着
-  // 几千条待刮削 —— 内容其实都齐(真机 2602 条里 2523 条有标题有简介), 而刮削未必跑得通
-  // (站点封 IP / 需登录), 那一行于是变成永远消不掉的噪音。
+  // 为什么不再看别的:
+  //  - 简介: **本来就可以为空** —— 不少条目来源就是没给简介 (素人/无码/FC2 尤其常见)。
+  //    把它算成待刮, 那些条目就永远刮不完, 每次批量都白跑一遍。
+  //  - 来源是不是 nfo: 番号域以前要"nfo 之外还有来源"才算刮过, 于是从旧库 nfo 迁移
+  //    过来的整库永远挂在待刮削里 (真机 2602 条 / 2592 条只有 nfo), 而刮削未必跑得通
+  //    (站点封 IP / 需登录) —— 那一行于是变成永远消不掉的噪音。
+  //  - 图: 查图要么逐条读盘, 要么维护索引列, 而待办页的计数只能是纯 SQL
+  //    (known-issues #8 那次假死)。缺图有自己的一行:「缺封面 N」筛选 + 批量下载。
   //
-  // 图片不参与判定: 查图必须逐条读盘 (或维护一份索引), 而待办页的计数只能是纯 SQL ——
-  // 大库上那次假死刚修完 (known-issues #8)。缺图有自己的一行:「缺封面 N」筛选 + 批量下载。
-  return `(${prefix}content_type <> 'ugc' and (
-    ${prefix}title is null or ${prefix}title = ''
-    or ${prefix}plot is null or ${prefix}plot = ''
-  ))`;
+  // 标题是唯一不能没有的东西: 没有它就什么都认不出来。
+  return `(${prefix}content_type <> 'ugc' and (${prefix}title is null or ${prefix}title = ''))`;
 }
 
 export function pendingKeys(

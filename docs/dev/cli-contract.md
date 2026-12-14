@@ -127,8 +127,8 @@ kura doctor --json
 `item list` 的筛选与排序(都可组合):
 `--q` 关键词(番号/标题/原名/片商/厂牌/系列/演员/标签/导演)、`--type`、
 `--actor` `--studio` `--label` `--series` `--director` `--tag` `--library`、
-`--state unscraped|scraped|exhausted`(unscraped = **缺标题或缺简介**;"刮过"不看来源是不是 nfo ——
-从旧库 nfo 迁移过来的条目只要字段齐了就不算待刮; 图不参与判定, 缺图用 `--missing poster`)、
+`--state unscraped|scraped|exhausted`(unscraped = **没有标题**;"刮过"只看这一条 ——
+简介可以为空(来源本来就可能没给)、来源是不是 nfo 也不看; 图不参与判定, 缺图用 `--missing poster`)、
 `--favorite`(只看收藏过的)、
 `--missing poster`(只看**缓存里还没下到海报**的条目 —— 判据是 `resources` 表里有没有这张图,
 不碰文件系统; 只支持 `poster`: 缩略图与背景都是海报的副产品, 不存在单独缺一个的情况)、

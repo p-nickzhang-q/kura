@@ -15,7 +15,7 @@ import { countPending, listItems, pendingKeys, scrape } from "../src/tasks/scrap
  *
  * 这三条约束是连锁的, 少一条这个行为就断:
  *  - NFO 填进来的字段要在 `field_sources` 里标成 `nfo`;
- *  - nfo 把标题与简介都补上了, 条目就不再算"待刮削"(缺字段才待刮);
+ *  - nfo 把标题补上了, 条目就不再算"待刮削"(判据只有标题);
  *  - 重刮时网络值覆盖 NFO 值, 但网络没给的字段用 NFO 兜底(不能被清空)。
  */
 
@@ -60,7 +60,7 @@ describe("nfo 只是种子", () => {
     expect(metadata.fieldSources.series).toBeUndefined();
   });
 
-  test("NFO 把标题和简介都种进去之后, 就不再算待刮削", async () => {
+  test("NFO 把标题种进去之后, 就不再算待刮削", async () => {
     const rt = await openRuntime({ dataDir });
     try {
       const library = createLibrary(rt.db, { name: "旧库", root: libraryRoot });
@@ -77,8 +77,10 @@ describe("nfo 只是种子", () => {
       expect(listItems(rt, { state: "unscraped" })).toEqual([]);
       expect(listItems(rt, { state: "scraped" }).map((item) => item.key)).toEqual(["ABC-123"]);
 
-      // 简介没了 → 又待刮 (只有刮削能补回来)
+      // 简介为空不算待刮 (来源本来就可能没给), 只有"没标题"才待刮
       rt.db.run("update items set plot = null where number = 'ABC-123'");
+      expect(countPending(rt)).toBe(0);
+      rt.db.run("update items set title = null where number = 'ABC-123'");
       expect(countPending(rt)).toBe(1);
     } finally {
       rt.close();

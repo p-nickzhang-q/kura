@@ -95,7 +95,8 @@ describe("按库限定条目的查询不许退化成全表扫", () => {
     // 另一个库里的条目不该被算进这个库
     const other = createLibrary(rt.db, { name: "别的库", root: join(root, "media2"), domain: "video" }).id;
     rt.db.run(
-      `insert into items (number, content_type, title, field_sources, domain) values ('OTHER-001', 'av', 'x', '{}', 'av')`,
+      // 没标题 = 一定算待刮, 用它来验"库过滤真的生效"
+      `insert into items (number, content_type, title, field_sources, domain) values ('OTHER-001', 'av', null, '{}', 'av')`,
     );
     rt.db.run(`insert into media_files (path, library_id, number, size, mtime_ms) values ('/o/1.mp4', ?, 'OTHER-001', 1, 1)`, [
       other,
