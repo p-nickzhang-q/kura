@@ -15,7 +15,7 @@ import { countPending, listItems, pendingKeys, scrape } from "../src/tasks/scrap
  *
  * 这三条约束是连锁的, 少一条这个行为就断:
  *  - NFO 填进来的字段要在 `field_sources` 里标成 `nfo`;
- *  - 只有 `nfo` 来源的条目仍然算"待刮削"(否则永远拿不到网络数据);
+ *  - nfo 把标题与简介都补上了, 条目就不再算"待刮削"(缺字段才待刮);
  *  - 重刮时网络值覆盖 NFO 值, 但网络没给的字段用 NFO 兜底(不能被清空)。
  */
 
@@ -60,7 +60,7 @@ describe("nfo 只是种子", () => {
     expect(metadata.fieldSources.series).toBeUndefined();
   });
 
-  test("只有 NFO 来源的条目仍算待刮削", async () => {
+  test("NFO 把标题和简介都种进去之后, 就不再算待刮削", async () => {
     const rt = await openRuntime({ dataDir });
     try {
       const library = createLibrary(rt.db, { name: "旧库", root: libraryRoot });
@@ -68,12 +68,18 @@ describe("nfo 只是种子", () => {
       // nfo 只由 sync 读入(scan 不再读), 这条路径就是换机器/旧库的场景
       await syncNfo(rt, { libraryId: library.id, apply: true });
 
-      // 标题已经被 NFO 种进去了 —— 但它一次网络请求都没发过
+      // 以前"只有 nfo 来源"本身就等于没刮过 —— 从旧库搬过来的整库于是永远挂在这里。
+      // 现在只看缺不缺字段: 标题和简介都齐了, 就不在待刮清单里。
       expect(getItem(rt, "ABC-123")?.title).toContain("旧库标题");
-      expect(pendingKeys(rt, 10).map((key) => key.value)).toEqual(["ABC-123"]);
+      expect(getItem(rt, "ABC-123")?.plot).toBe("旧库简介");
+      expect(countPending(rt)).toBe(0);
+      expect(pendingKeys(rt, 10)).toEqual([]);
+      expect(listItems(rt, { state: "unscraped" })).toEqual([]);
+      expect(listItems(rt, { state: "scraped" }).map((item) => item.key)).toEqual(["ABC-123"]);
+
+      // 简介没了 → 又待刮 (只有刮削能补回来)
+      rt.db.run("update items set plot = null where number = 'ABC-123'");
       expect(countPending(rt)).toBe(1);
-      expect(listItems(rt, { state: "unscraped" }).map((item) => item.key)).toEqual(["ABC-123"]);
-      expect(listItems(rt, { state: "scraped" })).toEqual([]);
     } finally {
       rt.close();
     }

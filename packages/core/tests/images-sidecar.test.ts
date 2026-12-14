@@ -136,13 +136,13 @@ describe("图片复制到视频旁边", () => {
 });
 
 describe("按刮削状态筛选", () => {
-  test("unscraped 只看没标题的, scraped 只看有标题的", async () => {
+  test("unscraped 只看缺字段的 (标题或简介), scraped 只看齐了的", async () => {
     const { dir, media } = setup();
     const rt = await openRuntime({ dataDir: join(dir, "data") });
     const library = createLibrary(rt.db, { name: "库", root: media });
     await scan(rt, { library });
-    // 用 updateItem 而不是裸 SQL: 手工填的字段会记成 manual 来源, 这才算"刮过"。
-    updateItem(rt, { key: "SSIS-100", patch: { title: "有标题了" } });
+    // 用 updateItem 而不是裸 SQL: 手工填的字段会记成 manual 来源
+    updateItem(rt, { key: "SSIS-100", patch: { title: "有标题了", plot: "有简介了" } });
 
     expect(countItems(rt, { state: "unscraped" })).toBe(0);
     expect(countItems(rt, { state: "scraped" })).toBe(1);

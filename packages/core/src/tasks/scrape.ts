@@ -515,17 +515,18 @@ export async function scrapePending(
 function pendingWhere(prefix = ""): string {
   // 本地条目(ugc)永远不会有来源把它刮干净, 留在待刮清单里只会把批次卡在失败计数上。
   //
-  // "nfo 来源算不算刮过"两个域答案不同:
-  //  - av: nfo 是别的工具生成的旧库快照, 只能当种子, 得联网核对一次
-  //  - video: nfo 就是 Kura 自己写出去的 TMDB 快照 —— 换电脑从 nfo 恢复之后
-  //    field_sources 全是 nfo, 按 av 的规则会被判成"没刮过", 于是恢复完的条目永远
-  //    赖在待刮清单里(真机上 160 条全部如此)。影视域按"缺标题或缺简介"算。
+  // 判据只有一条: **缺标题或缺简介**。两个域一样。
+  //
+  // 历史: 番号域以前多看一条"field_sources 里有没有 nfo 之外的来源", 理由是 nfo 只是
+  // 别的工具写的旧快照, 得联网核对一次。可这条规则让"从旧库 nfo 迁移过来"的库永远挂着
+  // 几千条待刮削 —— 内容其实都齐(真机 2602 条里 2523 条有标题有简介), 而刮削未必跑得通
+  // (站点封 IP / 需登录), 那一行于是变成永远消不掉的噪音。
+  //
+  // 图片不参与判定: 查图必须逐条读盘 (或维护一份索引), 而待办页的计数只能是纯 SQL ——
+  // 大库上那次假死刚修完 (known-issues #8)。缺图有自己的一行:「缺封面 N」筛选 + 批量下载。
   return `(${prefix}content_type <> 'ugc' and (
     ${prefix}title is null or ${prefix}title = ''
-    or (coalesce(${prefix}domain, 'av') = 'av' and not exists (
-      select 1 from json_each(${prefix}field_sources) where json_each.value <> 'nfo'
-    ))
-    or (coalesce(${prefix}domain, 'av') <> 'av' and (${prefix}plot is null or ${prefix}plot = ''))
+    or ${prefix}plot is null or ${prefix}plot = ''
   ))`;
 }
 
