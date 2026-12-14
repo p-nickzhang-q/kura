@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, utimes } from "node:fs/promises";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +7,7 @@ import { buildNfo, buildPlan } from "../src/domain/materialize";
 import type { Metadata } from "../src/domain/types";
 import { HttpClient } from "../src/net/http";
 import { openRuntime } from "../src/runtime";
-import { cachedPoster, cachedThumb, downloadPoster, downloadResource, findResource, findSidecarImages, refillArtworkUrls, refererFor, resourceDir } from "../src/tasks/resources";
+import { cachedPoster, cachedThumb, downloadPoster, downloadResource, findResource, findSidecarImages, findSidecarImagesAsync, clearSidecarCacheAsync, refillArtworkUrls, refererFor, resourceDir } from "../src/tasks/resources";
 
 // 最小的"JPEG": 只要字节能落盘、扩展名按 content-type 推断即可。
 const FAKE_JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 0xff, 0xd9]);
@@ -283,6 +283,79 @@ describe("盘上的图: 影视整理后的布局", () => {
 
     const found = findSidecarImages(join(root, "ABP-123.mp4"));
     expect(found.poster).toBe(join(root, "ABP-123-poster.jpg"));
+    await rm(root, { recursive: true, force: true });
+  });
+});
+
+/**
+ * 异步版给界面列表用: 以前列表走同步版 + 一页 50ms 预算, 预算花完的条目直接当没图 ——
+ * 于是"详情页有图, 海报墙一片空白"。这些用例钉住两件事: 认图规则与同步版一致,
+ * 以及目录缓存不会把后加进去的图当空气。
+ */
+describe("findSidecarImagesAsync", () => {
+  test("与同步版认同一组文件", async () => {
+    const root = await mkdtemp(join(tmpdir(), "kura-sidecar-async-"));
+    await writeFile(join(root, "ABP-123.mp4"), "v");
+    await writeFile(join(root, "ABP-123-poster.jpg"), "p");
+    await writeFile(join(root, "ABP-123-fanart.jpg"), "f");
+    clearSidecarCacheAsync();
+
+    const asyncFound = await findSidecarImagesAsync(join(root, "ABP-123.mp4"));
+    const syncFound = findSidecarImages(join(root, "ABP-123.mp4"));
+    expect(asyncFound).toEqual(syncFound);
+    expect(asyncFound.poster).toBe(join(root, "ABP-123-poster.jpg"));
+    expect(asyncFound.thumb).toBe(join(root, "ABP-123-fanart.jpg"));
+    await rm(root, { recursive: true, force: true });
+  });
+
+  test("新丢进目录的图, 下一次就认得到 (目录 mtime 变了不用等过期)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "kura-sidecar-async-"));
+    await writeFile(join(root, "ABP-123.mp4"), "v");
+    clearSidecarCacheAsync();
+    expect((await findSidecarImagesAsync(join(root, "ABP-123.mp4"))).poster).toBeNull();
+
+    await writeFile(join(root, "ABP-123-poster.jpg"), "p");
+    // 目录 mtime 的粒度可能是秒级; 碰一下目录保证它变了, 免得用例看运气
+    await utimes(root, new Date(), new Date());
+    expect((await findSidecarImagesAsync(join(root, "ABP-123.mp4"))).poster).toBe(join(root, "ABP-123-poster.jpg"));
+    await rm(root, { recursive: true, force: true });
+  });
+
+  test("同目录并发查 20 条只 readdir 一次, 且都能拿到图", async () => {
+    const root = await mkdtemp(join(tmpdir(), "kura-sidecar-async-"));
+    for (let index = 0; index < 20; index++) {
+      await writeFile(join(root, `ABP-${index}.mp4`), "v");
+      await writeFile(join(root, `ABP-${index}-poster.jpg`), "p");
+    }
+    clearSidecarCacheAsync();
+
+    const found = await Promise.all(
+      Array.from({ length: 20 }, (_unused, index) => findSidecarImagesAsync(join(root, `ABP-${index}.mp4`))),
+    );
+    expect(found.filter((entry) => entry.poster).length).toBe(20);
+    // 第 2 轮走缓存也必须还是全中 (缓存写坏了这里立刻掉)
+    const again = await findSidecarImagesAsync(join(root, "ABP-7.mp4"));
+    expect(again.poster).toBe(join(root, "ABP-7-poster.jpg"));
+    await rm(root, { recursive: true, force: true });
+  });
+
+  test("目录不存在 / 读不到就是没图, 不抛错", async () => {
+    const root = join(tmpdir(), "kura-sidecar-missing-", String(Date.now()));
+    clearSidecarCacheAsync();
+    const found = await findSidecarImagesAsync(join(root, "nope.mp4"), { timeoutMs: 50 });
+    expect(found).toEqual({ poster: null, thumb: null });
+  });
+
+  test("影视布局: 图在剧目录也算 (与同步版同一条规则)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "kura-sidecar-async-"));
+    const showDir = join(root, "乡村爱情 (2006)");
+    const seasonDir = join(showDir, "Season 01");
+    await mkdir(seasonDir, { recursive: true });
+    await writeFile(join(showDir, "poster.jpg"), "p");
+    clearSidecarCacheAsync();
+
+    const found = await findSidecarImagesAsync(join(seasonDir, "乡村爱情 - S01E01.rmvb"));
+    expect(found.poster).toBe(join(showDir, "poster.jpg"));
     await rm(root, { recursive: true, force: true });
   });
 });

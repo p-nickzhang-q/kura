@@ -47,7 +47,7 @@ import {
   type Settings,
   findLibrary,
   findResources,
-  findSidecarImages,
+  findSidecarImagesAsync,
   resourceDir,
   getItem,
   listItems,
@@ -284,7 +284,7 @@ function versioned(scheme: "kura-res" | "kura-file", path: string, mtime: number
  * 一条 `in (...)` 查全部缓存、一条 `in (...)` 查全部文件路径, 只剩兜底的 sidecar
  * 需要碰磁盘 (它自带目录缓存)。
  */
-function coverUrlsFor(rt: Runtime, items: CoverItem[], reachable: Set<number>): Map<string, string | null> {
+async function coverUrlsFor(rt: Runtime, items: CoverItem[], reachable: Set<number>): Promise<Map<string, string | null>> {
   const urlsByItem = new Map<string, string[]>();
   const allUrls: string[] = [];
   for (const item of items) {
@@ -312,9 +312,8 @@ function coverUrlsFor(rt: Runtime, items: CoverItem[], reachable: Set<number>): 
   }
 
   if (items.length === 0) return new Map();
-  // 整页共用一个预算 (毫秒): 100 条每条都去 stat 一遍慢盘, 累加起来就是十几秒。
-  let sidecarBudget = 50;
   const result = new Map<string, string | null>();
+  const unresolved: CoverItem[] = [];
   for (const item of items) {
     const urls = urlsByItem.get(item.key) ?? [];
     // 裁好的优先: poster_urls 是 800×537 的包装展开图, 只有 `#cover` 那份是竖版。
@@ -330,20 +329,61 @@ function coverUrlsFor(rt: Runtime, items: CoverItem[], reachable: Set<number>): 
       result.set(item.key, versioned("kura-res", hit.path, hit.mtime));
       continue;
     }
-
-    // 兜底要读目录, 是同步 IO —— 慢盘上单个目录可能几十毫秒, 而它没有超时机制。
-    // 给整页一个预算: 超了就这一页剩下的条目先不显示封面 (下次刷新还能补上),
-    // 不能让一次列表请求把主线程拖成"未响应"。
-    const file = sidecarBudget > 0 ? firstFile.get(item.key) : undefined;
-    let sidecar: string | null = null;
-    if (file) {
-      const started = Date.now();
-      sidecar = findSidecarImages(file).poster;
-      sidecarBudget -= Date.now() - started;
-    }
-    result.set(item.key, sidecar ? versioned("kura-file", sidecar, statMtime(sidecar)) : null);
+    // 缓存里没有: 先按无图占位, 下面再看视频旁边有没有现成的
+    result.set(item.key, null);
+    unresolved.push(item);
   }
+
+  await fillSidecarCovers(unresolved, firstFile, result);
   return result;
+}
+
+/**
+ * 视频旁边现成的图 (别的工具存的 `-poster.jpg`)。
+ *
+ * 以前这里是**同步** readdir + 一页共用 50ms 预算: 预算花完的条目直接当没图。
+ * 可空着的往往就是这些条目 —— 用户看到的是「详情页有图, 海报墙一大片空白」,
+ * 而且顺序固定, 刷新也是同样那几张。
+ *
+ * 现在改成异步 + 各自超时: 慢盘上是后台线程在等, 主线程照常响应。
+ * 不设总预算 —— 少显示几张图换来的那几十毫秒, 不值得。
+ */
+/**
+ * 侧边图 (视频旁边现成的图) 的取数参数。
+ *
+ * 并发 6: 一个目录一次 readdir, 6 条同时在飞够了; 再多只是排队, 反而把盘拖慢。
+ * 单目录 400ms / 整页 1.5s 都只是**兜底**: 正常盘上远用不到, 超时的目录当作没图。
+ * 关键是它不再像旧版那样 —— 预算一花完, 后面所有条目直接判成"没图"。
+ */
+const SIDECAR_CONCURRENCY = 6;
+const SIDECAR_DIR_TIMEOUT_MS = 400;
+const SIDECAR_DEADLINE_MS = 1500;
+
+async function fillSidecarCovers(
+  unresolved: CoverItem[],
+  firstFile: Map<string, string>,
+  result: Map<string, string | null>,
+): Promise<void> {
+  if (unresolved.length === 0) return;
+  // 预算按**整页**算, 不是按条: 一页 60 条全藏在网络盘上时, 后面那几十条不该陪第一条死等。
+  const deadline = Date.now() + SIDECAR_DEADLINE_MS;
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      if (Date.now() >= deadline) return;
+      const index = cursor++;
+      if (index >= unresolved.length) return;
+      const item = unresolved[index]!;
+      const file = firstFile.get(item.key);
+      if (!file) continue;
+      const found = await findSidecarImagesAsync(file, { timeoutMs: SIDECAR_DIR_TIMEOUT_MS });
+      if (!found.poster) continue;
+      result.set(item.key, versioned("kura-file", found.poster, statMtime(found.poster)));
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(SIDECAR_CONCURRENCY, unresolved.length) }, () => worker()),
+  );
 }
 
 function statMtime(path: string): number | undefined {
@@ -1305,7 +1345,7 @@ function registerIpc(): void {
       sort: input.sort,
     };
     const items = listItems(rt, { ...filters, limit: input.limit ?? 100, offset: input.offset ?? 0 });
-    const covers = coverUrlsFor(rt, items, await reachableLibraryIds(rt));
+    const covers = await coverUrlsFor(rt, items, await reachableLibraryIds(rt));
     // 集数角标只对剧集有意义 (电影没有集); 一批 key 查一次, 不是逐条查
     const showKeys = items.filter((item) => item.domain === "tv").map((item) => item.key);
     const stats = episodeStats(rt, showKeys);
@@ -1515,7 +1555,7 @@ function registerIpc(): void {
     const item = getItem(rt, number);
     // 详情面板要显示图, 与列表用同一套解析 (缓存 → 视频旁现成图)
     if (!item) return null;
-    return { ...item, coverUrl: coverUrlsFor(rt, [item], await reachableLibraryIds(rt)).get(item.key) ?? null };
+    return { ...item, coverUrl: (await coverUrlsFor(rt, [item], await reachableLibraryIds(rt))).get(item.key) ?? null };
   });
 
   handle("item:update", (_event, input: { key: string; pin?: string[]; unpin?: string[] }) =>

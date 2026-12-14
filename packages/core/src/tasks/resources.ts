@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
-import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import { decode as decodeJpeg, encode as encodeJpeg } from "jpeg-js";
 import { cropHalf, guessCoverHalf, type Half } from "../domain/crop";
@@ -369,8 +369,39 @@ export function findSidecarImages(videoPath: string): { poster: string | null; t
   // 一个都找不到。真机症状: 盘上明明有 poster.jpg / fanart.jpg, 详情页却说「未缓存 · 下载」。
   const dir = dirname(videoPath);
   const showDir = showDirOf(videoPath);
-  for (const directory of showDir === dir ? [dir] : [dir, showDir]) {
+  for (const directory of sidecarDirsToTry(dir, showDir)) {
     const found = findInDirectory(directory, videoPath);
+    if (found.poster || found.thumb) return found;
+  }
+  return { poster: null, thumb: null };
+}
+
+/** 同目录在前, 剧目录在后; 两者相同就只查一次。 */
+function sidecarDirsToTry(dir: string, showDir: string): string[] {
+  return showDir === dir ? [dir] : [dir, showDir];
+}
+
+/**
+ * 同一件事的**异步**版本, 给界面列表用。
+ *
+ * 为什么必须有第二条路径: 同步版没有超时机制, 一页 60 条里只要有十几条要 readdir,
+ * 慢盘上就是几十毫秒 × N —— 主进程是单线程, 整页列表陪着一起等。上一版靠"一页共用
+ * 50ms 预算"绕开: 预算花完的条目直接当没图。可界面上空着的正是这些条目 ——
+ * 用户看到的是"详情有图, 海报墙一片空白", 而且顺序固定, 刷新也一样空。
+ *
+ * 异步版不设总预算: 每个目录各有一个超时, 读不到就当没有, 不阻塞任何人。
+ * 目录缓存与同步版各存一份 —— 两边的"读到什么"可以不同, 但不能互相污染。
+ */
+export async function findSidecarImagesAsync(
+  videoPath: string,
+  options: { timeoutMs?: number } = {},
+): Promise<{ poster: string | null; thumb: string | null }> {
+  const timeoutMs = options.timeoutMs ?? 500;
+  const dir = dirname(videoPath);
+  for (const directory of sidecarDirsToTry(dir, showDirOf(videoPath))) {
+    const names = await readDirNamesAsync(directory, timeoutMs);
+    if (!names) continue;
+    const found = pickInDirectory(names, directory, videoPath);
     if (found.poster || found.thumb) return found;
   }
   return { poster: null, thumb: null };
@@ -431,10 +462,18 @@ function readDirNames(directory: string): Map<string, string> | null {
 }
 
 function findInDirectory(directory: string, videoPath: string): { poster: string | null; thumb: string | null } {
-  const base = basename(videoPath, extname(videoPath));
-
   const names = readDirNames(directory);
   if (!names) return { poster: null, thumb: null };
+  return pickInDirectory(names, directory, videoPath);
+}
+
+/** 目录里挑图。同步 / 异步两条路径共用一份候选 —— 分开写的话两边认的文件名会慢慢漂。 */
+function pickInDirectory(
+  names: Map<string, string>,
+  directory: string,
+  videoPath: string,
+): { poster: string | null; thumb: string | null } {
+  const base = basename(videoPath, extname(videoPath));
 
   const pick = (candidates: string[]): string | null => {
     for (const name of candidates) {
@@ -452,6 +491,81 @@ function findInDirectory(directory: string, videoPath: string): { poster: string
     // thumb.jpg 名字最贴切, 其次 fanart / backdrop (都是横版)
     thumb: pick([`${base}-thumb`, `${base}-fanart`, "thumb", "fanart", "backdrop"]),
   };
+}
+
+/**
+ * 异步目录缓存。
+ *
+ * 与同步版同构 (按目录 mtime 校验, 读不到的记一段时间), 差别只有两个:
+ *  - 用 `stat` / `readdir` 的异步版 —— 慢盘上等的是后台线程, 不是主线程;
+ *  - 同一目录的并发请求只发一次: 一页 60 条落在同一个目录时只 readdir 一遍。
+ */
+interface AsyncDirCacheEntry {
+  mtime: number | null;
+  names: Map<string, string> | null;
+  at: number;
+}
+
+const sidecarDirsAsync = new Map<string, AsyncDirCacheEntry>();
+const sidecarLoading = new Map<string, Promise<Map<string, string> | null>>();
+
+/** 异步版单独的清缓存入口 —— 不跟界面的同步缓存纠缠。 */
+export function clearSidecarCacheAsync(): void {
+  sidecarDirsAsync.clear();
+}
+
+/** 超时先给 fallback; 真正的 IO 继续在后台跑, 结果丢掉。 */
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolvePromise) => {
+    const timer = setTimeout(() => resolvePromise(fallback), ms);
+    // 定时器不该把进程吊住 (CLI 跑完就该退)
+    (timer as unknown as { unref?: () => void }).unref?.();
+    const settle = (value: T): void => {
+      clearTimeout(timer);
+      resolvePromise(value);
+    };
+    promise.then(settle, () => settle(fallback));
+  });
+}
+
+async function readDirNamesAsync(directory: string, timeoutMs: number): Promise<Map<string, string> | null> {
+  const cached = sidecarDirsAsync.get(directory);
+  if (cached && cached.mtime === null && Date.now() - cached.at < SIDECAR_MISS_TTL_MS) return null;
+
+  const loading = sidecarLoading.get(directory);
+  if (loading) return loading;
+
+  const task = (async (): Promise<Map<string, string> | null> => {
+    const mtime = await withTimeout(
+      stat(directory).then(
+        (info) => info.mtimeMs,
+        () => null,
+      ),
+      timeoutMs,
+      null,
+    );
+    // 目录 mtime 没变 = 还是那批文件, 不必再 readdir
+    if (mtime !== null && cached && cached.mtime === mtime) return cached.names;
+
+    let names: Map<string, string> | null = null;
+    if (mtime !== null) {
+      const entries = await withTimeout(
+        readdir(directory).then(
+          (list) => list,
+          () => null,
+        ),
+        timeoutMs,
+        null,
+      );
+      names = entries ? new Map(entries.map((entry) => [entry.toLowerCase(), entry])) : null;
+    }
+    if (sidecarDirsAsync.size >= SIDECAR_CACHE_LIMIT) sidecarDirsAsync.clear();
+    sidecarDirsAsync.set(directory, { mtime, names, at: Date.now() });
+    return names;
+  })().finally(() => sidecarLoading.delete(directory));
+
+  sidecarLoading.set(directory, task);
+  return task;
 }
 
 /** 整理时用: 已缓存的横版缩略图, 没有网络请求。 */

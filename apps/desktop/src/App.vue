@@ -3012,7 +3012,7 @@ async function testDmm(): Promise<void> {
                 type="button"
                 class="chip"
                 :class="{ on: onlyMissing }"
-                :title="`只看缓存里还没有海报的条目 (共 ${missingTotal} 条) —— 全选后用「下载图片」补`"
+                :title="`只看缓存里还没有海报的条目 (共 ${missingTotal} 条) —— 全选后用「下载图片」补。视频旁边本来就有图的不算缓存, 仍会算在这里`"
                 @click="toggleMissingOnly"
               >
                 缺封面 {{ missingTotal }}
