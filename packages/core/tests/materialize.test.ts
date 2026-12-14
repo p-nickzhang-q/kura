@@ -27,7 +27,22 @@ describe("renderTemplate", () => {
   });
 
   test("空占位符不产生多余分隔", () => {
-    expect(renderTemplate("{series}/{number}", { ...metadata, series: undefined })).toBe("ABC-123");
+    // 维度以外的占位符照旧: 译文没出来时不能把目录名写成「未知标题」
+    expect(renderTemplate("{title_zh}/{number}", { ...metadata, title: "", titleOriginal: "JA" })).toBe("ABC-123");
+  });
+
+  test("维度缺值落在兜底目录, 不再把整层目录吞掉", () => {
+    // 修复前: 没演员 → "ABC-123", 视频被铺到库根, 整理跟没跑一样
+    expect(renderTemplate("{actor}/{number}", { ...metadata, actors: [] })).toBe("未知演员/ABC-123");
+    expect(renderTemplate("{actors}/{number}", { ...metadata, actors: undefined })).toBe("未知演员/ABC-123");
+    expect(renderTemplate("{studio}/{number}", { ...metadata, studio: undefined })).toBe("未知片商/ABC-123");
+    expect(renderTemplate("{label}/{number}", { ...metadata, label: "  " })).toBe("未知厂牌/ABC-123");
+    expect(renderTemplate("{series}/{number}", { ...metadata, series: undefined })).toBe("未知系列/ABC-123");
+    expect(renderTemplate("{year}/{number}", { ...metadata, release_date: undefined })).toBe("未知年份/ABC-123");
+    // 同一段里混着番号: 兜底名要占住它的位置, 不留下悬空的前缀
+    expect(renderTemplate("{actor} - {number}", { ...metadata, actors: [] })).toBe("未知演员 - ABC-123");
+    // 有值的时候不受影响
+    expect(renderTemplate("{actor}/{number}", { ...metadata, actors: ["演员甲"] })).toBe("演员甲/ABC-123");
   });
 });
 

@@ -54,6 +54,25 @@ export interface PlanInput {
 
 const ILLEGAL = /[\\/:*?"<>|]/g;
 
+/**
+ * 维度占位符缺值时的兜底目录名。
+ *
+ * 以前空值会让**整层目录消失**: 「按演员整理」遇到没演员的条目, 视频直接被铺到库根,
+ * 而且不报错、不提示 —— 一堆素人/无码/FC2 片子混在一起, 看上去像整理没生效。
+ * 现在缺这一维就落在「未知演员」这类目录里: 缺什么一眼能看出来, 也不会污染别的片子的目录。
+ *
+ * **只给维度占位符兜底**。`title` / `title_zh` / `release_date` 不兜 —— 译文没出来时
+ * 把目录写成「未知标题」比留在父层更糟 (翻译是可选的展示层, 见 ADR 0004)。
+ */
+export const DIMENSION_FALLBACK: Record<string, string> = {
+  actor: "未知演员",
+  actors: "未知演员",
+  studio: "未知片商",
+  label: "未知厂牌",
+  series: "未知系列",
+  year: "未知年份",
+};
+
 /** 占位符替换 + 文件名消毒。空值渲染成空串, 由调用方决定是否兜底。 */
 export function renderTemplate(template: string, metadata: Metadata, phase?: FileInfo): string {
   const values: Record<string, string> = {
@@ -74,7 +93,10 @@ export function renderTemplate(template: string, metadata: Metadata, phase?: Fil
   };
 
   return template
-    .replace(/\{(\w+)\}/g, (_, key: string) => sanitizeName(values[key] ?? ""))
+    .replace(/\{(\w+)\}/g, (_, key: string) => {
+      const value = (values[key] ?? "").trim();
+      return sanitizeName(value.length > 0 ? value : (DIMENSION_FALLBACK[key] ?? ""));
+    })
     .split("/")
     .map((segment) => segment.trim())
     .filter((segment) => segment.length > 0 && segment !== ".")

@@ -6,7 +6,7 @@ import {
   templatePlaceholders,
   unknownPlaceholders,
 } from "../src/domain/dimensions";
-import { buildPlan, renderTemplate } from "../src/domain/materialize";
+import { buildPlan, DIMENSION_FALLBACK, renderTemplate } from "../src/domain/materialize";
 import type { Metadata } from "../src/domain/types";
 
 const metadata: Metadata = {
@@ -68,10 +68,14 @@ describe("{actor} 与 {actors}", () => {
     expect(renderTemplate("{actors}", metadata)).toBe("演员甲、演员乙");
   });
 
-  test("没有演员时两者都渲染为空, 不产生空目录段", () => {
+  test("没有演员时落进「未知演员」这一层, 不再把视频铺到库根", () => {
+    // 以前两者都渲染成空 → 整层目录消失。空出来的那一层没人看得见,
+    // 一库无演员的片子就全躺在库根, 跟"整理没生效"分不清。
     const bare = { ...metadata, actors: undefined };
-    expect(renderTemplate("{actor}/{number}", bare)).toBe("ABC-123");
-    expect(renderTemplate("{actors}/{number}", bare)).toBe("ABC-123");
+    expect(renderTemplate("{actor}/{number}", bare)).toBe("未知演员/ABC-123");
+    expect(renderTemplate("{actors}/{number}", bare)).toBe("未知演员/ABC-123");
+    // 兜底名的来源集中在一处, 两个占位符必须共用同一个词
+    expect(DIMENSION_FALLBACK.actor).toBe(DIMENSION_FALLBACK.actors);
   });
 });
 
