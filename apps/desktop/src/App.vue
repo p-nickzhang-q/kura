@@ -416,26 +416,17 @@ const updateCheck = ref<{
   error: string | null;
 } | null>(null);
 const updateChecking = ref(false);
-const todoPlan = ref<KuraTodoPlans | null>(null);
+const todoFlags = ref<KuraTodoFlags | null>(null);
+/**
+ * 「空目录」那一行单独问: 它要遍历目录树 (2 万目录约两秒), 和上面两行并行但不互相拖。
+ * null = 预算内没走完, 界面画 `…`。
+ */
+const todoCleanup = ref<boolean | null>(null);
 const todoLoading = ref(false);
 /** 快速切库时防止旧库的数字晚一步写回来。 */
 let todoSeq = 0;
-/**
- * 贵的数字(整理计划 / nfo 差异)要遍历全库再读遍 nfo, 移动硬盘上实测 12 秒。
- * 所以: 只在「待办」页可见时算, 而且**算完存进数据库**(`todo_cache`)。
- * 进页面先拿上次的数字顶着(标出算于几分钟前), 后台再算新的 —— 点一下侧栏不再等 12 秒。
- */
-let todoPlanKey = "";
-let todoPlanRunning = false;
-let todoPlanStale = true;
-/** 当前显示的这份数字是什么时候算的(unix 秒)。0 = 还没算过。 */
-const todoPlanAt = ref(0);
-/** 后台正在重算 —— 界面要能说"数字可能旧, 正在更新" */
-const todoPlanRefreshing = ref(false);
-
-function invalidateTodoPlan(): void {
-  todoPlanStale = true;
-}
+/** 上一轮还在跑时不叠新的: 早退判据很快, 但连点侧栏也会攒一串请求。 */
+let todoFlagsRunning = false;
 
 /**
  * 「从 NFO 恢复」的数字 —— 单独一路, 不等那个 12 秒的整理计划。
@@ -562,7 +553,6 @@ async function refreshAll(): Promise<void> {
   };
 
   errors.value = [];
-  invalidateTodoPlan();
   // 这四个互不依赖, 一起发。原来是一条一条 await: 切库要排队走完 7 个 IPC,
   // 每个几十毫秒, 累计起来就是"点了没反应"的那半秒。
   const [nextInfo, nextConfig, nextLibraries, nextTasks] = await Promise.all([
@@ -628,62 +618,29 @@ async function refreshTodo(): Promise<void> {
     if (seq === todoSeq) todoCounts.value = null;
   }
 
-  // 贵的两行: 页签不在「待办」上就先不算 —— 那两行根本没人看着
-  const key = String(selectedId.value ?? "all");
-  // 本地刚改过东西(扫描/刮削/整理…) → 缓存一定旧, 不用问
-  const localStale = todoPlanStale;
-  const sameKey = todoPlanKey === key && todoPlan.value !== null;
-  todoPlanStale = false;
-
-  if (tab.value === "todo" && !todoPlanRunning) {
-    todoPlanRunning = true;
-    if (!sameKey) todoPlan.value = null;
+  // 贵的那几行只回答"有没有活": 早退判据, 毫秒级。页签不在这时不算 —— 没人看着
+  if (tab.value === "todo" && !todoFlagsRunning) {
+    todoFlagsRunning = true;
+    // 空目录要走目录树, 和上面两行并行发: 它慢也不拖累「可整理 / NFO」
+    void window.kura
+      .todoCleanup(selectedId.value ?? undefined)
+      .then((value) => {
+        if (seq === todoSeq) todoCleanup.value = value;
+      })
+      .catch(() => {
+        if (seq === todoSeq) todoCleanup.value = null;
+      });
     try {
-      // ① 先拿缓存: 不读盘, 立刻就有数字(可能是上次的)
-      const cached = await window.kura.todoPlans(selectedId.value ?? undefined);
-      if (seq !== todoSeq) return;
-      if (cached.plans) {
-        todoPlan.value = cached.plans;
-        todoPlanKey = key;
-        todoPlanAt.value = cached.computedAt ?? 0;
-      }
-
-      // ② 缓存旧了才真算 —— 后台进行, 界面上那两行先显示旧数字
-      if (cached.stale || localStale || !cached.plans) {
-        todoPlanRefreshing.value = true;
-        try {
-          const fresh = await window.kura.todoPlans(selectedId.value ?? undefined, true);
-          if (seq === todoSeq && fresh.plans) {
-            todoPlan.value = fresh.plans;
-            todoPlanKey = key;
-            todoPlanAt.value = fresh.computedAt ?? 0;
-          }
-        } finally {
-          todoPlanRefreshing.value = false;
-        }
-      }
+      const flags = await window.kura.todoFlags(selectedId.value ?? undefined);
+      if (seq === todoSeq) todoFlags.value = flags;
     } catch {
-      // 贵的数字算不出来就不显示, 待办页不能因为一个提示变红
+      // 问不出来就不显示 —— 待办页不能因为一个提示变红
+      if (seq === todoSeq) todoFlags.value = null;
     } finally {
-      todoPlanRunning = false;
+      todoFlagsRunning = false;
     }
   }
   if (seq === todoSeq) todoLoading.value = false;
-}
-
-/** 「算于 3 分钟前」。不自动走表 —— 每次刷新待办都会重算, 够用了。 */
-const todoPlanAgo = computed(() => {
-  if (!todoPlanAt.value) return "";
-  const seconds = Math.max(0, Math.floor(Date.now() / 1000) - todoPlanAt.value);
-  if (seconds < 60) return "刚刚";
-  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;
-  return `${Math.floor(seconds / 3600)} 小时前`;
-});
-
-/** 手动重算那两行(缓存不旧的时候也能点)。 */
-async function forceTodoPlans(): Promise<void> {
-  todoPlanStale = true;
-  await refreshTodo();
 }
 
 interface TodoRow {
@@ -694,6 +651,13 @@ interface TodoRow {
   /** 数字与单位; 还没算出来时给空串, 界面显示「…」 */
   count: number | null;
   unit: string;
+  /**
+   * 贵的那几行只给"有没有活"。
+   *
+   * 计数必须遍历完 (2 万条目跑一次整理干跑 4.7 秒, 全是同步 syscall, 主进程陪着死);
+   * 存在性只要找到第一个。准确数量在点进去的预览里。
+   */
+  flag?: KuraTodoFlag | null;
   tag: "只读" | "网络" | "写磁盘" | "";
   action: string;
   disabled: boolean;
@@ -711,7 +675,7 @@ interface TodoRow {
 const todoRows = computed<TodoRow[]>(() => {
   const counts = todoCounts.value;
   if (!counts) return [];
-  const plan = todoPlan.value;
+  const flags = todoFlags.value;
   const video = isVideoMode.value;
   const rows: TodoRow[] = [];
 
@@ -790,14 +754,14 @@ const todoRows = computed<TodoRow[]>(() => {
   });
 
   if (counts.organizeLibraries > 0) {
-    const organize = plan?.organize ?? null;
     rows.push({
       key: "organize",
       step: "04",
       label: "可整理",
       desc: "会移动文件、复制图片; 先看清单再确认",
-      count: organize ? organize.move : null,
-      unit: organize ? `文件 · ${organize.copyImage} 图` : "",
+      count: null,
+      unit: "",
+      flag: flags?.organize ?? null,
       tag: "写磁盘",
       action: "打开预览",
       disabled: false,
@@ -808,15 +772,14 @@ const todoRows = computed<TodoRow[]>(() => {
       },
     });
 
-    const nfo = plan?.nfo ?? null;
-    const nfoTotal = nfo ? nfo.created + nfo.written : null;
     rows.push({
       key: "nfo",
       step: "05",
       label: "NFO 待回写",
       desc: "Emby / Jellyfin 读的是 .nfo, 库里的改动它还没看到",
-      count: nfoTotal,
-      unit: "条",
+      count: null,
+      unit: "",
+      flag: flags?.nfo ?? null,
       tag: "写磁盘",
       action: "同步",
       disabled: false,
@@ -830,9 +793,10 @@ const todoRows = computed<TodoRow[]>(() => {
     step: String(rows.length + 1).padStart(2, "0"),
     label: "空目录",
     desc: "把片子搬走之后剩下的旧目录; 只删空的, 列清单后确认",
-    // 要真去走一遍磁盘才知道有几个, 首页不算它
+    // 只回答"有没有", 且带预算: 目录树是唯一没法用 SQL 回答的东西
     count: null,
     unit: "",
+    flag: todoCleanup.value === null ? "unknown" : todoCleanup.value ? "todo" : "clear",
     tag: "写磁盘",
     action: "清理",
     disabled: false,
@@ -840,8 +804,8 @@ const todoRows = computed<TodoRow[]>(() => {
     go: cleanupDirs,
   });
 
-  // 第一行"有数字且能做"的 = 建议先做
-  const first = rows.find((row) => !row.disabled && row.count !== null && row.count > 0);
+  // 第一行"确实有活且能做"的 = 建议先做。有数字的看数字, 只给三态行的看 flag
+  const first = rows.find((row) => !row.disabled && ((row.count !== null && row.count > 0) || row.flag === "todo"));
   if (first) first.next = true;
   return rows;
 });
@@ -1358,7 +1322,6 @@ async function recoverNfo(): Promise<void> {
         : "盘上没有带 TMDB id 的 nfo，没什么可恢复的";
       return;
     }
-    invalidateTodoPlan();
     await refreshAll();
     const episodes = result.done.reduce((sum, entry) => sum + entry.episodes, 0);
     const locals = result.done.filter((entry) => entry.local).length;
@@ -1417,7 +1380,6 @@ async function mergeCurrent(): Promise<void> {
   try {
     const result = await window.kura.mergeItem(from, into.trim());
     detail.value = null;
-    invalidateTodoPlan();
     await refreshAll();
     note.value = `已合并: ${result.moved} 个文件并到 ${result.into}，原条目已删除。跑一次整理就能把这块碟和正片放到一起`;
   } catch (err) {
@@ -2930,16 +2892,12 @@ async function testDmm(): Promise<void> {
         <div v-if="tab === 'todo'" class="pane todo-pane">
           <h2 class="pane-title">待办</h2>
           <p class="muted pane-sub">
-            从上往下点就行 —— 每行的数字是「现在还剩多少」, 不是历史累计。
+            从上往下点就行 —— 「现在还剩多少」, 不是历史累计。整理 / NFO / 空目录三行只
+            告诉你有没活 (数一遍要遍历整个库), 准确数量点进去的预览里给。
             <span v-if="selected" class="muted">当前范围: {{ selected.name }}</span>
             <span v-else class="muted">当前范围: 全部库</span>
           </p>
 
-          <p v-if="todoPlanAgo" class="muted todo-stamp">
-            「可整理」「NFO 待回写」两行算于 {{ todoPlanAgo }}
-            <template v-if="todoPlanRefreshing">· 正在重算…</template>
-            <template v-else>· <button type="button" class="link" @click="forceTodoPlans()">重算</button></template>
-          </p>
           <div v-if="!todoCounts" class="muted">正在数…</div>
           <ul v-else class="todo-list">
             <li v-for="row in todoRows" :key="row.key" class="todo-row" :class="{ next: row.next }">
@@ -2953,8 +2911,14 @@ async function testDmm(): Promise<void> {
                 <small>{{ row.desc }}</small>
               </div>
               <div class="todo-num mono">
-                <template v-if="row.count !== null">{{ row.count.toLocaleString("zh-CN") }}</template>
-                <template v-else-if="todoLoading || todoPlan === null">…</template>
+                <!-- 便宜的行给数字; 贵的那三行只给三态 —— 计数要遍历完, 见 todoRows 的注释 -->
+                <template v-if="row.flag !== undefined">
+                  <span v-if="row.flag === 'todo'" class="todo-flag">有待办</span>
+                  <span v-else-if="row.flag === 'clear'" class="todo-clear">已清空</span>
+                  <template v-else>…</template>
+                </template>
+                <template v-else-if="row.count !== null">{{ row.count.toLocaleString("zh-CN") }}</template>
+                <template v-else-if="todoLoading || todoCounts === null">…</template>
                 <template v-else>—</template>
                 <small v-if="row.unit">{{ row.unit }}</small>
               </div>
@@ -6839,21 +6803,6 @@ td.pick {
   line-height: 20px;
 }
 
-.todo-stamp {
-  margin: 0 0 8px;
-}
-
-.todo-stamp .link {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--accent);
-  font-size: inherit;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-  cursor: pointer;
-}
-
 .todo-list {
   list-style: none;
   margin: 0;
@@ -6947,6 +6896,21 @@ td.pick {
   margin-top: 4px;
   color: var(--text-faint);
   font-size: var(--fs-label);
+}
+
+/* 三态比数字小一号: 「有待办」不是一个量, 字号压到和标签同级, 免得读成"有 3 个" */
+.todo-flag,
+.todo-clear {
+  font-size: var(--fs-label);
+  letter-spacing: 0.02em;
+}
+
+.todo-flag {
+  color: var(--accent);
+}
+
+.todo-clear {
+  color: var(--text-faint);
 }
 
 .todo-act {

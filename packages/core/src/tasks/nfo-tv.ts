@@ -12,6 +12,7 @@ import {
   type MovieNfoFields,
   type TvShowNfoFields,
 } from "../domain/nfo-tv";
+import { markNfoWritten } from "../db/nfo-baseline";
 import type { Runtime } from "../runtime";
 import { createTask, runTask, type TaskRow } from "./queue";
 
@@ -247,6 +248,8 @@ export async function exportTvNfo(rt: Runtime, options: TvNfoOptions): Promise<T
   await Promise.all(Array.from({ length: workers }, worker));
 
   for (const entry of results) if (entry) tally(report, entry);
+  // 真写过盘才记基线 (干跑什么都没变)
+  if (options.apply && options.libraryId !== undefined) markNfoWritten(rt, options.libraryId);
   return report;
 }
 

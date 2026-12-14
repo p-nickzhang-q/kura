@@ -40,7 +40,8 @@ contextBridge.exposeInMainWorld("kura", {
   repairPaths: (libraryId) => ipcRenderer.invoke("library:repair-paths", { libraryId }),
   relocateLibrary: (libraryId, root) => ipcRenderer.invoke("library:relocate", { libraryId, root }),
   todoCounts: (libraryId) => ipcRenderer.invoke("todo:counts", { libraryId }),
-  todoPlans: (libraryId, force) => ipcRenderer.invoke("todo:plans", { libraryId, force }),
+  todoFlags: (libraryId) => ipcRenderer.invoke("todo:flags", { libraryId }),
+  todoCleanup: (libraryId) => ipcRenderer.invoke("todo:cleanup", { libraryId }),
   todoRecover: (libraryId) => ipcRenderer.invoke("todo:recover", { libraryId }),
   bindLocalDir: (libraryId, dir, paths, title, type) =>
     ipcRenderer.invoke("file:bind-local", {

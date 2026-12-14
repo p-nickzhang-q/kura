@@ -1,9 +1,10 @@
-import { buildPlan, applyPlan, pruneEmptyDirs, type ApplyResult, type Library, type Plan, type PlanEntry, type PlanInput } from "../domain/materialize";
+import { buildPlan, applyPlan, planTarget, pruneEmptyDirs, type ApplyResult, type Library, type Plan, type PlanEntry, type PlanInput } from "../domain/materialize";
 import type { Metadata } from "../domain/types";
 import { existsSync } from "node:fs";
 import { moveIndexPath } from "../db/rows";
-import { dirname, extname, sep } from "node:path";
+import { dirname, extname, resolve, sep } from "node:path";
 import { parsePhase, rowToMetadata, type ItemRow } from "../db/rows";
+import { markNfoWritten } from "../db/nfo-baseline";
 import type { Runtime } from "../runtime";
 import { cachedPanorama, cachedPoster, cachedThumb, cachedWideThumb, findSidecarImages } from "./resources";
 
@@ -31,6 +32,33 @@ export interface OrganizeReport {
   leftoverDirs?: { dir: string; files: string[] }[];
   /** 删掉的 Kura 自己生成的残留。 */
   removedFiles?: string[];
+}
+
+/**
+ * 这个库还有条目没搬到位吗 —— 只回答**有没有**, 不数, 也不读盘。
+ *
+ * 为什么不用真计划来回答: `organize()` 每条目要 4 次 stat 找人缓存 + 一次 readdir
+ * 找旁路图 (还有同步的), 2 万条目实测 4.7 秒, 慢盘上几十秒, 而且把主进程占死。
+ * 待办页要的是"指路牌", 不是报表 —— 有活就点进去看预览, 那里的数字是准的。
+ *
+ * 判据只有一条: 目标路径和现在不一样 (渲染模板是纯函数)。图片补拷不在这里管 ——
+ * 那要逐条 stat 目标目录, 正是要躲开的东西。
+ */
+export function hasOrganizeWork(rt: Runtime, library: Library): boolean {
+  if (library.organizeEnabled === false) return false;
+  const rows = rt.db.all<ItemRow & { path: string; phase: string | null }>(
+    `select m.path, m.phase, i.*
+     from media_files m join items i on i.number = m.number
+     where m.library_id = ? and m.number is not null`,
+    [library.id],
+  );
+  for (const row of rows) {
+    const metadata = rowToMetadata(row);
+    if (!metadata.title) continue; // 没刮削过的条目不整理
+    const target = planTarget(library.root, library.template, { path: row.path, metadata, phase: parsePhase(row.phase) });
+    if (target !== resolve(row.path)) return true;
+  }
+  return false;
 }
 
 /**
@@ -85,6 +113,8 @@ export async function organize(rt: Runtime, opts: OrganizeOptions): Promise<Orga
   const applied = apply
     ? await applyPlan(plan, { signal: opts.signal, onProgress: opts.onProgress, onResult: opts.onResult })
     : null;
+  // 写完 nfo 记一次基线: 待办页的「NFO 待回写」靠它回答"有没有活" (一条 SQL)
+  if (applied) markNfoWritten(rt, opts.library.id);
 
   // 移动成功后必须同步索引, 否则下一次扫描会把"同一文件的旧路径"判成 removed + added。
   if (applied) {

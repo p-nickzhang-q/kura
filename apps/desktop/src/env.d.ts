@@ -89,10 +89,17 @@ interface KuraTodoCounts {
   organizeLibraries: number;
 }
 
-/** 待办页: 要读磁盘的那一批, 界面先画空再补。 */
-interface KuraTodoPlans {
-  organize: { move: number; writeNfo: number; copyImage: number; skip: number } | null;
-  nfo: { created: number; written: number } | null;
+/**
+ * 待办页贵的那三行: 只回答有没有活。
+ *
+ * todo = 有活 / clear = 没活 / unknown = 没查完 (空目录那一路有预算, 超了就说不知道)。
+ * 数字不在这里 —— 计数要遍历完, 存在性只要找到第一个。
+ */
+type KuraTodoFlag = "todo" | "clear" | "unknown";
+
+interface KuraTodoFlags {
+  organize: KuraTodoFlag;
+  nfo: KuraTodoFlag;
   /**
    * 盘上的 nfo 能直接给出身份、但库里还没绑定 —— 换电脑/换盘时不用重新刮。
    * needsScan = 库里一条文件都还没登记, 数不出来(点恢复会先自动扫一遍)。
@@ -376,14 +383,16 @@ interface KuraBridge {
   }>;
   /** 待办页的便宜数字 (SQL 计数)。 */
   todoCounts(libraryId?: number): Promise<KuraTodoCounts>;
-  /** 待办页的贵数字 (要读磁盘: 整理计划 / nfo 差异)。 */
   /**
-   * 待办那两行贵数字。`force` = 真去读盘算一遍(12 秒); 不传 = 只回答上次算的。
-   * `stale` 为 true 时调用方应该在后台再要一次 force。
+   * 待办页贵的那三行: 只要"有没有活"。
+   *
+   * 以前这里是返回数字, 代价是整库跑一遍整理干跑 (2 万条目 4.7 秒, 全是同步 syscall)。
    */
-  todoPlans(libraryId?: number, force?: boolean): Promise<{ plans: KuraTodoPlans | null; computedAt: number | null; stale: boolean }>;
+  todoFlags(libraryId?: number): Promise<KuraTodoFlags>;
+  /** 空目录: true 有 / false 没有 / null 预算内没走完。走目录树, 所以单独一路。 */
+  todoCleanup(libraryId?: number): Promise<boolean | null>;
   /**
-   * 「从 NFO 恢复」那一行 —— 单独一个通道, 因为 todoPlans 在移动硬盘上要 12 秒,
+   * 「从 NFO 恢复」那一行 —— 单独一个通道, 因为它要读盘扫目录树,
    * 而这一行是换电脑第一眼要看的东西。
    */
   todoRecover(libraryId?: number): Promise<{

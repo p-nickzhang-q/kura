@@ -64,7 +64,8 @@ import {
   exportTvNfo,
   exportTvNfoTask,
   todoCounts,
-  todoPlansCached,
+  todoFlags,
+  hasCleanupWork,
   todoRecover,
   countExhausted,
   countFavorites,
@@ -411,6 +412,10 @@ function statMtime(path: string): number | undefined {
  * 缓存 30 秒, **连"不可达"一起缓存**: 要防的正是这个结论被反复推翻。盘插回来了
  * 最多等 30 秒, 比每翻一页都可能冻几十秒划算得多。
  */
+/** 「空目录」探测结果的短期缓存 (与可达性同一种思路: 把重复的重活挡掉)。 */
+const cleanupProbe = new Map<string, { value: boolean | null; at: number }>();
+const CLEANUP_PROBE_TTL_MS = 30_000;
+
 const libraryReachable = new Map<number, { ok: boolean; at: number }>();
 const REACHABLE_TTL_MS = 30_000;
 /** 同一时刻只探一轮: `refreshAll` 会并发打 libraries / items / todo, 各探一次就是 3 倍等待。 */
@@ -993,7 +998,7 @@ function registerIpc(): void {
   /**
    * 待办页「从 NFO 恢复」那一行的数字。
    *
-   * 单独一个 IPC 而不是并进 `todo:plans`: 后者要跑整理计划(遍历全部文件)+ nfo 比对,
+   * 单独一个 IPC 而不是并进 `todo:flags`: 后者要回答整理有没有活 + 走目录树,
    * 移动硬盘上实测 11.9 秒 —— 而这一行是"换电脑第一眼要看的东西", 等它等于看不到。
    */
   handle("todo:recover", async (_event, input: { libraryId?: number } = {}) =>
@@ -1004,14 +1009,32 @@ function registerIpc(): void {
     todoCounts(mustRuntime(), input?.libraryId === undefined ? {} : { libraryId: input.libraryId }),
   );
 
-  // 默认**不读盘**: 只返回上次算出的数字(GUI 先拿它顶着)。带 `force` 才真算 ——
-  // 整理干跑 + nfo 比对在移动硬盘上要 12 秒, 点一下侧栏就重算一遍毫无道理。
-  handle("todo:plans", async (_event, input: { libraryId?: number; force?: boolean } = {}) =>
-    todoPlansCached(mustRuntime(), {
-      ...(input?.libraryId === undefined ? {} : { libraryId: input.libraryId }),
-      force: input?.force === true,
-    }),
+  /**
+   * 贵的那三行 (整理 / NFO / 空目录) 只回答**有没有活**。
+   *
+   * 以前这里是"整库跑一遍整理干跑 + 逐条读 nfo 比对", 2 万条目 4.7 秒 —— 而且满是
+   * 同步 syscall, 主进程陪着一起阻塞, 用户看到的是「未响应」。存在性判断早退,
+   * 一条目命中就返回, 准确数字点进预览里看。
+   */
+  handle("todo:flags", async (_event, input: { libraryId?: number } = {}) =>
+    todoFlags(mustRuntime(), input?.libraryId === undefined ? {} : { libraryId: input.libraryId }),
   );
+
+  /**
+   * 「空目录」那一行单独问: 它必须走目录树 (2 万目录约 2 秒), 混进 `todo:flags`
+   * 会把「可整理」「NFO」也一起拖慢。三态返回, null = 预算内没走完。
+   */
+  handle("todo:cleanup", async (_event, input: { libraryId?: number } = {}) => {
+    const key = String(input?.libraryId ?? "all");
+    const cached = cleanupProbe.get(key);
+    // 30 秒内问过就直接给: 待办页每次刷新都会来问, 而它每次都要把目录树走一遍
+    if (cached && Date.now() - cached.at < CLEANUP_PROBE_TTL_MS) return cached.value;
+    const value = await hasCleanupWork(mustRuntime(), input?.libraryId === undefined ? {} : { libraryId: input.libraryId });
+    cleanupProbe.set(key, { value, at: Date.now() });
+    // null = 预算内没走完, 不缓存: 下次说不定就完了
+    if (value === null) cleanupProbe.delete(key);
+    return value;
+  });
 
   /**
    * 修「文件搬走了、索引没跟上」的陈旧路径。

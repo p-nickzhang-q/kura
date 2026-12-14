@@ -196,6 +196,28 @@ export async function targetState(source: string, target: string): Promise<Targe
 }
 
 /**
+ * 这个文件在整理后该叫什么 (不带扩展名)。
+ *
+ * 只来自番号与相位 —— 不用旧文件名, 否则改名规则会随文件历史漂移。
+ */
+function baseNameOf(input: Pick<PlanInput, "metadata" | "phase">): string {
+  const number = input.metadata.number ?? input.metadata.key;
+  return input.phase?.cd ? `${number}-cd${input.phase.cd}` : number;
+}
+
+/**
+ * 这个文件整理后该在哪。**纯函数, 不读盘。**
+ *
+ * 单独抽出来是因为"待办"页要回答"还有没有条目没到位" —— 那个判断必须和真计划
+ * 用同一份规则, 否则两边会各说一套。真计划再往上叠目标占用检测 (那要 stat)。
+ */
+export function planTarget(libraryRoot: string, template: string, input: Pick<PlanInput, "path" | "metadata" | "phase">): string {
+  const directory = renderTemplate(template, input.metadata, input.phase);
+  const extension = extname(input.path);
+  return resolve(join(resolve(libraryRoot), directory, `${baseNameOf(input)}${extension}`));
+}
+
+/**
  * 生成整理计划: 算目标路径、查目标占用、拼 NFO 内容。只读磁盘, 不写。
  * 目标一律限制在库根内 —— 模板被改坏时宁可 skip, 也不能把文件搬出库。
  */
@@ -207,8 +229,8 @@ export async function buildPlan(library: Library, inputs: PlanInput[]): Promise<
   for (const input of inputs) {
     const directory = renderTemplate(library.template, input.metadata, input.phase);
     const extension = extname(input.path);
-    const baseName = input.phase.cd ? `${input.metadata.number ?? input.metadata.key}-cd${input.phase.cd}` : (input.metadata.number ?? input.metadata.key);
-    const target = resolve(join(root, directory, `${baseName}${extension}`));
+    const baseName = baseNameOf(input);
+    const target = planTarget(root, library.template, input);
 
     if (target !== root && !target.startsWith(`${root}${sep}`)) {
       entries.push({ action: "skip", from: input.path, to: target, reason: "目标在库根之外" });

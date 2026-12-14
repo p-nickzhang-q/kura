@@ -7,6 +7,7 @@ import { metadataColumns, rowToMetadata, stringify, type ItemRow } from "../db/r
 import { pruneActors, syncItemActors } from "../db/actors";
 import type { Metadata } from "../domain/types";
 import { createTask, runTask, type TaskRow } from "./queue";
+import { markNfoWritten } from "../db/nfo-baseline";
 import type { Runtime } from "../runtime";
 
 /**
@@ -369,6 +370,8 @@ export async function syncNfo(rt: Runtime, options: NfoSyncOptions = {}): Promis
   report.cancelled = options.signal?.aborted === true;
   report.skipped += preSkipped.length;
   report.entries = [...preSkipped, ...entries.filter((entry): entry is NfoSyncEntry => entry !== undefined)];
+  // 真写过盘才记基线: 没 apply 的干跑什么也没变, 记了就是骗待办页说"已经写好了"
+  if (apply && options.libraryId !== undefined) markNfoWritten(rt, options.libraryId);
   return report;
 }
 

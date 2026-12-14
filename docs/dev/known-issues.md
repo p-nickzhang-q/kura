@@ -306,3 +306,43 @@ const file = sidecarBudget > 0 ? firstFile.get(item.key) : undefined;   // 花�
 「缺封面 N」只读 `resources` 表, **不算视频旁边现成的图** —— 所以上面那个库会显示
 「缺封面 60」而墙上 60 张都有图。这是有意的(筛选不能碰文件系统, 见第 1 条),
 按钮的 tooltip 里写清了。真要区分, 得把旁路也纳入判据, 那是另一次权衡。
+
+## 8. 大库上点「待办」动不动就未响应 — ✅ 已修 (0.6.51)
+
+> 用户: 「代办的这个统计计算太慢了（如果影片数量太多），动不动就会未响应」
+
+实测(2 万条目、本机 SSD、页缓存热):
+
+| 待办行 | 原来的算法 | 耗时 |
+|---|---|---:|
+| 未识别 / 待刮削 / 待翻译 | SQL 计数 | 20ms |
+| **可整理** | **整库跑一次 `organize` 干跑** | **4,751ms** |
+| NFO 待回写 | 整库跑 `syncNfo` 干跑(逐条读 .nfo 比对) | 168ms 起, 随条目数线性涨 |
+| 空目录 | 遍历目录树 | 随目录数线性涨 |
+
+未响应的直接原因不是慢, 是这些 syscall 里有**同步**的: `findSidecarImages`(`readdirSync`)、
+`findResource`(`statSync`)。主进程单线程, 2 万条 × 5 次同步 syscall 在移动硬盘上就是几十秒的黑屏。
+
+### 修法
+
+不再数,**只要知道有没有活**(用户提的方向, 比原方案省得多):
+
+- `hasOrganizeWork` / `hasOrganizeVideoWork`: 目标路径 vs 现有路径, 模板渲染是纯函数,
+  **零磁盘 IO**, 命中第一条就返回。
+- `nfoPending`: 写 nfo 时记一次基线(`todo_cache` 里的 `nfo_at:<库>` = 当时 `items.updated_at` 最大值),
+  判断退化成一条 SQL。
+- `hasCleanupWork`: 走目录树, 走到第一个空壳就停, 带预算(默认 1200ms); 超预算返回 `null`(界面 `…`)。
+- 「空目录」单独一个通道 `todo:cleanup`(还带 30 秒缓存): 它慢, 不该把另外两行一起拖住。
+- 界面: 这三行从数字变成 `有待办` / `已清空` / `…`。「算于 3 分钟前 / 重算」整段删掉 —— 不再有贵的数字。
+
+### 验收
+
+- ✅ 2 万条目: `todoCounts` 21ms / `todoFlags` **105ms**(原 4,751ms) / `hasCleanupWork` 单独 2.2s(不阻塞)
+- ✅ GUI(40 条测试库): 整理 + 写 nfo 之前三行都是「有待办」, 之后三行「已清空」
+- ✅ `629 tests pass`, typecheck 通过
+
+### 踩到的坑
+
+`nfoPending` 一开始写的是 `return row !== null`。**bun 的 sqlite 查不到返回 `null`,
+Electron 里的 node:sqlite 返回 `undefined`** —— 桌面端因此永远显示"有待办", 而单测(bun)全绿。
+`db.get()` 的契约本来写的是 `T | undefined`, 一律按真假判断, 别跟 `null` 比。

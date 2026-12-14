@@ -5,7 +5,10 @@ import { join } from "node:path";
 import { createLibrary } from "../src/db/rows";
 import { openRuntime, type Runtime } from "../src/runtime";
 import { scan } from "../src/tasks/scan";
-import { readTodoPlans, todoCounts, todoPlans, todoPlansCached } from "../src/tasks/todo";
+import { todoCounts, todoFlags } from "../src/tasks/todo";
+import { hasOrganizeWork } from "../src/tasks/organize";
+import { hasCleanupWork } from "../src/tasks/organize-video";
+import { markNfoWritten, nfoPending, readNfoBaseline } from "../src/db/nfo-baseline";
 
 let root: string;
 let rt: Runtime;
@@ -29,6 +32,26 @@ async function makeMedia(name: string, files: string[]): Promise<string> {
     await writeFile(target, "x");
   }
   return dir;
+}
+
+/** 番号库: 一个文件一个目录, 顺手给条目写上标题(没标题的条目不整理)。 */
+async function makeAvLibrary(name: string, numbers: string[], options: { template?: string; actor?: string } = {}) {
+  const media = await makeMedia(
+    name,
+    numbers.map((number) => join(number, `${number}.mp4`)),
+  );
+  const library = createLibrary(rt.db, {
+    name,
+    root: media,
+    domain: "av",
+    ...(options.template === undefined ? {} : { template: options.template }),
+  });
+  await scan(rt, { library });
+  const actor = options.actor ?? null;
+  for (const number of numbers) {
+    rt.db.run("update items set title = ?, actors = ? where number = ?", [`${number} 标题`, actor ? JSON.stringify([actor]) : "[]", number]);
+  }
+  return { library, media };
 }
 
 describe("待办数字", () => {
@@ -73,75 +96,133 @@ describe("待办数字", () => {
     expect(counts.organizeLibraries).toBe(2);
   });
 
-  test("只索引的库不产生「可整理」这一行", async () => {
+  test("只索引的库连「可整理」都不亮", async () => {
     const media = await makeMedia("video", [join("某剧", "随便.mkv")]);
     const library = createLibrary(rt.db, { name: "影视库", root: media, domain: "video", organizeEnabled: false });
     await scan(rt, { library });
 
     expect(todoCounts(rt, { libraryId: library.id }).organizeLibraries).toBe(0);
-    // 干跑也直接返回空计划, 不会去算
-    const plans = await todoPlans(rt, { libraryId: library.id });
-    expect(plans.organize).toBeNull();
-  });
-
-  test("整理计划与 nfo 差异: 都不写盘", async () => {
-    const media = await makeMedia("video", [join("某部剧", "某部剧01.mkv"), join("某部剧", "某部剧02.mkv")]);
-    const library = createLibrary(rt.db, { name: "影视库", root: media, domain: "video" });
-    await scan(rt, { library });
-
-    const plans = await todoPlans(rt, { libraryId: library.id });
-    // 没绑过的目录不进计划, 但形状要在 (界面按字段取值, 缺一个就是 undefined 渲染)
-    expect(plans.organize).toEqual({ move: 0, writeNfo: 0, copyImage: 0, skip: 0 });
-    // nfo 那份: 没刮过就没得写, 但必须是个数字而不是抛错
-    expect(plans.nfo).toEqual({ created: 0, written: 0 });
-
-    // 干跑之后磁盘还是原样
-    const { existsSync } = await import("node:fs");
-    expect(existsSync(join(media, "某部剧", "某部剧01.mkv"))).toBe(true);
-    expect(existsSync(join(media, "某部剧", "某部剧01.nfo"))).toBe(false);
+    expect(hasOrganizeWork(rt, library)).toBe(false);
   });
 });
 
-describe("待办两行贵数字的缓存", () => {
-  test("没算过 → plans 为 null 且 stale; 算完 → 有数字且不 stale", async () => {
-    const rt = await openRuntime({ dataDir: await mkdtemp(join(tmpdir(), "kura-todo-cache-")) });
-    // 一个没有库的库: 整理计划是空的, 但"算过"这件事本身要能被记住
-    expect(readTodoPlans(rt).plans).toBeNull();
-    expect(readTodoPlans(rt).stale).toBe(true);
+/**
+ * 存在性判断: 待办页只要知道"有没有活"。
+ *
+ * 以前这里数数字, 代价是整库跑一遍整理干跑 —— 2 万条目 4.7 秒, 全是同步 syscall,
+ * 主进程陪着一起阻塞, 用户看到「未响应」。
+ */
+describe("可整理: 只回答有没有", () => {
+  test("条目还在旧位置 → 有活; 已经搬到模板位置 → 没活", async () => {
+    const { library, media } = await makeAvLibrary("av", ["ABP-123", "SSIS-001"], {
+      template: "{actor}/{number}",
+      actor: "演员甲",
+    });
+    expect(hasOrganizeWork(rt, library)).toBe(true);
 
-    const computed = await todoPlansCached(rt, { force: true });
-    expect(computed.stale).toBe(false);
-    expect(computed.plans).not.toBeNull();
-    expect(computed.computedAt).toBeGreaterThan(0);
+    // 把文件搬到模板算出的位置 (等价于整理跑过一次)
+    const { rename } = await import("node:fs/promises");
+    const targetDir = join(media, "演员甲", "ABP-123");
+    await mkdir(targetDir, { recursive: true });
+    await rename(join(media, "ABP-123", "ABP-123.mp4"), join(targetDir, "ABP-123.mp4"));
+    rt.db.run("update media_files set path = ? where path = ?", [join(targetDir, "ABP-123.mp4"), join(media, "ABP-123", "ABP-123.mp4")]);
+    // 另一个还没搬 —— 一条就够
+    expect(hasOrganizeWork(rt, library)).toBe(true);
 
-    // 不带 force = 只读缓存, 不再算
-    const cached = await todoPlansCached(rt);
-    expect(cached.plans).toEqual(computed.plans);
-    expect(cached.stale).toBe(false);
-    await rt.close();
+    const targetDir2 = join(media, "演员甲", "SSIS-001");
+    await mkdir(targetDir2, { recursive: true });
+    await rename(join(media, "SSIS-001", "SSIS-001.mp4"), join(targetDir2, "SSIS-001.mp4"));
+    rt.db.run("update media_files set path = ? where path = ?", [join(targetDir2, "SSIS-001.mp4"), join(media, "SSIS-001", "SSIS-001.mp4")]);
+    expect(hasOrganizeWork(rt, library)).toBe(false);
   });
 
-  test("库里的数据比缓存新 → stale(下次会重算)", async () => {
-    const rt = await openRuntime({ dataDir: await mkdtemp(join(tmpdir(), "kura-todo-cache-")) });
-    const library = createLibrary(rt.db, { name: "库", root: join(tmpdir(), "kura-todo-cache-root"), domain: "video" });
-    await todoPlansCached(rt, { libraryId: library.id, force: true });
-    expect(readTodoPlans(rt, { libraryId: library.id }).stale).toBe(false);
-
-    // 往索引里塞一行更"新"的文件记录, 等价于"扫描过了"
-    rt.db.run(
-      "insert into media_files (path, library_id, size, mtime_ms, seen_at) values (?, ?, 1, 1, unixepoch() + 60)",
-      [join(tmpdir(), "kura-todo-cache-root", "a.mp4"), library.id],
-    );
-    expect(readTodoPlans(rt, { libraryId: library.id }).stale).toBe(true);
-    await rt.close();
+  test("没刮削的条目不参与判断 (整理也跳过它们)", async () => {
+    const media = await makeMedia("av", [join("ABP-123", "ABP-123.mp4")]);
+    const library = createLibrary(rt.db, { name: "av", root: media, domain: "av", template: "{studio}/{number}" });
+    await scan(rt, { library });
+    // 没有标题 → 整理不会动它 → 不该说"有活"
+    expect(hasOrganizeWork(rt, library)).toBe(false);
   });
 
-  test("作用域分开存: 换了库拿到的是 null, 不是别的库的数字", async () => {
-    const rt = await openRuntime({ dataDir: await mkdtemp(join(tmpdir(), "kura-todo-cache-")) });
-    const a = createLibrary(rt.db, { name: "A", root: join(tmpdir(), "kura-todo-cache-a"), domain: "video" });
-    await todoPlansCached(rt, { libraryId: a.id, force: true });
-    expect(readTodoPlans(rt, { libraryId: a.id }).plans).not.toBeNull();
-    expect(readTodoPlans(rt, { libraryId: a.id + 99 }).plans).toBeNull();
-    await rt.close();
+  test("一次磁盘都不读: 文件根本不存在也照样判断", async () => {
+    const { library } = await makeAvLibrary("av", ["ABP-123"], { template: "{actor}/{number}", actor: "演员甲" });
+    await rm(join(root, "av"), { recursive: true, force: true });
+    // 库根都没了, 纯计算仍然给出正确答案
+    expect(hasOrganizeWork(rt, library)).toBe(true);
+  });
+});
+
+describe("NFO 待回写: 靠基线回答", () => {
+  test("从没写过 nfo → 有活; 记过基线且之后没改 → 没活; 再改 → 又有活", async () => {
+    const { library } = await makeAvLibrary("av", ["ABP-123", "SSIS-001"]);
+    expect(nfoPending(rt, library.id)).toBe(true);
+    expect(readNfoBaseline(rt, library.id)).toBeNull();
+
+    markNfoWritten(rt, library.id);
+    expect(nfoPending(rt, library.id)).toBe(false);
+
+    // 改一条 (updated_at 推到基线之后) → 又该回写了
+    rt.db.run("update items set title = '改过的标题', updated_at = unixepoch() + 60 where number = 'ABP-123'");
+    expect(nfoPending(rt, library.id)).toBe(true);
+  });
+
+  test("基线按库分开: 另一个库没写过 nfo, 不会因为 A 写过就说没活", async () => {
+    const a = await makeAvLibrary("a", ["ABP-123"]);
+    const b = await makeAvLibrary("b", ["SSIS-001"]);
+    markNfoWritten(rt, a.library.id);
+    expect(nfoPending(rt, a.library.id)).toBe(false);
+    expect(nfoPending(rt, b.library.id)).toBe(true);
+  });
+});
+
+describe("空目录: 只回答有没有, 且带预算", () => {
+  test("只剩 Kura 生成物的目录算空壳; 有片子的不算", async () => {
+    const media = await makeMedia("v", [
+      join("某剧 (2001)", "poster.jpg"),
+      join("某剧 (2001)", "tvshow.nfo"),
+      join("还有片子的剧", "随便.mkv"),
+    ]);
+    const library = createLibrary(rt.db, { name: "v", root: media, domain: "video" });
+    expect(await hasCleanupWork(rt, { libraryId: library.id })).toBe(true);
+
+    // 往里丢一个视频 → 不再是空壳
+    await writeFile(join(media, "某剧 (2001)", "第1集.mkv"), "x");
+    expect(await hasCleanupWork(rt, { libraryId: library.id })).toBe(false);
+  });
+
+  test("预算用完 → null (界面显示「…」), 不假装知道", async () => {
+    const media = await makeMedia("v", [join("某剧", "随便.mkv")]);
+    const library = createLibrary(rt.db, { name: "v", root: media, domain: "video" });
+    expect(await hasCleanupWork(rt, { libraryId: library.id, budgetMs: 0 })).toBeNull();
+  });
+});
+
+describe("todoFlags: 整理与 NFO 一起问", () => {
+  test("新扫的番号库: 整理有活、nfo 有活", async () => {
+    const { library } = await makeAvLibrary("av", ["ABP-123"], { template: "{actor}/{number}", actor: "演员甲" });
+    const flags = await todoFlags(rt, { libraryId: library.id });
+    expect(flags.organize).toBe("todo");
+    expect(flags.nfo).toBe("todo");
+  });
+
+  test("整理 + 写完 nfo 之后: 两行都清", async () => {
+    const { library } = await makeAvLibrary("av", ["ABP-123"], { template: "{actor}/{number}", actor: "演员甲" });
+    const { organize } = await import("../src/tasks/organize");
+    await organize(rt, { library, apply: true });
+
+    const flags = await todoFlags(rt, { libraryId: library.id });
+    // 整理把文件搬到模板位置, 顺手写了 nfo 并记了基线
+    expect(flags.organize).toBe("clear");
+    expect(flags.nfo).toBe("clear");
+    // 空目录单独问 (走目录树, 不在 todoFlags 里)
+    expect(await hasCleanupWork(rt, { libraryId: library.id })).toBe(false);
+  });
+
+  test("读不到的库不参与: 盘没插时不说一堆有活", async () => {
+    const { library } = await makeAvLibrary("av", ["ABP-123"], { template: "{actor}/{number}", actor: "演员甲" });
+    await rm(join(root, "av"), { recursive: true, force: true });
+    const flags = await todoFlags(rt, { libraryId: library.id });
+    expect(flags.organize).toBe("clear");
+    expect(flags.nfo).toBe("clear");
   });
 });

@@ -2,21 +2,23 @@ import type { Runtime } from "../runtime";
 import { isLibraryReachable } from "../db/volume";
 import { findLibrary, listLibraries } from "../db/rows";
 import { countUnrecognized } from "./bind";
-import { syncNfo } from "./nfo-sync";
-import { exportTvNfo } from "./nfo-tv";
-import { organize } from "./organize";
-import { organizeVideo } from "./organize-video";
+import { hasOrganizeVideoWork } from "./organize-video";
+import { hasOrganizeWork } from "./organize";
+import { nfoPending } from "../db/nfo-baseline";
 import { recoverFromNfo } from "./nfo-recover";
 import { countFiles } from "./scan";
 import { countPending } from "./scrape";
 import { countPendingTranslation } from "./translate";
 
 /**
- * "待办"页要的数字。
+ * "待办"页要的东西, 分两种问法:
  *
- * 拆成两次调用是刻意的: 便宜的(数行/数目录)立刻返回, 贵的(要读磁盘算整理计划、
- * 要逐个读 .nfo 比对)在旁边慢慢补 —— 首页不该为了一个数字卡住几百毫秒, 尤其库在
- * 移动硬盘上时。
+ *  - `todoCounts()` —— 便宜的, 全是 SQL 计数, 毫秒级, 给数字;
+ *  - `todoFlags()`  —— 贵的那三行 (整理 / NFO / 空目录), **只回答有没有**。
+ *
+ * 为什么不再给那三行数字: 数字必须遍历完 (2 万条目跑一次整理干跑 4.7 秒, 还全是
+ * 同步 syscall, 主进程陪着一起死); 存在性只要找到第一个。待办页是"指路牌",
+ * 准确数量点进去的预览里给。
  */
 
 /** 便宜的: 全是 SQL 计数, 毫秒级。 */
@@ -30,12 +32,19 @@ export interface TodoCounts {
   organizeLibraries: number;
 }
 
-/** 贵的: 要读磁盘。 */
-export interface TodoPlans {
-  /** 整理会动多少 (dry run); 没有允许整理的库时为 null。 */
-  organize: { move: number; writeNfo: number; copyImage: number; skip: number } | null;
-  /** nfo 与库不一致的条数; 算不出来(异常)时为 null。 */
-  nfo: { created: number; written: number } | null;
+/**
+ * 三态: 有活 / 没活 / 没查完。
+ *
+ * 待办页要的是"指路牌": 点进去才知道有多少。所以贵的那几行只回答**有没有** ——
+ * 计数必须遍历完, 存在性只要找到第一个 (见 `hasOrganizeWork` / `hasCleanupWork`)。
+ */
+export type TodoFlag = "todo" | "clear" | "unknown";
+
+export interface TodoFlags {
+  /** 有允许整理的库, 且至少一条目目标路径与现在不一样。 */
+  organize: TodoFlag;
+  /** 库里的改动还没写进 .nfo。 */
+  nfo: TodoFlag;
 }
 
 /**
@@ -102,119 +111,35 @@ export function todoCounts(rt: Runtime, options: { libraryId?: number } = {}): T
 }
 
 /**
- * 待办缓存能活多久。
+ * 贵的那两行 (整理 / NFO): 只回答有没有活。
  *
- * 半小时是"够久, 又不至于在文件被外部搬走之后还骗人"的折中: 真正的失效靠
- * `stamp`(库里数据比缓存新就重算), TTL 只兜"盘上被人手动动过"这种查不到的情况。
- */
-const TODO_CACHE_TTL_SECONDS = 30 * 60;
-
-/** 缓存键: 一个作用域一份(`all` 或 `lib:3`)。 */
-function cacheKeyOf(libraryId?: number): string {
-  return libraryId === undefined ? "all" : `lib:${libraryId}`;
-}
-
-/**
- * 库数据的"最新时刻" —— 比缓存新就说明该重算了。
+ * 全是 SQL 或纯计算 —— 和以前的"整库跑一遍 organize 干跑"完全不是一回事
+ * (2 万条目 4.7 秒 → 200 毫秒)。
  *
- * 用 `media_files.seen_at` + `items.updated_at`: 扫描、刮削、绑文件都会推它。
- * 磁盘上被人手动挪走的文件查不到, 那是 TTL 兜的。
+ * "空目录"不在这里: 它必须走目录树, 2 万目录要两秒, 会把这两行一起拖慢。
+ * 它单独一个通道 (`hasCleanupWork`), 界面并行去要。
  */
-function dataStamp(rt: Runtime): number {
-  const row = rt.db.get<{ stamp: number | null }>(
-    `select max(
-       (select coalesce(max(seen_at), 0) from media_files),
-       (select coalesce(max(updated_at), 0) from items)
-     ) as stamp`,
-  );
-  return row?.stamp ?? 0;
-}
-
-export interface CachedTodoPlans {
-  plans: TodoPlans | null;
-  /** 这份数字是什么时候算的(unix 秒)。null = 从没算过。 */
-  computedAt: number | null;
-  /** true = 需要用 `force` 再调一次。 */
-  stale: boolean;
-}
-
-/** 只读缓存, 绝不读盘。进页面第一帧用这个。 */
-export function readTodoPlans(rt: Runtime, options: { libraryId?: number } = {}): CachedTodoPlans {
-  const key = cacheKeyOf(options.libraryId);
-  const row = rt.db.get<{ payload: string; computed_at: number }>(
-    "select payload, computed_at from todo_cache where key = ?",
-    [key],
-  );
-  if (!row) return { plans: null, computedAt: null, stale: true };
-  let plans: TodoPlans;
-  try {
-    plans = JSON.parse(row.payload) as TodoPlans;
-  } catch {
-    // 缓存坏了就当没有 —— 绝不能因为一行坏 JSON 让待办页整页打不开
-    return { plans: null, computedAt: null, stale: true };
-  }
-  const age = Math.floor(Date.now() / 1000) - row.computed_at;
-  return { plans, computedAt: row.computed_at, stale: row.computed_at < dataStamp(rt) || age > TODO_CACHE_TTL_SECONDS };
-}
-
-/**
- * 带缓存的一版: `force` 才真算, 否则只回答"有没有能用的旧数字"。
- * 算完顺手写库, 下次进来直接有。
- */
-export async function todoPlansCached(rt: Runtime, options: { libraryId?: number; force?: boolean } = {}): Promise<CachedTodoPlans> {
-  if (!options.force) return readTodoPlans(rt, options);
-  const plans = await todoPlans(rt, options);
-  rt.db.run(
-    "insert into todo_cache (key, payload, computed_at) values (?, ?, unixepoch()) on conflict(key) do update set payload = excluded.payload, computed_at = excluded.computed_at",
-    [cacheKeyOf(options.libraryId), JSON.stringify(plans)],
-  );
-  return { plans, computedAt: Math.floor(Date.now() / 1000), stale: false };
-}
-
-export async function todoPlans(rt: Runtime, options: { libraryId?: number } = {}): Promise<TodoPlans> {
-  // 先剔掉读不到的库: 干跑要遍历整棵树, 而离线盘上一次 stat 就是一次系统超时。
-  // 实测三块离线盘让这个函数跑了 22505ms —— 界面在等它, 用户看到"未响应"。
+export async function todoFlags(rt: Runtime, options: { libraryId?: number } = {}): Promise<TodoFlags> {
   const scoped = scopeLibraries(rt, options.libraryId);
-  const reachable = new Set<number>();
+  // 读不到的库不参与: 待办页不该为了"盘没插"说一堆有活
+  const reachable: typeof scoped = [];
   await Promise.all(
     scoped.map(async (library) => {
-      if (await isLibraryReachable(library.root)) reachable.add(library.id);
+      if (await isLibraryReachable(library.root)) reachable.push(library);
     }),
   );
-  const libraries = scoped.filter((library) => library.organizeEnabled !== false && reachable.has(library.id));
 
-  const total = { move: 0, writeNfo: 0, copyImage: 0, skip: 0 };
-  for (const library of libraries) {
-    const report =
-      library.domain === "video" ? await organizeVideo(rt, { library }) : await organize(rt, { library });
-    total.move += report.plan.summary.move;
-    total.writeNfo += report.plan.summary.writeNfo;
-    total.copyImage += report.plan.summary.copyImage;
-    total.skip += report.plan.summary.skip;
-  }
-
-  // 整库干跑一次只为了数"有多少份 nfo 落后": 这里不写盘, 也不改库。
-  // 两个域两套 nfo, 必须分开算 —— 拿 av 那套去数影视, 数字会永远清不掉。
-  let nfo: TodoPlans["nfo"] = null;
-  try {
-    let created = 0;
-    let written = 0;
-    for (const library of scoped.filter((item) => reachable.has(item.id))) {
-      if (library.domain === "av") {
-        const report = await syncNfo(rt, { libraryId: library.id });
-        created += report.created;
-        written += report.written;
-      } else {
-        const report = await exportTvNfo(rt, { libraryId: library.id, apply: false });
-        created += report.created;
-        written += report.updated;
-      }
+  let organize: TodoFlag = "clear";
+  for (const library of reachable) {
+    if (library.organizeEnabled === false) continue;
+    const work = library.domain === "video" ? hasOrganizeVideoWork(rt, library) : hasOrganizeWork(rt, library);
+    if (work) {
+      organize = "todo";
+      break;
     }
-    nfo = { created, written };
-  } catch {
-    // 数不出来就不显示数字 —— 首页不能因为一个可选提示变红。
-    nfo = null;
   }
 
-  return { organize: libraries.length === 0 ? null : total, nfo };
+  const nfo: TodoFlag = reachable.some((library) => nfoPending(rt, library.id)) ? "todo" : "clear";
+
+  return { organize, nfo };
 }

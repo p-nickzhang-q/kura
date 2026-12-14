@@ -55,7 +55,7 @@ export {
   siteKey,
 } from "./domain/identify";
 export { aggregate, mergeWithPinned } from "./domain/aggregate";
-export { applyPlan, buildNfo, buildPlan, escapeXml, renderTemplate, targetState } from "./domain/materialize";
+export { applyPlan, buildNfo, buildPlan, DIMENSION_FALLBACK, escapeXml, planTarget, renderTemplate, targetState } from "./domain/materialize";
 export type { ApplyResult, Library, Plan, PlanEntry, PlanInput, TargetState } from "./domain/materialize";
 
 export { defaultSources, DEFAULT_ROUTES, createRegistry, fixtureSource, routeFor, sourceAvailability } from "./sources";
@@ -137,14 +137,13 @@ export { bindManyTask, type BindManyItem, type BindManyOptions, type BindManyRes
 export { openAliasEngine, createAliasEngine, parseAliasResponse, type AliasEngine, type AliasGuess } from "./llm/ai-title";
 export {
   todoCounts,
-  todoPlans,
-  todoPlansCached,
-  readTodoPlans,
+  todoFlags,
   todoRecover,
-  type CachedTodoPlans,
   type TodoCounts,
-  type TodoPlans,
+  type TodoFlag,
+  type TodoFlags,
 } from "./tasks/todo";
+export { markNfoWritten, nfoPending, readNfoBaseline } from "./db/nfo-baseline";
 export { mergeItems, type MergeResult } from "./tasks/merge";
 export { repairIndexPaths, type PathRepair, type PathRepairReport } from "./tasks/repair";
 export {
@@ -198,7 +197,7 @@ export { cancelTask, createTask, deleteTask, finishTask, getTask, listTasks, mar
 export type { TaskFailure, TaskRow, TaskRun, TaskStatus } from "./tasks/queue";
 export { redact, TaskLog, taskLogFiles } from "./observability/task-log";
 
-export { organize } from "./tasks/organize";
-export { cleanupEmptyDirs, episodeBaseName, folderName, organizeVideo } from "./tasks/organize-video";
+export { hasOrganizeWork, organize } from "./tasks/organize";
+export { cleanupEmptyDirs, episodeBaseName, folderName, hasCleanupWork, hasOrganizeVideoWork, organizeVideo } from "./tasks/organize-video";
 export type { CleanupReport, VideoOrganizeReport } from "./tasks/organize-video";
 export type { OrganizeOptions, OrganizeReport } from "./tasks/organize";

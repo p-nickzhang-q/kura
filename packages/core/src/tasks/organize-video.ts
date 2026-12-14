@@ -17,6 +17,7 @@ import {
   type PlanEntry,
 } from "../domain/materialize";
 import { renderEpisodeNfo, renderMovieNfo, renderTvShowNfo } from "../domain/nfo-tv";
+import { markNfoWritten } from "../db/nfo-baseline";
 import type { Runtime } from "../runtime";
 import { findResource } from "./resources";
 import { parseImageSize } from "../domain/image";
@@ -148,6 +149,73 @@ function parseList(json: string | null): string[] {
 /** 目标必须在库根内 —— 片名里带 `../` 或盘符时宁可不搬。 */
 function insideRoot(root: string, target: string): boolean {
   return target === root || target.startsWith(`${root}${sep}`);
+}
+
+/**
+ * 这个影视库还有条目没搬到位吗 —— 只回答**有没有**, 不数, 不读盘。
+ *
+ * 判据与真计划**同一批 helper** (`folderName` / `episodeBaseName` / `seasonFolder`),
+ * 只做"文件名与目标位置全靠算"的那部分: 目标被占用、两个文件抢同一目标这些要 stat
+ * 才知道的细节留给真计划。所以它可能说"有活"而预览里是 3 个 skip —— 那是保守的方向。
+ *
+ * 影视库的条目数通常远小于番号库, 但文件数可能过万, 所以这里同样一条都不 stat。
+ */
+export function hasOrganizeVideoWork(rt: Runtime, library: Library): boolean {
+  if (library.organizeEnabled === false) return false;
+  const root = resolve(library.root);
+  const rows = rt.db.all<ItemFilesRow>(
+    `select i.number, i.title, i.title_original, i.domain, i.release_date, i.plot, i.studio,
+            i.duration_min, i.tags, i.actors, i.content_type,
+            m.path, m.season, m.episode, m.phase
+     from media_files m join items i on i.number = m.number
+     where m.library_id = ? and i.domain in ('tv', 'movie')
+     order by i.number, m.season, m.episode, m.path`,
+    [library.id],
+  );
+
+  const byItem = new Map<string, ItemFilesRow[]>();
+  for (const row of rows) {
+    const list = byItem.get(row.number);
+    if (list) list.push(row);
+    else byItem.set(row.number, [row]);
+  }
+
+  const inPlace = (from: string, to: string): boolean => normalizeForCompare(resolve(from)) === normalizeForCompare(to);
+
+  for (const files of byItem.values()) {
+    const head = files[0]!;
+    if (!head.title) continue; // 没刮削的不整理
+    const folder = folderName(head.title, yearOf(head.release_date));
+    let dir = resolve(join(root, folder));
+    // 与真计划同一个例外: 目录名只差空白时不搬, 拿现有目录当目标
+    const currentDir = dirname(files[0]!.path);
+    if (normalizeForCompare(currentDir) === normalizeForCompare(dir)) dir = currentDir;
+    if (!(dir === root || dir.startsWith(`${root}${sep}`))) continue; // 目标在库外, 真计划会跳过
+
+    if (head.content_type === "ugc") {
+      for (const file of files) if (!inPlace(file.path, resolve(join(dir, basename(file.path))))) return true;
+      continue;
+    }
+
+    if (head.domain === "movie") {
+      const base = folder;
+      const cdOf = (row: ItemFilesRow): number | null => parsePhase(row.phase)?.cd ?? null;
+      const primary = files.find((row) => cdOf(row) === null);
+      // 正片没有 cd 标记时才算; 全是分碟就只比 cdN 那些
+      if (primary && !inPlace(primary.path, resolve(join(dir, `${base}${extname(primary.path)}`)))) return true;
+      for (const disc of files.filter((row) => cdOf(row) !== null)) {
+        if (!inPlace(disc.path, resolve(join(dir, `${base} - cd${cdOf(disc)}${extname(disc.path)}`)))) return true;
+      }
+      continue;
+    }
+
+    for (const file of files) {
+      if (file.season === null || file.episode === null) continue; // 真计划会 skip
+      const base = episodeBaseName(head.title, file.season, file.episode);
+      if (!inPlace(file.path, resolve(join(dir, seasonFolder(file.season), `${base}${extname(file.path)}`)))) return true;
+    }
+  }
+  return false;
 }
 
 export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Promise<VideoOrganizeReport> {
@@ -365,6 +433,8 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
   const applied = apply
     ? await applyPlan(plan, { signal: opts.signal, onProgress: opts.onProgress, onResult: opts.onResult })
     : null;
+  // 写完 nfo 记一次基线: 待办页的「NFO 待回写」靠它回答"有没有活" (一条 SQL)
+  if (applied) markNfoWritten(rt, opts.library.id);
 
   let prune: PruneResult | null = null;
   if (applied) {
@@ -506,6 +576,70 @@ function onDisk(dir: string, base: string): boolean {
   return [".jpg", ".jpeg", ".png", ".webp"].some((extension) => existsSync(join(dir, `${base}${extension}`)));
 }
 
+/** 一个目录的"空壳"判定结果: 哪些是 Kura 自己的生成物, 哪些是别人的东西。 */
+interface ShellJudgement {
+  artifacts: string[];
+  remains: string[];
+}
+
+/**
+ * 判断这个目录是不是"空壳"(没有片子, 只剩 Kura 生成的海报 / nfo)。
+ *
+ * **纯函数, 不碰磁盘** —— 真清理与待办页的"有没有空目录"必须用同一份判定,
+ * 否则会出现"待办说没有, 清理却删了一堆"。
+ * null = 不动它: 还有子目录(先清深层), 或者还有片子。
+ */
+function judgeShellDir(names: string[], hasSubdirectory: boolean): ShellJudgement | null {
+  if (hasSubdirectory) return null;
+  if (names.some(isVideoFile)) return null;
+  // 这个目录里没有任何影片, 所以 .nfo 也算断了线的元数据
+  const artifacts = names.filter((name) => isKuraArtifact(name, new Set(), { orphanNfo: true }));
+  return { artifacts, remains: names.filter((name) => !artifacts.includes(name)) };
+}
+
+/**
+ * 库里有没有可清的空壳目录 —— 只回答**有没有**, 走到第一个就停。
+ *
+ * 返回值三态: true 有 / false 走到头也没有 / null 超预算没走完 (界面显示 `…`)。
+ * 目录树是磁盘上唯一没法用 SQL 回答的东西, 所以给一个预算: 宁可说"不知道",
+ * 也不要让大库在待办页走完几万个目录。
+ */
+export async function hasCleanupWork(
+  rt: Runtime,
+  options: { libraryId?: number; budgetMs?: number } = {},
+): Promise<boolean | null> {
+  const deadline = Date.now() + (options.budgetMs ?? 1200);
+  const libraries = rt.db.all<{ id: number; root: string }>(
+    options.libraryId === undefined ? "select id, root from libraries" : "select id, root from libraries where id = ?",
+    options.libraryId === undefined ? [] : [options.libraryId],
+  );
+  for (const library of libraries) {
+    const root = resolve(library.root);
+    const stack = [root];
+    while (stack.length > 0) {
+      if (Date.now() >= deadline) return null;
+      const dir = stack.pop()!;
+      let entries: { name: string; isDirectory(): boolean; isSymbolicLink(): boolean }[];
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch {
+        continue; // 读不到就当这棵子树不存在
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink() || !entry.isDirectory() || entry.name.startsWith(".")) continue;
+        stack.push(join(dir, entry.name));
+      }
+      if (dir === root) continue;
+      const judged = judgeShellDir(
+        entries.filter((entry) => (entry as { isFile?(): boolean }).isFile?.() === true).map((entry) => entry.name),
+        entries.some((entry) => entry.isDirectory()),
+      );
+      if (judged && judged.remains.length === 0) return true;
+    }
+  }
+  return false;
+}
+
 export interface CleanupReport {
   dryRun: boolean;
   /** 清掉的目录(由深到浅)。 */
@@ -545,20 +679,19 @@ export async function cleanupEmptyDirs(
     // 由深到浅: 清完子目录, 父目录才有机会变空
     for (const dir of dirs.sort((a, b) => b.split(sep).length - a.split(sep).length)) {
       if (dir === root) continue;
-      let names: string[];
+      let entries: { name: string; isFile(): boolean; isDirectory(): boolean }[];
       try {
-        names = (await readdir(dir, { withFileTypes: true }))
-          .filter((entry) => entry.isFile())
-          .map((entry) => entry.name);
+        entries = await readdir(dir, { withFileTypes: true });
       } catch {
         continue;
       }
-      if (names.some(isVideoFile)) continue; // 还有片子, 不动
-      if ((await readdir(dir, { withFileTypes: true })).some((entry) => entry.isDirectory())) continue;
-
-      // 这个目录里没有任何影片, 所以 .nfo 也算断了线的元数据
-      const artifacts = names.filter((name) => isKuraArtifact(name, new Set(), { orphanNfo: true }));
-      const remains = names.filter((name) => !artifacts.includes(name));
+      const judged = judgeShellDir(
+        entries.filter((entry) => entry.isFile()).map((entry) => entry.name),
+        entries.some((entry) => entry.isDirectory()),
+      );
+      if (!judged) continue;
+      const { artifacts } = judged;
+      const remains = [...judged.remains];
 
       if (!apply) {
         report.removedFiles.push(...artifacts.map((name) => join(dir, name)));
