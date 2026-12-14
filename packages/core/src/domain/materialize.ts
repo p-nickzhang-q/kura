@@ -196,6 +196,22 @@ export async function targetState(source: string, target: string): Promise<Targe
 }
 
 /**
+ * 路径比较用的归一化: 解析成绝对路径 + 合并空白 + **小写**。
+ *
+ * Windows 不区分大小写, 磁盘上是 `RINA`, 模板算出 `Rina` —— 那是同一个文件。
+ * 字符比较会判成"没搬到位", 于是「可整理」永远有活, 怎么整理都不消 (真机 4 个文件)。
+ * `sanitizeName` 会合并连续空格, 所以空白也要归一。
+ */
+export function normalizeForCompare(path: string): string {
+  return resolve(path).replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+/** 两个路径是不是同一个位置 (不看大小写与多余空白)。 */
+export function samePath(a: string, b: string): boolean {
+  return normalizeForCompare(a) === normalizeForCompare(b);
+}
+
+/**
  * 这个文件在整理后该叫什么 (不带扩展名)。
  *
  * 只来自番号与相位 —— 不用旧文件名, 否则改名规则会随文件历史漂移。

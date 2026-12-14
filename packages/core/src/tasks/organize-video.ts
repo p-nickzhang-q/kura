@@ -10,6 +10,8 @@ import {
   pruneEmptyDirs,
   type PruneResult,
   sanitizeName,
+  samePath,
+  normalizeForCompare,
   targetState,
   type ApplyResult,
   type Library,
@@ -110,10 +112,6 @@ interface EpisodeInfo {
 
 
 /** 只用于"是不是同一个目录"的比较: 折叠空白、忽略大小写。 */
-function normalizeForCompare(path: string): string {
-  return path.replace(/\s+/g, " ").trim().toLowerCase();
-}
-
 /** `剧名 (1985)`; 没有年份就不要空括号。 */
 export function folderName(title: string, year: string | null): string {
   const clean = sanitizeName(title);
@@ -180,7 +178,7 @@ export function hasOrganizeVideoWork(rt: Runtime, library: Library): boolean {
     else byItem.set(row.number, [row]);
   }
 
-  const inPlace = (from: string, to: string): boolean => normalizeForCompare(resolve(from)) === normalizeForCompare(to);
+  const inPlace = (from: string, to: string): boolean => samePath(from, to);
 
   for (const files of byItem.values()) {
     const head = files[0]!;

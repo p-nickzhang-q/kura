@@ -1,4 +1,4 @@
-import { buildPlan, applyPlan, planTarget, pruneEmptyDirs, type ApplyResult, type Library, type Plan, type PlanEntry, type PlanInput } from "../domain/materialize";
+import { buildPlan, applyPlan, planTarget, pruneEmptyDirs, samePath, type ApplyResult, type Library, type Plan, type PlanEntry, type PlanInput } from "../domain/materialize";
 import type { Metadata } from "../domain/types";
 import { existsSync } from "node:fs";
 import { moveIndexPath } from "../db/rows";
@@ -56,7 +56,9 @@ export function hasOrganizeWork(rt: Runtime, library: Library): boolean {
     const metadata = rowToMetadata(row);
     if (!metadata.title) continue; // 没刮削过的条目不整理
     const target = planTarget(library.root, library.template, { path: row.path, metadata, phase: parsePhase(row.phase) });
-    if (target !== resolve(row.path)) return true;
+    // 必须按"同一个位置"比, 不能按字符: Windows 上 `RINA` 与 `Rina` 是同一个目录,
+    // 真计划会判"已在目标位置", 字符比较却永远不相等 —— 那一行就永远显示有活。
+    if (!samePath(target, row.path)) return true;
   }
   return false;
 }

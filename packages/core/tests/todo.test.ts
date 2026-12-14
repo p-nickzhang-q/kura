@@ -136,6 +136,15 @@ describe("可整理: 只回答有没有", () => {
     expect(hasOrganizeWork(rt, library)).toBe(false);
   });
 
+  test("只差大小写不算有活 (Windows 上那是同一个目录)", async () => {
+    const { library } = await makeAvLibrary("av", ["BHG-007"], { template: "{actor}/{number}", actor: "Rina" });
+    // 真机现场: 磁盘上是 RINA, 模板算出 Rina —— 真计划判"已就位", 字符比较却永远不相等
+    rt.db.run("update media_files set path = ? where path like '%BHG-007.mp4'", [
+      join(root, "av", "RINA", "BHG-007", "BHG-007.mp4"),
+    ]);
+    expect(hasOrganizeWork(rt, library)).toBe(false);
+  });
+
   test("没刮削的条目不参与判断 (整理也跳过它们)", async () => {
     const media = await makeMedia("av", [join("ABP-123", "ABP-123.mp4")]);
     const library = createLibrary(rt.db, { name: "av", root: media, domain: "av", template: "{studio}/{number}" });

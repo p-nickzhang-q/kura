@@ -346,3 +346,25 @@ const file = sidecarBudget > 0 ? firstFile.get(item.key) : undefined;   // 花�
 `nfoPending` 一开始写的是 `return row !== null`。**bun 的 sqlite 查不到返回 `null`,
 Electron 里的 node:sqlite 返回 `undefined`** —— 桌面端因此永远显示"有待办", 而单测(bun)全绿。
 `db.get()` 的契约本来写的是 `T | undefined`, 一律按真假判断, 别跟 `null` 比。
+
+### 补: 「可整理」永远有活 (0.6.52)
+
+用户: 「可整理为什么一直有代办, 不管清理几次」
+
+真机库里 2602 条,**只有 4 个文件**判"要搬", 而且永远是那 4 个:
+
+```
+X:\#整理完成\RINA\BHG-007\BHG-007.mp4    → 模板算出 Rina
+X:\#整理完成\Erina\EBOD-887\...          → 模板算出 ERINA
+X:\#整理完成\Erina\MIAA-618\...
+X:\#整理完成\HITOMI\PPPD-291\...         → 模板算出 Hitomi
+```
+
+Windows 不区分大小写, 那**是同一个目录**: 真计划里 `targetState()` 比 inode / realpath,
+判"已就位"→ 不搬; 而存在性判断用的是字符串 `!==` → 永远不相等 → 那一行永远显示「有待办」,
+整理多少次都不会消。
+
+修法: `domain/materialize.ts` 加 `samePath()` / `normalizeForCompare()`(绝对路径 + 合并空白 + 小写),
+番号域与影视域共用。按新判据重跑这份库: **真正不一致 0 条**。
+
+顺带说清: 清理(cleanup)只删空壳目录, 与「可整理」无关 —— 以前那行是数字, 清了不归零会像坏了。
