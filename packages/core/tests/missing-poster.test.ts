@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLibrary } from "../src/db/rows";
 import { openRuntime, type Runtime } from "../src/runtime";
-import { countItems, countMissingPoster, listItems } from "../src/tasks/scrape";
+import { countItems, countMissingPoster, listItemKeys, listItems } from "../src/tasks/scrape";
 
 /**
  * 「缺封面」筛选。
@@ -53,6 +53,37 @@ beforeEach(async () => {
 afterEach(async () => {
   rt.close();
   await rm(root, { recursive: true, force: true });
+});
+
+describe("跨页全选要的那份 key 清单", () => {
+  test("不分页: 一页只取 2 条, 清单仍然是全部 5 条", () => {
+    for (const number of ["SSIS-001", "SSIS-002", "SSIS-003", "SSIS-004", "SSIS-005"]) {
+      addItem(libraryId, { number });
+    }
+    // 列表一页只回 2 条
+    expect(listItems(rt, { limit: 2, offset: 0 }).length).toBe(2);
+    // 全选要的是全部: 少一条就会漏掉那条没下载图片的
+    const keys = listItemKeys(rt, {});
+    expect(keys.length).toBe(5);
+    expect([...keys].sort()).toEqual(["SSIS-001", "SSIS-002", "SSIS-003", "SSIS-004", "SSIS-005"]);
+  });
+
+  test("筛选条件与列表同口径", () => {
+    addItem(libraryId, { number: "SSIS-001" });
+    addItem(libraryId, { number: "SSIS-002", poster: ["https://x/2.jpg"] });
+    addCache("https://x/2.jpg");
+    // 只看缺封面的 → 只剩第一条
+    expect(listItemKeys(rt, { missing: "poster" })).toEqual(["SSIS-001"]);
+    expect(listItemKeys(rt, {})).toHaveLength(2);
+    // 库过滤一样生效
+    const other = createLibrary(rt.db, { name: "别的库", root: join(root, "other") }).id;
+    expect(listItemKeys(rt, { libraryId: other })).toEqual([]);
+  });
+
+  test("条数与 countItems 一致 (界面上的「全选全部 N 条」不能和实际选出条数对不上)", () => {
+    for (let i = 0; i < 12; i++) addItem(libraryId, { number: `ABP-${String(i).padStart(3, "0")}` });
+    expect(listItemKeys(rt, {}).length).toBe(countItems(rt, {}));
+  });
 });
 
 describe("缺封面筛选", () => {

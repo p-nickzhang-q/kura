@@ -589,8 +589,8 @@ async function refreshAll(): Promise<void> {
     ? dimensions.find((item) => item.template.replace(/\/?\{number\}$/, "") === `{${firstPlaceholder}}`)
     : undefined;
   dimension.value = (exact ?? byFirstPlaceholder)?.id ?? "";
-  // 选中项里可能有已经被删掉的条目
-  picked.value = picked.value.filter((key) => items.value.some((item) => item.key === key));
+  // 选中项**不**按当前页裁剪: 用户在第 1 页全选, 翻到第 2 页接着选, 第 1 页那批必须还在
+  // ——以前这里减一次, 于是"跨页全选"永远是空的。换库/换筛选才会清 (见 clearPicked)。
   if (detail.value) detail.value = await window.kura.item(detail.value.key);
 }
 
@@ -1742,6 +1742,7 @@ async function applyFilter(key: FilterKey, value: string): Promise<void> {
   if (filters.value[key] === value) delete filters.value[key];
   else filters.value[key] = value;
   page.value = 0;
+  clearPicked();
   await refreshItems();
 }
 
@@ -1760,6 +1761,7 @@ async function applySearch(): Promise<void> {
   if (q) filters.value.q = q;
   else delete filters.value.q;
   page.value = 0;
+  clearPicked();
   await refreshItems();
 }
 
@@ -1769,6 +1771,7 @@ async function clearFilters(): Promise<void> {
   onlyMissing.value = false;
   searchDraft.value = "";
   page.value = 0;
+  clearPicked();
   await refreshItems();
 }
 
@@ -1781,6 +1784,7 @@ async function clearFilters(): Promise<void> {
 async function toggleFavoritesOnly(): Promise<void> {
   onlyFavorites.value = !onlyFavorites.value;
   page.value = 0;
+  clearPicked();
   await refreshItems();
 }
 
@@ -1794,6 +1798,7 @@ async function toggleFavoritesOnly(): Promise<void> {
 async function toggleMissingOnly(): Promise<void> {
   onlyMissing.value = !onlyMissing.value;
   page.value = 0;
+  clearPicked();
   await refreshItems();
 }
 
@@ -2168,8 +2173,46 @@ function toggle(key: string): void {
   picked.value = picked.value.includes(key) ? picked.value.filter((item) => item !== key) : [...picked.value, key];
 }
 
+/** 当前页的 key。跨页选择的一切判断都基于它, 而不是"已选条数 == 本页条数"。 */
+const pageKeys = computed(() => items.value.map((item) => item.key));
+const pagePickedCount = computed(() => pageKeys.value.filter((key) => picked.value.includes(key)).length);
+const pageAllPicked = computed(() => pageKeys.value.length > 0 && pagePickedCount.value === pageKeys.value.length);
+/** 本页只选了一部分: 复选框要显示成"半选", 否则人以为没选。 */
+const pageSomePicked = computed(() => pagePickedCount.value > 0 && !pageAllPicked.value);
+
+/**
+ * 全选 = **本页**全选, 与已选的那批合并。
+ *
+ * 以前是按"本页"整体覆盖: 第 1 页选了 100 条, 翻到第 2 页点全选, 第 1 页的直接没了。
+ * 现在是并集; 本页已经全选时再点一次才取消本页 (不影响别的页)。
+ */
 function toggleAll(): void {
-  picked.value = picked.value.length === items.value.length ? [] : items.value.map((item) => item.key);
+  if (pageAllPicked.value) {
+    const onPage = new Set(pageKeys.value);
+    picked.value = picked.value.filter((key) => !onPage.has(key));
+    return;
+  }
+  picked.value = [...new Set([...picked.value, ...pageKeys.value])];
+}
+
+/** 换库 / 换筛选 / 换搜索词: 已选的那批已经不在眼前了, 一律清掉, 免得盲操作。 */
+function clearPicked(): void {
+  picked.value = [];
+}
+
+/** 全选**当前筛选结果的全部 N 条**(不分页)。一条 key 一个字符串, 不用搬整条字段。 */
+async function pickAllMatching(): Promise<void> {
+  const result = await run("全选", () =>
+    window.kura.itemKeys({
+      ...filters.value,
+      libraryId: selectedId.value ?? undefined,
+      state: filters.value.state as "unscraped" | "scraped" | "exhausted" | undefined,
+      ...(onlyFavorites.value ? { favorite: true } : {}),
+      ...(onlyMissing.value ? { missing: "poster" as const } : {}),
+      sort: sort.value ? { ...sort.value } : undefined,
+    }),
+  );
+  if (result) picked.value = [...result.keys];
 }
 
 /** 展开一条任务的失败清单(从 jsonl 读, 不查库)。 */
@@ -2944,15 +2987,30 @@ async function testDmm(): Promise<void> {
           <!-- 一条挤不下: 筛选一行, 翻页与批量动作一行, 免得文字被压成竖排 -->
           <div class="toolbar">
             <div class="toolbar-row">
-              <label class="check">
+              <!--
+                全选 = **本页**全选, 与已选的那批合并(以前是覆盖, 所以翻页一点就丢)。
+                「全选全部 N 条」才是不分页的那种, 只对多页的筛选结果出现。
+              -->
+              <label class="check" :title="`勾上当前这一页 (${items.length} 条), 其他页已选的不受影响`">
                 <input
                   type="checkbox"
-                  :checked="picked.length > 0 && picked.length === items.length"
+                  :checked="pageAllPicked"
+                  :indeterminate.prop="pageSomePicked"
                   @change="toggleAll"
                 />
-                全选
+                本页全选
               </label>
               <span class="muted nowrap">已选 {{ picked.length }}</span>
+              <button v-if="picked.length > 0" type="button" class="link" @click="clearPicked">清空</button>
+              <button
+                v-if="itemTotal > items.length && picked.length < itemTotal"
+                type="button"
+                class="link"
+                :title="`把当前筛选出来的全部 ${itemTotal} 条都选上(不分页)`"
+                @click="pickAllMatching"
+              >
+                全选全部 {{ itemTotal }} 条
+              </button>
               <span class="spacer" />
               <button
                 type="button"

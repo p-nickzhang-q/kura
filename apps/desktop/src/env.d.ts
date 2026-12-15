@@ -522,6 +522,22 @@ interface KuraBridge {
     favorites: number;
     missingPoster: number;
   }>;
+  /** 当前筛选下的全部 key (不分页) —— 跨页"全选全部 N 条"用。 */
+  itemKeys(params?: {
+    type?: string;
+    actor?: string;
+    libraryId?: number;
+    q?: string;
+    studio?: string;
+    label?: string;
+    series?: string;
+    director?: string;
+    tag?: string;
+    state?: "unscraped" | "scraped" | "exhausted";
+    favorite?: boolean;
+    missing?: "poster";
+    sort?: { field: "updated" | "number" | "title" | "release" | "studio" | "duration" | "favorited"; desc?: boolean };
+  }): Promise<{ keys: string[] }>;
   item(number: string): Promise<KuraItem | null>;
   unparsedFiles(params?: { libraryId?: number; limit?: number; offset?: number }): Promise<{
     files: { path: string; number: string | null; libraryId: number; size: number }[];

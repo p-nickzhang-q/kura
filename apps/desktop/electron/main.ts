@@ -51,6 +51,7 @@ import {
   resourceDir,
   getItem,
   listItems,
+  listItemKeys,
   countItems,
   bindManyTask,
   countPending,
@@ -1392,6 +1393,33 @@ function registerIpc(): void {
       favorites: countFavorites(rt, { libraryId: input.libraryId }),
       // 缺封面数同理: 它是「去补图」的入口, 不是在当前筛选里再数一遍
       missingPoster: countMissingPoster(rt, { libraryId: input.libraryId }),
+    };
+  });
+
+  /**
+   * 当前筛选下的全部 key (不分页) —— 「全选全部 N 条」用。
+   *
+   * 不复用 item:list: 那要把每条的全部字段 + 封面路径 + 集数统计都算一遍, 2856 条
+   * 光克隆就得几 MB, 而我们只想要一串 key。
+   */
+  handle("item:keys", (_event, input: ItemListInput = {}) => {
+    const rt = mustRuntime();
+    return {
+      keys: listItemKeys(rt, {
+        type: input.type,
+        actor: input.actor,
+        libraryId: input.libraryId,
+        q: input.q,
+        studio: input.studio,
+        label: input.label,
+        series: input.series,
+        director: input.director,
+        tag: input.tag,
+        state: input.state,
+        favorite: input.favorite,
+        missing: input.missing,
+        sort: input.sort,
+      }),
     };
   });
 

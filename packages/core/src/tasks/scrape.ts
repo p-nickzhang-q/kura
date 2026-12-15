@@ -805,6 +805,18 @@ export function listItems(rt: Runtime, options: ListItemOptions = {}): ItemView[
   }));
 }
 
+/**
+ * 当前筛选条件下的**全部**条目 key (不分页)。
+ *
+ * 只给"跨页全选"用: 界面一页 100 条, 想把筛出来的 2856 条一起下载图片, 就得先拿到
+ * 这份清单。只回 key 不回字段, 否则一次要传几 MB 的结构化克隆。
+ */
+export function listItemKeys(rt: Runtime, options: Omit<ListItemOptions, "limit" | "offset"> = {}): string[] {
+  const { where, params } = itemFilters(options);
+  const sql = `select items.number from items${where.length > 0 ? ` where ${where.join(" and ")}` : ""} ${itemOrderBy(options.sort)}`;
+  return rt.db.all<{ number: string }>(sql, params).map((row) => row.number);
+}
+
 /** 分页要显示"第 x/共 N 条", 所以总数得单独算一次。 */
 export function countItems(rt: Runtime, options: Omit<ListItemOptions, "limit" | "offset"> = {}): number {
   const { where, params } = itemFilters(options);
