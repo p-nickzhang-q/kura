@@ -279,10 +279,12 @@ export async function downloadPoster(
   const failures: { url: string; error: string }[] = [];
 
   const posterCandidates = unique([...(metadata.poster_urls ?? []), ...(metadata.cover_urls ?? [])]);
-  const poster = await firstOk(rt, http, posterCandidates, failures);
-
   const thumbCandidates = unique(metadata.thumb_urls);
-  const thumb = await firstOk(rt, http, thumbCandidates, failures);
+  // 两路互不依赖: 串着下等于把两次往返加在一起。裁切要等两边都到齐, 那才是顺序的。
+  const [poster, thumb] = await Promise.all([
+    firstOk(rt, http, posterCandidates, failures),
+    firstOk(rt, http, thumbCandidates, failures),
+  ]);
 
   // DMM 系站点给的"大图"是左封底+右封面的平铺图, 拿它当海报, Emby 的 2:3
   // 槽位会把两侧裁掉只剩中间接缝。用缩略图当尺子裁出封面那一半。

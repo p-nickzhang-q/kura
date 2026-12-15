@@ -70,6 +70,9 @@ export async function scrape(rt: Runtime, opts: ScrapeOptions): Promise<ScrapeRe
   }
 }
 
+/** 单条目默认总预算 (毫秒)。串行时的默认值; 并发时按条数放大。 */
+const DEFAULT_ITEM_BUDGET_MS = 20_000;
+
 /** 默认重试上限: 到顶后不再自动进待刮队列, 需显式 --retry-failed。 */
 export const MAX_SCRAPE_ATTEMPTS = 3;
 
@@ -89,6 +92,7 @@ async function fetchPlotFallback(
   usable: Source[],
   records: SourceRecord[],
   failures: { site: string; error: string; code?: string }[],
+  outerSignal?: AbortSignal,
 ): Promise<string[]> {
   const already = new Set(usable.map((source) => source.id));
   const candidates = PLOT_FALLBACK_SOURCES.map((id) => opts.registry.get(id)).filter(
@@ -102,7 +106,8 @@ async function fetchPlotFallback(
   if (candidates.length === 0) return [];
 
   const budget = AbortSignal.timeout(8_000);
-  const signal = opts.signal ? AbortSignal.any([opts.signal, budget]) : budget;
+  const parent = outerSignal ?? opts.signal;
+  const signal = parent ? AbortSignal.any([parent, budget]) : budget;
   const settled = await Promise.allSettled(
     candidates.map((source) => source.fetch(opts.key, { fixturesDir: opts.fixturesDir ?? null, signal })),
   );
@@ -182,12 +187,20 @@ async function scrapeOnce(rt: Runtime, opts: ScrapeOptions): Promise<ScrapeRepor
   const budget = AbortSignal.timeout(opts.itemBudgetMs ?? 20_000);
   const signal = opts.signal ? AbortSignal.any([opts.signal, budget]) : budget;
 
+  // 主路由里一个能提供简介的源都没有 (javbus / javdb 详情页就没有简介栏) 时,
+  // 补简介那次请求反正一定会打 —— 与其等主路由跑完再串一次往返 (实测 1.4~2.5s,
+  // 占单条三成), 不如现在就并发出去。有能提供简介的源 (如 dmm) 时仍按需才打。
+  const records: SourceRecord[] = [];
+  const failures: { site: string; error: string; code?: string }[] = [];
+  const speculative =
+    !opts.sources && !usable.some((source) => source.providesPlot !== false)
+      ? fetchPlotFallback(opts, usable, records, failures, signal)
+      : null;
+
   const settled = await Promise.allSettled(
     usable.map((source) => source.fetch(opts.key, { fixturesDir: opts.fixturesDir ?? null, signal })),
   );
 
-  const records: SourceRecord[] = [];
-  const failures: { site: string; error: string; code?: string }[] = [];
   const notFound: string[] = [];
 
   settled.forEach((result, index) => {
@@ -224,10 +237,11 @@ async function scrapeOnce(rt: Runtime, opts: ScrapeOptions): Promise<ScrapeRepor
   // 简介补缺: javbus / javdb 的详情页**没有简介栏**, 全站都是这个情况。
   // 聚合完 plot 还是空, 才去 jav321 补一次 —— 有简介的条目不多打一个请求。
   // 显式指定了 --source 时不补: 用户点名要哪几个源, 就只跑哪几个。
-  const fallbackIds =
-    opts.sources || incomingHasPlot(records, usable.map((source) => source.id))
+  const fallbackIds = speculative
+    ? await speculative
+    : opts.sources || incomingHasPlot(records, usable.map((source) => source.id))
       ? []
-      : await fetchPlotFallback(opts, usable, records, failures);
+      : await fetchPlotFallback(opts, usable, records, failures, signal);
 
   const incoming = aggregate(records, [...usable.map((source) => source.id), ...fallbackIds]);
 
@@ -295,8 +309,11 @@ async function translateMetadata(metadata: Metadata, translator: Translator): Pr
   const titleSource = metadata.titleOriginal ?? metadata.title;
   const plotSource = metadata.plotOriginal ?? metadata.plot;
 
-  const title = titleSource && needsTranslation(titleSource) ? await translator.translate("title", titleSource) : null;
-  const plot = plotSource && needsTranslation(plotSource) ? await translator.translate("plot", plotSource) : null;
+  // 两个字段互不依赖 —— 串着等就是白等一倍 (实测 1.7~5.5s → 约一半)。
+  const [title, plot] = await Promise.all([
+    titleSource && needsTranslation(titleSource) ? translator.translate("title", titleSource) : null,
+    plotSource && needsTranslation(plotSource) ? translator.translate("plot", plotSource) : null,
+  ]);
   if (!title && !plot) return;
 
   metadata.titleOriginal = titleSource;
@@ -355,6 +372,13 @@ export interface ScrapePendingOptions extends Omit<ScrapeOptions, "key"> {
   limit?: number;
   /** 连已经到重试上限的条目一起重试 (--retry-failed)。 */
   includeFailed?: boolean;
+  /**
+   * 同时跑几条。默认 1 (单条语义不变), 批量路径由调度层传设置里的值。
+   *
+   * 单条要串 4 个请求 + 一次翻译, 时间几乎全在等网络 —— 并发才是唯一的数量级收益。
+   * 上限不在这里管: HttpClient 有按 host 的漏桶, 真正防打挂站点的是它。
+   */
+  concurrency?: number;
   onProgress?: (progress: ScrapeProgress) => void;
 }
 
@@ -422,7 +446,7 @@ export interface ScrapeKeysResult {
  */
 export async function scrapeKeysTask(
   rt: Runtime,
-  options: Omit<ScrapeOptions, "key"> & { keys: string[] },
+  options: Omit<ScrapeOptions, "key"> & { keys: string[]; concurrency?: number },
   signal: AbortSignal,
 ): Promise<{ task: TaskRow; result: ScrapeKeysResult | null }> {
   const { keys, ...rest } = options;
@@ -430,14 +454,18 @@ export async function scrapeKeysTask(
 
   return runTask(rt, task, signal, async (run) => {
     const reports: ScrapeKeysResult["reports"] = [];
+    const width = rest.concurrency ?? 1;
     let failed = 0;
-    for (const [index, key] of keys.entries()) {
-      if (run.signal.aborted) break;
+    let done = 0;
+    await forEachConcurrent(keys, width, async (key) => {
+      if (run.signal.aborted) return;
       let report: ScrapeKeysResult["reports"][number];
       try {
         const result = await scrape(rt, {
           ...rest,
           saveImages: rest.saveImages ?? rt.settings.saveImages !== false,
+          // 与 scrapePending 同理: 排队等 host 槽位的时间不该算成"卡住"
+          itemBudgetMs: (rest.itemBudgetMs ?? DEFAULT_ITEM_BUDGET_MS) * Math.max(1, width),
           key: keyFromValue(rt, key),
         });
         report = { key, ok: true, filled: result.filled.length };
@@ -445,10 +473,11 @@ export async function scrapeKeysTask(
         report = { key, ok: false, filled: 0, error: err instanceof Error ? err.message : String(err) };
       }
       if (!report.ok) failed++;
+      done++;
       reports.push(report);
-      run.log.write("item", { index: index + 1, total: keys.length, key, ok: report.ok, filled: report.filled, error: report.error ?? null });
-      run.progress(index + 1, failed, keys.length);
-    }
+      run.log.write("item", { index: done, total: keys.length, key, ok: report.ok, filled: report.filled, error: report.error ?? null });
+      run.progress(done, failed, keys.length);
+    });
     return {
       result: { taskId: task.id, total: keys.length, reports, cancelled: run.signal.aborted },
       processed: reports.length,
@@ -476,20 +505,24 @@ export async function scrapePending(
   // 先报总数: 否则第一条请求的几秒里界面只能显示"准备中"。
   options.onProgress?.({ index: 0, total: keys.length, key: "", ok: true, filled: 0 });
 
-  for (const [index, key] of keys.entries()) {
-    if (options.signal?.aborted) return { total: keys.length, reports, cancelled: true };
-
+  const width = options.concurrency ?? 1;
+  let done = 0;
+  await forEachConcurrent(keys, width, async (key) => {
+    if (options.signal?.aborted) return;
     let progress: ScrapeProgress;
     try {
       const report = await scrape(rt, {
         ...options,
         saveImages: options.saveImages ?? rt.settings.saveImages !== false,
+        // 并发时单条要排队等同一个 host 的槽位 —— 那段时间也计入 itemBudget, 不放大
+        // 就会把"没卡住的条目"判成超时 (实测 conc=3 时 8 条里有 1 条因此失败)。
+        itemBudgetMs: (options.itemBudgetMs ?? DEFAULT_ITEM_BUDGET_MS) * Math.max(1, width),
         key,
       });
-      progress = { index: index + 1, total: keys.length, key: key.value, ok: true, filled: report.filled.length };
+      progress = { index: done + 1, total: keys.length, key: key.value, ok: true, filled: report.filled.length };
     } catch (err) {
       progress = {
-        index: index + 1,
+        index: done + 1,
         total: keys.length,
         key: key.value,
         ok: false,
@@ -497,11 +530,33 @@ export async function scrapePending(
         error: err instanceof Error ? err.message : String(err),
       };
     }
+    done++;
+    // 序号是**完成**序号: 并发下按发起顺序报会看到 1,2,3 却已跑完 5 条。
+    progress.index = done;
     reports.push(progress);
     options.onProgress?.(progress);
-  }
+  });
 
-  return { total: keys.length, reports, cancelled: false };
+  return { total: keys.length, reports, cancelled: Boolean(options.signal?.aborted) };
+}
+
+/**
+ * 固定并发跑一批任务, 结果顺序不重要(调用方各自收集)。
+ *
+ * 自己写 10 行而不是引 p-limit: 参数只有一个数字, 取消靠调用方在回调里查 signal。
+ */
+async function forEachConcurrent<T>(items: T[], concurrency: number, worker: (item: T) => Promise<void>): Promise<void> {
+  const width = Math.max(1, Math.min(Math.floor(concurrency) || 1, items.length || 1));
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: width }, async () => {
+      for (;;) {
+        const index = cursor++;
+        if (index >= items.length) return;
+        await worker(items[index]!);
+      }
+    }),
+  );
 }
 /**
  * "还没从网络刮过"的判据。

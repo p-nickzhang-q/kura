@@ -466,6 +466,7 @@ const translateOn = ref(false);
 const saveImagesOn = ref(true);
 /** 找建议时是否让模型补别名(ADR 0010)。只对"一条都没搜到"的候选生效。 */
 const suggestAliasesOn = ref(true);
+const scrapeConcurrencyInput = ref(3);
 const dmmTest = ref<KuraDmmTest | null>(null);
 
 let unsubscribe: (() => void) | null = null;
@@ -566,6 +567,7 @@ async function refreshAll(): Promise<void> {
   translateOn.value = config.value?.settings.translate ?? false;
   saveImagesOn.value = config.value?.settings.saveImages !== false;
   suggestAliasesOn.value = config.value?.settings.suggestAliases !== false;
+  scrapeConcurrencyInput.value = config.value?.settings.scrapeConcurrency ?? 3;
   libraries.value = nextLibraries ?? libraries.value;
   tasks.value = nextTasks ?? tasks.value;
   if (selectedId.value === null && libraries.value[0]) selectedId.value = libraries.value[0].id;
@@ -2542,6 +2544,7 @@ async function saveConfig(): Promise<void> {
     translate?: boolean;
     saveImages?: boolean;
     suggestAliases?: boolean;
+    scrapeConcurrency?: number;
     tmdbApiKey?: string;
   } = {};
   if (apiIdInput.value.trim()) patch.apiId = apiIdInput.value.trim();
@@ -2554,13 +2557,15 @@ async function saveConfig(): Promise<void> {
   patch.translate = translateOn.value;
   patch.saveImages = saveImagesOn.value;
   patch.suggestAliases = suggestAliasesOn.value;
+  patch.scrapeConcurrency = Number(scrapeConcurrencyInput.value);
 
   const changed =
     patch.apiId || patch.affiliateId || patch.proxy || patch.llmBaseUrl || patch.llmApiKey || patch.llmModel ||
     patch.tmdbApiKey ||
     patch.translate !== Boolean(config.value?.settings.translate) ||
     patch.saveImages !== (config.value?.settings.saveImages !== false) ||
-    patch.suggestAliases !== (config.value?.settings.suggestAliases !== false);
+    patch.suggestAliases !== (config.value?.settings.suggestAliases !== false) ||
+    patch.scrapeConcurrency !== (config.value?.settings.scrapeConcurrency ?? 3);
   if (!changed) {
     note.value = "没有改动";
     return;
@@ -4033,6 +4038,16 @@ async function testDmm(): Promise<void> {
             正则抽出来的名字在 TMDB 一条都搜不到时, 问一次模型"它还可能叫什么"(港台译名/外文原名),
             拿它给的写法再搜一遍。**模型只产搜索词**, 命中与否仍由 TMDB 决定, 找到的一律降一档并标「按别名」。
             只对搜不到的候选发请求, 同一个文件名只问一次(缓存)。
+          </p>
+
+          <h2>刮削</h2>
+          <label class="field">
+            <span>同时刮削几条</span>
+            <input v-model.number="scrapeConcurrencyInput" type="number" min="1" max="8" step="1" />
+          </label>
+          <p class="muted hint">
+            单条刮削要串好几个请求, 时间几乎全在等网络 —— 同时跑 3 条大约快一倍。
+            上限 8: 再高 JavDB 会 403。小水管/被限流时调回 1。
           </p>
 
           <h2>图片</h2>

@@ -258,6 +258,7 @@ interface KuraConfig {
     translate: boolean;
     /** 刮削顺手把图存进本地缓存 (默认开)。 */
     saveImages: boolean;
+    scrapeConcurrency: number;
     /** 找建议时让模型补别名 (默认开; 没配 LLM 时自动不生效)。 */
     suggestAliases: boolean;
     proxy: string;

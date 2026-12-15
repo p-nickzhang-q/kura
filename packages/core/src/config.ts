@@ -44,6 +44,22 @@ export interface Settings {
    * 关掉它 = 只用正则抽出来的名字去搜 TMDB。
    */
   suggestAliases: boolean;
+  /**
+   * 批量刮削同时跑几条。默认 3 —— 单条要等 4 个请求 + 一次翻译, 串行时大把时间在等网络。
+   * 上限 8: 再高站点会 403 (JavDB 反爬), HttpClient 的按 host 漏桶也拦不住那么多。
+   */
+  scrapeConcurrency: number;
+}
+
+/** 批量刮削并发: 默认值与允许区间。 */
+export const DEFAULT_SCRAPE_CONCURRENCY = 3;
+export const MAX_SCRAPE_CONCURRENCY = 8;
+
+/** 手写的数字可能离谱 (0 / 负数 / 100), 一律收进合法区间。 */
+export function normalizeScrapeConcurrency(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return DEFAULT_SCRAPE_CONCURRENCY;
+  return Math.min(MAX_SCRAPE_CONCURRENCY, Math.max(1, Math.floor(n)));
 }
 
 export const EMPTY_SETTINGS: Settings = {
@@ -54,6 +70,7 @@ export const EMPTY_SETTINGS: Settings = {
   translate: false,
   saveImages: true,
   suggestAliases: true,
+  scrapeConcurrency: DEFAULT_SCRAPE_CONCURRENCY,
 };
 
 export function settingsPath(paths: Paths): string {
@@ -81,6 +98,7 @@ export function loadSettings(paths: Paths): Settings {
       // 旧配置文件里没有这两个字段, 默认开。
       saveImages: raw.saveImages === undefined ? true : Boolean(raw.saveImages),
       suggestAliases: raw.suggestAliases === undefined ? true : Boolean(raw.suggestAliases),
+      scrapeConcurrency: normalizeScrapeConcurrency(raw.scrapeConcurrency),
     };
   } catch {
     // 坏配置不能挡住启动: 退回空设置, 让调用方按"未配置"处理。
@@ -98,6 +116,7 @@ export function saveSettings(
     translate?: boolean;
     saveImages?: boolean;
     suggestAliases?: boolean;
+    scrapeConcurrency?: number;
   },
 ): Settings {
   const current = loadSettings(paths);
@@ -111,6 +130,9 @@ export function saveSettings(
     translate: patch.translate !== undefined ? patch.translate : current.translate,
     saveImages: patch.saveImages !== undefined ? patch.saveImages : (current.saveImages ?? true),
     suggestAliases: patch.suggestAliases !== undefined ? patch.suggestAliases : (current.suggestAliases ?? true),
+    scrapeConcurrency: normalizeScrapeConcurrency(
+      patch.scrapeConcurrency !== undefined ? patch.scrapeConcurrency : current.scrapeConcurrency,
+    ),
   };
 
   mkdirSync(paths.dataDir, { recursive: true });
@@ -183,6 +205,7 @@ export function maskSettings(settings: Settings): Settings {
     translate: Boolean(settings.translate),
     saveImages: settings.saveImages ?? true,
     suggestAliases: settings.suggestAliases ?? true,
+    scrapeConcurrency: normalizeScrapeConcurrency(settings.scrapeConcurrency),
     tmdbApiKey: maskSecret(settings.tmdbApiKey ?? ""),
     // 代理地址不含密钥, 原样展示便于排障。
     proxy: settings.proxy,

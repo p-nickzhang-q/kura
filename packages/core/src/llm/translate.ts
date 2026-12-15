@@ -274,5 +274,7 @@ export async function openTranslator(
   config: LlmConfig | null,
 ): Promise<Translator | null> {
   if (!config?.baseUrl || !config.model) return null;
-  return createTranslator(http, config, await cacheFor(rt.paths.dataDir));
+  // 翻译是 API 不是抓站: 不受"每个 host 间隔 1.2s"的漏桶约束。否则并发刮削时
+  // 每条两个翻译请求排队等待的时间比模型本身还长, 并发也就白开了。
+  return createTranslator(http.withThrottle(0), config, await cacheFor(rt.paths.dataDir));
 }

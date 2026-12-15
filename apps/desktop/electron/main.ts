@@ -114,6 +114,7 @@ import {
   taskFailures,
   syncNfoTask,
   scrapePendingTask,
+  normalizeScrapeConcurrency,
   type Library,
   type Runtime,
   type ScanEvent,
@@ -148,6 +149,7 @@ let settings: Settings = {
   translate: false,
   saveImages: true,
   suggestAliases: true,
+  scrapeConcurrency: 3,
 };
 
 /** Electron 主进程的 fetch: 跟随系统代理(Clash 开了系统代理/TUN 就直接生效)。 */
@@ -614,6 +616,7 @@ async function rerunTask(id: number, onlyFailed = false): Promise<{ taskId: numb
           translator: await buildTranslator(),
           limit: payload.limit ?? 20,
           includeFailed: payload.includeFailed === true,
+          concurrency: normalizeScrapeConcurrency(settings.scrapeConcurrency),
           signal,
           onProgress: (progress) => win?.webContents.send("scrape:progress", progress),
         },
@@ -634,6 +637,7 @@ async function rerunTask(id: number, onlyFailed = false): Promise<{ taskId: numb
           fixturesDir,
           sources: fixturesDir ? ["fixture"] : undefined,
           translator: await buildTranslator(),
+          concurrency: normalizeScrapeConcurrency(settings.scrapeConcurrency),
         },
         signal,
       );
@@ -1277,6 +1281,7 @@ function registerIpc(): void {
           sources: fixturesDir ? ["fixture"] : undefined,
           translator: await buildTranslator(),
           limit: input.limit ?? 20,
+          concurrency: normalizeScrapeConcurrency(settings.scrapeConcurrency),
           signal,
           onProgress: (progress) => win?.webContents.send("scrape:progress", progress),
         },
@@ -1618,6 +1623,7 @@ function registerIpc(): void {
           fixturesDir,
           sources: fixturesDir ? ["fixture"] : undefined,
           translator: await buildTranslator(),
+          concurrency: normalizeScrapeConcurrency(settings.scrapeConcurrency),
         },
         signal,
       );
@@ -1697,6 +1703,7 @@ function registerIpc(): void {
         translate?: boolean;
         saveImages?: boolean;
         suggestAliases?: boolean;
+        scrapeConcurrency?: number;
         tmdbApiKey?: string;
       },
     ) => {
@@ -1717,6 +1724,7 @@ function registerIpc(): void {
         translate: patch.translate,
         ...(patch.saveImages !== undefined ? { saveImages: patch.saveImages } : {}),
         ...(patch.suggestAliases !== undefined ? { suggestAliases: patch.suggestAliases } : {}),
+        ...(patch.scrapeConcurrency !== undefined ? { scrapeConcurrency: patch.scrapeConcurrency } : {}),
         ...(patch.tmdbApiKey !== undefined ? { tmdbApiKey: patch.tmdbApiKey.trim() } : {}),
       });
       settings = saved;

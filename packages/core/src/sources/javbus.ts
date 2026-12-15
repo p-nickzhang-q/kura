@@ -25,6 +25,8 @@ export function createJavbusSource(http: HttpClient): Source {
     label: "JavBus",
     status: "ready",
     contentTypes: ["censored", "uncensored", "fc2", "amateur"],
+    // 详情页没有简介栏 —— 这是事实不是配置, 刮削调度靠它提前并发补简介
+    providesPlot: false,
     requirements: () => [],
     async fetch(key, ctx) {
       const url = await resolveDetailUrl(http, key.value, ctx.signal);

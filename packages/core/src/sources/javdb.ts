@@ -25,6 +25,8 @@ export function createJavdbSource(http: HttpClient): Source {
     label: "JavDB",
     status: "ready",
     contentTypes: "all",
+    // 详情页没有简介栏 —— 这是事实不是配置, 刮削调度靠它提前并发补简介
+    providesPlot: false,
     requirements: () => [],
     async fetch(key, ctx) {
       const url = await findDetailUrl(http, key.value, ctx.signal);

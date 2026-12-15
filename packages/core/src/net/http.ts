@@ -115,6 +115,16 @@ export class HttpClient {
     this.fetchImpl = options.fetchImpl ?? createFetch(options.proxy);
   }
 
+  /**
+   * 派生一个"代理/超时/重试照旧, 但换限流参数"的客户端。
+   *
+   * 按 host 的漏桶是给**抓取站点**用的 (JavDB 连续请求就 403)。同一个客户端被拿去
+   * 调 LLM API 时, 那条 1200ms 间隔纯属浪费 —— 而且并发刮削时它会变成整批的瓶颈。
+   */
+  withThrottle(minIntervalMs: number): HttpClient {
+    return new HttpClient({ ...this.options, minIntervalMs, fetchImpl: this.fetchImpl });
+  }
+
   /** 每个请求可追加头部(如来源需要的 cookie / referer), 不影响其它来源。 */
   async getJson<T>(url: string, init: RequestOptions = {}): Promise<T> {
     const text = await this.getText(url, init);

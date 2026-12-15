@@ -52,6 +52,7 @@ import {
   listLibraries,
   listTasks,
   maskSettings,
+  normalizeScrapeConcurrency,
   normalizeItemKey,
   openTranslator,
   organize,
@@ -471,6 +472,11 @@ export const COMMANDS: Command[] = [
       { name: "fixtures", type: "string", description: "离线样本目录 (fixture 源用)" },
       { name: "type", type: "string", description: "无番号条目必须显式给类型" },
       { name: "limit", type: "number", description: "--pending 时的批大小", default: 50 },
+      {
+        name: "concurrency",
+        type: "number",
+        description: "--pending/批量时同时跑几条 (默认跟设置里的 scrapeConcurrency, 也就是 3)",
+      },
       { name: "retry-failed", type: "boolean", description: "连已达重试上限的条目一起重试", default: false },
       { name: "dry-run", type: "boolean", description: "只报告, 不写库", default: false },
       { name: "library", type: "string", description: "影视库: 按 TMDB 刮这个库里的剧/电影 (番号库不用给)" },
@@ -534,6 +540,10 @@ export const COMMANDS: Command[] = [
               dryRun,
               limit: Number(args.options.limit ?? 50),
               includeFailed: Boolean(args.options["retry-failed"]),
+              concurrency:
+                typeof args.options.concurrency === "number"
+                  ? normalizeScrapeConcurrency(args.options.concurrency)
+                  : normalizeScrapeConcurrency(ctx.rt!.settings.scrapeConcurrency),
               onProgress: (progress) => {
                 if ("translateErrors" in progress && Array.isArray((progress as { translateErrors?: string[] }).translateErrors)) {
                   ctx.out.log(`  ⚠ ${progress.key} 翻译失败: ${(progress as { translateErrors: string[] }).translateErrors[0]}`);
@@ -1683,6 +1693,11 @@ export const COMMANDS: Command[] = [
       { name: "no-save-images", type: "boolean", description: "set: 图片只存缓存, 不复制到视频旁边", default: false },
       { name: "save-images", type: "boolean", description: "set: 图片同时复制一份到视频旁边 (默认开)", default: false },
       {
+        name: "scrape-concurrency",
+        type: "number",
+        description: "set: 批量刮削同时跑几条 (1-8, 默认 3)",
+      },
+      {
         name: "suggest-aliases",
         type: "boolean",
         description: "set: 找建议时让模型补别名(默认开); --no-suggest-aliases 关掉, 只靠正则抽的名字搜",
@@ -1719,6 +1734,7 @@ export const COMMANDS: Command[] = [
           llm: resolveLlm(ctx.rt!.settings) ? "已配置" : "未配置",
           translate: translateEnabled(ctx.rt!.settings),
           suggestAliases: ctx.rt!.settings.suggestAliases !== false,
+          scrapeConcurrency: normalizeScrapeConcurrency(ctx.rt!.settings.scrapeConcurrency),
           tmdb: resolveTmdbEnv(ctx.rt!.settings).apiKey ? "已配置" : "未配置",
           tmdbFromEnv: Boolean(process.env.KURA_TMDB_API_KEY),
         };
@@ -1751,6 +1767,7 @@ export const COMMANDS: Command[] = [
           translate?: boolean;
           saveImages?: boolean;
           suggestAliases?: boolean;
+          scrapeConcurrency?: number;
         } = { dmm: {}, llm: {} };
         if (typeof args.options["dmm-api-id"] === "string") patch.dmm.apiId = args.options["dmm-api-id"];
         if (typeof args.options["dmm-affiliate-id"] === "string") patch.dmm.affiliateId = args.options["dmm-affiliate-id"];
@@ -1764,6 +1781,7 @@ export const COMMANDS: Command[] = [
         if (args.options["no-save-images"] === true) patch.saveImages = false;
         if (args.options["save-images"] === true) patch.saveImages = true;
         if (typeof args.options["suggest-aliases"] === "boolean") patch.suggestAliases = args.options["suggest-aliases"];
+        if (typeof args.options["scrape-concurrency"] === "number") patch.scrapeConcurrency = args.options["scrape-concurrency"];
 
         const touched =
           Object.keys(patch.dmm).length > 0 ||
@@ -1772,10 +1790,11 @@ export const COMMANDS: Command[] = [
           patch.tmdbApiKey !== undefined ||
           patch.translate !== undefined ||
           patch.saveImages !== undefined ||
-          patch.suggestAliases !== undefined;
+          patch.suggestAliases !== undefined ||
+          patch.scrapeConcurrency !== undefined;
         if (!touched) {
           throw new AppError(
-            "用法: config set --dmm-api-id ... | --tmdb-api-key <key> | --proxy auto | --llm-base-url ... --llm-model ... | --translate | --save-images/--no-save-images | --suggest-aliases/--no-suggest-aliases",
+            "用法: config set --dmm-api-id ... | --tmdb-api-key <key> | --proxy auto | --llm-base-url ... --llm-model ... | --translate | --save-images/--no-save-images | --suggest-aliases/--no-suggest-aliases | --scrape-concurrency 3",
             EXIT.USAGE,
           );
         }
@@ -1789,6 +1808,7 @@ export const COMMANDS: Command[] = [
           llm: resolveLlm(saved) ? "已配置" : "未配置",
           translate: translateEnabled(saved),
           saveImages: saved.saveImages ?? true,
+          scrapeConcurrency: saved.scrapeConcurrency,
         };
       }
 
