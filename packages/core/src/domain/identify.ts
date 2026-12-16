@@ -134,32 +134,65 @@ export function detectContentType(number: string, hintText = ""): ContentType | 
 /**
  * 「破解版」关键字 —— 判定只看**原始文件名**。
  *
- * 口径自己维护 (不照抄别处的表): 无码/破解的发布组习惯这么命名 ——
- *   `MNGS-087-U无码破解` / `JUR-645-AI` / `SNOS-469 LTX` / `[javdb]ABC-123-uncensored`
+ * 这份表是**默认值**, 用户可以在设置里覆盖 (`settings.crackedKeywords`)。
+ * 无码/破解的发布组习惯这么命名:
+ *   `MNGS-087-U无码破解` / `SNOS-469 LTX` / `[javdb]ABC-123-uncensored`
  *
- * 两条容易出错的边界:
- *  - `ai` **不算**: `ABC-123 AI修复.mp4` 是 AI 超分复刻, 不是无码破解。整词表里没有它。
- *  - 中文关键字按**子串**匹配 (文件名里常和别的字粘在一起), 拉丁字母按**整词**匹配
- *    (否则 `Leak` 会命中 `Leaked` 之外的 `K-leak` 之类; 更重要的是 `un` 不能命中 `uncut`)。
+ * `ai` **不在表里**: `ABC-123 AI修复.mp4` 是 AI 超分复刻, 不是无码破解。
  */
-const CRACKED_HINTS = ["无码", "無碼", "无修正", "無修正", "破解", "uncensored", "decensored", "uncen", "leaked"];
-const CRACKED_TOKENS = new Set(["u", "uc", "un", "ltx", "leak", "leaked", "uncensored", "uncen", "decensored"]);
+export const DEFAULT_CRACKED_KEYWORDS = [
+  "无码",
+  "無碼",
+  "无修正",
+  "無修正",
+  "破解",
+  "uncensored",
+  "decensored",
+  "uncen",
+  "leaked",
+  "u",
+  "uc",
+  "un",
+  "ltx",
+  "leak",
+];
+
+/** 词表清洗: 去空白、去掉空项、转小写、去重。CLI/界面/配置三条路都过这里。 */
+export function normalizeCrackedKeywords(values: unknown): string[] {
+  if (!Array.isArray(values)) return [];
+  const seen = new Set<string>();
+  for (const value of values) {
+    const word = String(value ?? "").trim().toLowerCase();
+    if (word) seen.add(word);
+  }
+  return [...seen];
+}
+
+/**
+ * 一个关键字怎么比: 纯拉丁/数字且**很短**(≤3) 的按整词, 其余按子串。
+ *
+ * 这条规则是为了两头都不出错: 中文关键字在文件名里常和别的字粘着(`U无码破解`),
+ * 只能按子串; 而 `un` 按子串会命中 `uncut`、`u` 会命中任何一个带 u 的词。
+ */
+export function isTokenKeyword(word: string): boolean {
+  return /^[a-z0-9]+$/.test(word) && word.length <= 3;
+}
 
 /** 文件名 (不带目录也算) 是不是破解版。纯函数, 与识别番号那套一样可穷举测试。 */
-export function isCrackedName(pathOrName: string): boolean {
+export function isCrackedName(pathOrName: string, keywords: string[] = DEFAULT_CRACKED_KEYWORDS): boolean {
   // 只取文件名主体 —— 传进来的可能是整条路径, 而目录名里的字不说明这条片子是什么
   // (`D:\无码破解专区\SSIS-100.mp4` 里的"无码破解"是分区名)。
   // 只砍**视频扩展名**: 通用 `\.[^.]+$` 会把 `[javdb.com]ABC-123 uncensored` 从 `.com]…` 处砍断
   const fileName = pathOrName.replace(/^.*[\\/]/, "").replace(/\.(?:mp4|mkv|avi|wmv|mov|m4v|ts|flv|rmvb|rm|webm|iso|mpg|mpeg)$/i, "");
   const base = normalizeText(fileName).toLowerCase();
-  if (CRACKED_HINTS.some((hint) => base.includes(hint))) return true;
-  return base
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean)
-    .some((token) => CRACKED_TOKENS.has(token));
+  const words = normalizeCrackedKeywords(keywords);
+  if (words.length === 0) return false;
+  if (words.some((word) => !isTokenKeyword(word) && base.includes(word))) return true;
+  const tokens = new Set(base.split(/[^a-z0-9]+/).filter(Boolean));
+  return words.some((word) => isTokenKeyword(word) && tokens.has(word));
 }
 
-/** 站内 ID 形式的输入 (素人/国产), 需要调用方给 site。 */
+/** 站内 ID 形式的输入/** 站内 ID 形式的输入 (素人/国产), 需要调用方给 site。 */
 export function identify(input: { text: string; site?: string; siteId?: string }): ItemKey | null {
   if (input.site && input.siteId) {
     const contentType = detectContentType("", input.text) ?? "amateur";

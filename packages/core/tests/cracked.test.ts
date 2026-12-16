@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLibrary } from "../src/db/rows";
-import { isCrackedName } from "../src/domain/identify";
+import { DEFAULT_CRACKED_KEYWORDS, isCrackedName, normalizeCrackedKeywords } from "../src/domain/identify";
+import { saveSettings } from "../src/config";
 import { openRuntime, type Runtime } from "../src/runtime";
 import { countCracked, listItems } from "../src/tasks/scrape";
 import { scan } from "../src/tasks/scan";
@@ -69,6 +70,61 @@ describe("破解判定: 只看文件名", () => {
   test("判定只认文件名, 目录名里的字不参与", () => {
     const dir = `/media/无码破解专区/SSIS-100.mp4`;
     expect(isCrackedName(dir)).toBe(false);
+  });
+});
+
+describe("关键字可配置", () => {
+  test("默认表就是那套词, 且 ai 不在里面", () => {
+    expect(DEFAULT_CRACKED_KEYWORDS).toContain("无码");
+    expect(DEFAULT_CRACKED_KEYWORDS).toContain("uc");
+    expect(DEFAULT_CRACKED_KEYWORDS).not.toContain("ai");
+    expect(isCrackedName("ABC-123 AI修复.mp4", DEFAULT_CRACKED_KEYWORDS)).toBe(false);
+  });
+
+  test("自己加词就生效; 传空表 = 关掉判定", () => {
+    // 默认表认不出「复刻」, 加进去就认得出了
+    expect(isCrackedName("ABC-123 4K复刻.mp4")).toBe(false);
+    expect(isCrackedName("ABC-123 4K复刻.mp4", ["复刻"])).toBe(true);
+    // 空表: 连 无码破解 都不算
+    expect(isCrackedName("MNGS-087-U无码破解.mp4", [])).toBe(false);
+  });
+
+  test("短拉丁整词比, 中文与长词子串比", () => {
+    // `u` 是整词: `uncut` / `UHD` 不该命中
+    expect(isCrackedName("ABC-123 uncut.mp4", ["u"])).toBe(false);
+    expect(isCrackedName("UHD-123.mp4", ["u"])).toBe(false);
+    expect(isCrackedName("ABC-123-U.mp4", ["u"])).toBe(true);
+    // 四个字母以上按子串: `leak` 要能命中 `leaked`
+    expect(isCrackedName("ABC-123-leaked.mp4", ["leak"])).toBe(true);
+    // 中文按子串: 粘着别的字也认
+    expect(isCrackedName("MNGS-087-U无码破解.mp4", ["破解"])).toBe(true);
+  });
+
+  test("词表清洗: 去空白、转小写、去重", () => {
+    expect(normalizeCrackedKeywords([" 无码 ", "无码", "UC", "uc", "", null])).toEqual(["无码", "uc"]);
+    expect(normalizeCrackedKeywords(undefined)).toEqual([]);
+  });
+
+  test("改设置后重扫一次就按新词表重判 (orig_name 不用重记)", async () => {
+    const media = join(root, "media");
+    await mkdir(media, { recursive: true });
+    const library = createLibrary(rt.db, { name: "库", root: media });
+    await writeFile(join(media, "ABC-123 4K复刻.mp4"), "video");
+    // 默认表认不出「复刻」
+    await saveSettings(rt.paths, { crackedKeywords: DEFAULT_CRACKED_KEYWORDS });
+    rt.settings = { ...rt.settings, crackedKeywords: DEFAULT_CRACKED_KEYWORDS };
+    await scan(rt, { library });
+    expect(countCracked(rt)).toBe(0);
+
+    // 加上「复刻」→ 重扫 → 标上了
+    await saveSettings(rt.paths, { crackedKeywords: [...DEFAULT_CRACKED_KEYWORDS, "复刻"] });
+    rt.settings = { ...rt.settings, crackedKeywords: [...DEFAULT_CRACKED_KEYWORDS, "复刻"] };
+    await scan(rt, { library });
+    expect(countCracked(rt)).toBe(1);
+    // 原始文件名一直留着
+    expect(rt.db.get<{ orig_name: string }>("select orig_name from media_files where number = 'ABC-123'")?.orig_name).toBe(
+      "ABC-123 4K复刻.mp4",
+    );
   });
 });
 

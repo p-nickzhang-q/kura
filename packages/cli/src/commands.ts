@@ -1700,6 +1700,11 @@ export const COMMANDS: Command[] = [
         description: "set: 批量刮削同时跑几条 (1-8, 默认 3)",
       },
       {
+        name: "cracked-keywords",
+        type: "string",
+        description: "set: 「破解」关键字表, 逗号分隔 (纯拉丁且 ≤3 字符按整词, 其余按子串); 关掉判定用 --cracked-keywords=",
+      },
+      {
         name: "suggest-aliases",
         type: "boolean",
         description: "set: 找建议时让模型补别名(默认开); --no-suggest-aliases 关掉, 只靠正则抽的名字搜",
@@ -1737,6 +1742,7 @@ export const COMMANDS: Command[] = [
           translate: translateEnabled(ctx.rt!.settings),
           suggestAliases: ctx.rt!.settings.suggestAliases !== false,
           scrapeConcurrency: normalizeScrapeConcurrency(ctx.rt!.settings.scrapeConcurrency),
+          crackedKeywords: ctx.rt!.settings.crackedKeywords,
           tmdb: resolveTmdbEnv(ctx.rt!.settings).apiKey ? "已配置" : "未配置",
           tmdbFromEnv: Boolean(process.env.KURA_TMDB_API_KEY),
         };
@@ -1770,6 +1776,7 @@ export const COMMANDS: Command[] = [
           saveImages?: boolean;
           suggestAliases?: boolean;
           scrapeConcurrency?: number;
+          crackedKeywords?: string[];
         } = { dmm: {}, llm: {} };
         if (typeof args.options["dmm-api-id"] === "string") patch.dmm.apiId = args.options["dmm-api-id"];
         if (typeof args.options["dmm-affiliate-id"] === "string") patch.dmm.affiliateId = args.options["dmm-affiliate-id"];
@@ -1784,6 +1791,10 @@ export const COMMANDS: Command[] = [
         if (args.options["save-images"] === true) patch.saveImages = true;
         if (typeof args.options["suggest-aliases"] === "boolean") patch.suggestAliases = args.options["suggest-aliases"];
         if (typeof args.options["scrape-concurrency"] === "number") patch.scrapeConcurrency = args.options["scrape-concurrency"];
+        if (typeof args.options["cracked-keywords"] === "string") {
+          // 传空串 = 明确关掉关键字判定 (不是"没改")
+          patch.crackedKeywords = args.options["cracked-keywords"].split(/[,，]/).map((word) => word.trim()).filter(Boolean);
+        }
 
         const touched =
           Object.keys(patch.dmm).length > 0 ||
@@ -1793,7 +1804,8 @@ export const COMMANDS: Command[] = [
           patch.translate !== undefined ||
           patch.saveImages !== undefined ||
           patch.suggestAliases !== undefined ||
-          patch.scrapeConcurrency !== undefined;
+          patch.scrapeConcurrency !== undefined ||
+          patch.crackedKeywords !== undefined;
         if (!touched) {
           throw new AppError(
             "用法: config set --dmm-api-id ... | --tmdb-api-key <key> | --proxy auto | --llm-base-url ... --llm-model ... | --translate | --save-images/--no-save-images | --suggest-aliases/--no-suggest-aliases | --scrape-concurrency 3",
@@ -1811,6 +1823,7 @@ export const COMMANDS: Command[] = [
           translate: translateEnabled(saved),
           saveImages: saved.saveImages ?? true,
           scrapeConcurrency: saved.scrapeConcurrency,
+          crackedKeywords: saved.crackedKeywords,
         };
       }
 

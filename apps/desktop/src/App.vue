@@ -478,6 +478,8 @@ const saveImagesOn = ref(true);
 /** 找建议时是否让模型补别名(ADR 0010)。只对"一条都没搜到"的候选生效。 */
 const suggestAliasesOn = ref(true);
 const scrapeConcurrencyInput = ref(3);
+/** 「破解」关键字表 (逗号分隔的输入框)。判定看原始文件名。 */
+const crackedKeywordsInput = ref("");
 const dmmTest = ref<KuraDmmTest | null>(null);
 
 let unsubscribe: (() => void) | null = null;
@@ -579,6 +581,7 @@ async function refreshAll(): Promise<void> {
   saveImagesOn.value = config.value?.settings.saveImages !== false;
   suggestAliasesOn.value = config.value?.settings.suggestAliases !== false;
   scrapeConcurrencyInput.value = config.value?.settings.scrapeConcurrency ?? 3;
+  crackedKeywordsInput.value = (config.value?.settings.crackedKeywords ?? []).join(", ");
   libraries.value = nextLibraries ?? libraries.value;
   tasks.value = nextTasks ?? tasks.value;
   if (selectedId.value === null && libraries.value[0]) selectedId.value = libraries.value[0].id;
@@ -2611,6 +2614,7 @@ async function saveConfig(): Promise<void> {
     saveImages?: boolean;
     suggestAliases?: boolean;
     scrapeConcurrency?: number;
+    crackedKeywords?: string[];
     tmdbApiKey?: string;
   } = {};
   if (apiIdInput.value.trim()) patch.apiId = apiIdInput.value.trim();
@@ -2624,6 +2628,10 @@ async function saveConfig(): Promise<void> {
   patch.saveImages = saveImagesOn.value;
   patch.suggestAliases = suggestAliasesOn.value;
   patch.scrapeConcurrency = Number(scrapeConcurrencyInput.value);
+  patch.crackedKeywords = crackedKeywordsInput.value
+    .split(/[,，]/)
+    .map((word) => word.trim())
+    .filter(Boolean);
 
   const changed =
     patch.apiId || patch.affiliateId || patch.proxy || patch.llmBaseUrl || patch.llmApiKey || patch.llmModel ||
@@ -2631,7 +2639,8 @@ async function saveConfig(): Promise<void> {
     patch.translate !== Boolean(config.value?.settings.translate) ||
     patch.saveImages !== (config.value?.settings.saveImages !== false) ||
     patch.suggestAliases !== (config.value?.settings.suggestAliases !== false) ||
-    patch.scrapeConcurrency !== (config.value?.settings.scrapeConcurrency ?? 3);
+    patch.scrapeConcurrency !== (config.value?.settings.scrapeConcurrency ?? 3) ||
+    patch.crackedKeywords.join(",") !== (config.value?.settings.crackedKeywords ?? []).join(",");
   if (!changed) {
     note.value = "没有改动";
     return;
@@ -4156,6 +4165,29 @@ async function testDmm(): Promise<void> {
           <p class="muted hint">
             单条刮削要串好几个请求, 时间几乎全在等网络 —— 同时跑 3 条大约快一倍。
             上限 8: 再高 JavDB 会 403。小水管/被限流时调回 1。
+          </p>
+
+          <label class="field">
+            <span>破解关键字</span>
+            <input
+              v-model="crackedKeywordsInput"
+              spellcheck="false"
+              aria-label="破解关键字"
+              placeholder="无码, 破解, uncensored, u, uc, ltx"
+            />
+          </label>
+          <p class="muted hint">
+            原始文件名里带这些词就标成「破解」(列表/海报墙上有角标, 筛选栏有入口, 也会写进 nfo)。
+            中文与长词按**子串**比, 纯拉丁且 3 个字母以内按**整词**比 (`u` 不会命中 `uncut`)。
+            留空 = 关掉关键字判定。<strong>改完要重新扫描一次</strong>才会重新判定。
+            <button
+              type="button"
+              class="link"
+              :disabled="!config?.crackedKeywordsDefault"
+              @click="crackedKeywordsInput = (config?.crackedKeywordsDefault ?? []).join(', ')"
+            >
+              恢复默认
+            </button>
           </p>
 
           <h2>图片</h2>

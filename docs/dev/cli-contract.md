@@ -130,9 +130,10 @@ kura doctor --json
 `--state unscraped|scraped|exhausted`(unscraped = **没有标题**;"刮过"只看这一条 ——
 简介可以为空(来源本来就可能没给)、来源是不是 nfo 也不看; 图不参与判定, 缺图用 `--missing poster`)、
 `--favorite`(只看收藏过的)、
-`--cracked`(只看**破解版**: 原始文件名里带 无码/無碼/无修正/破解/uncensored/leak/LTX，
-或整词的 U / UC / UN —— 判定在扫描时按**原始文件名**算好存进 `media_files.cracked`,
-所以整理改名之后仍然认得出来)、
+`--cracked`(只看**破解版**: 原始文件名里带 `config.json` 里 `crackedKeywords` 的词 —— 默认
+无码/無碼/无修正/破解/uncensored/decensored/uncen/leaked + 整词的 u/uc/un/ltx/leak;
+中文与长词按子串、纯拉丁 ≤3 字符按整词。判定在扫描时按**原始文件名**算好存进 `media_files.cracked`,
+所以整理改名之后仍然认得出来; 改词表后重扫一次就重判。`config set --cracked-keywords "a,b,c"` 覆盖, `--cracked-keywords=` (空串) = 关掉)、
 `--missing poster`(只看**缓存里还没下到海报**的条目 —— 判据是 `resources` 表里有没有这张图,
 不碰文件系统; 只支持 `poster`: 缩略图与背景都是海报的副产品, 不存在单独缺一个的情况)、
 `--sort number|title|release|studio|duration|favorited|updated`(默认 updated)+ `--desc`。

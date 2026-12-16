@@ -116,6 +116,7 @@ import {
   taskFailures,
   syncNfoTask,
   scrapePendingTask,
+  DEFAULT_CRACKED_KEYWORDS,
   normalizeScrapeConcurrency,
   type Library,
   type Runtime,
@@ -152,6 +153,7 @@ let settings: Settings = {
   saveImages: true,
   suggestAliases: true,
   scrapeConcurrency: 3,
+  crackedKeywords: [...DEFAULT_CRACKED_KEYWORDS],
 };
 
 /** Electron 主进程的 fetch: 跟随系统代理(Clash 开了系统代理/TUN 就直接生效)。 */
@@ -1720,6 +1722,8 @@ function registerIpc(): void {
     /** 影视域的唯一来源凭据。没有它, 绑定与刮削都会在第一次请求时停下。 */
     tmdbConfigured: Boolean(resolveTmdbEnv(settings).apiKey),
     tmdbFromEnv: Boolean(process.env.KURA_TMDB_API_KEY),
+    // 渲染进程不能 import core, 所以默认词表从这边给 (界面「恢复默认」用)
+    crackedKeywordsDefault: DEFAULT_CRACKED_KEYWORDS,
   }));
 
   handle(
@@ -1737,6 +1741,7 @@ function registerIpc(): void {
         saveImages?: boolean;
         suggestAliases?: boolean;
         scrapeConcurrency?: number;
+        crackedKeywords?: string[];
         tmdbApiKey?: string;
       },
     ) => {
@@ -1758,6 +1763,7 @@ function registerIpc(): void {
         ...(patch.saveImages !== undefined ? { saveImages: patch.saveImages } : {}),
         ...(patch.suggestAliases !== undefined ? { suggestAliases: patch.suggestAliases } : {}),
         ...(patch.scrapeConcurrency !== undefined ? { scrapeConcurrency: patch.scrapeConcurrency } : {}),
+        ...(patch.crackedKeywords !== undefined ? { crackedKeywords: patch.crackedKeywords } : {}),
         ...(patch.tmdbApiKey !== undefined ? { tmdbApiKey: patch.tmdbApiKey.trim() } : {}),
       });
       settings = saved;
@@ -1773,6 +1779,8 @@ function registerIpc(): void {
       pendingTranslation: translateEnabled(settings) ? countPendingTranslation(rt) : 0,
       translation: translateEnabled(settings) ? translationStats(rt) : null,
       dimensions: DIMENSIONS,
+      // 界面那个「恢复默认」要知道默认表长什么样 (渲染进程不能 import core)
+      crackedKeywordsDefault: DEFAULT_CRACKED_KEYWORDS,
     };
   });
 

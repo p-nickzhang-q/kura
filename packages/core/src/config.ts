@@ -1,3 +1,4 @@
+import { DEFAULT_CRACKED_KEYWORDS, normalizeCrackedKeywords } from "./domain/identify";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DmmEnv } from "./sources/dmm";
@@ -49,6 +50,11 @@ export interface Settings {
    * 上限 8: 再高站点会 403 (JavDB 反爬), HttpClient 的按 host 漏桶也拦不住那么多。
    */
   scrapeConcurrency: number;
+  /**
+   * 「破解」判定的关键字表 (判定看原始文件名)。空数组 = 完全不用关键字。
+   * 匹配规则见 domain/identify.ts: 纯拉丁且 ≤3 字符按整词, 其余按子串。
+   */
+  crackedKeywords: string[];
 }
 
 /** 批量刮削并发: 默认值与允许区间。 */
@@ -71,6 +77,7 @@ export const EMPTY_SETTINGS: Settings = {
   saveImages: true,
   suggestAliases: true,
   scrapeConcurrency: DEFAULT_SCRAPE_CONCURRENCY,
+  crackedKeywords: [...DEFAULT_CRACKED_KEYWORDS],
 };
 
 export function settingsPath(paths: Paths): string {
@@ -99,6 +106,9 @@ export function loadSettings(paths: Paths): Settings {
       saveImages: raw.saveImages === undefined ? true : Boolean(raw.saveImages),
       suggestAliases: raw.suggestAliases === undefined ? true : Boolean(raw.suggestAliases),
       scrapeConcurrency: normalizeScrapeConcurrency(raw.scrapeConcurrency),
+      // 老配置文件里没有这一项 → 用默认表; 显式写空数组 = 用户主动关掉
+      crackedKeywords:
+        raw.crackedKeywords === undefined ? [...DEFAULT_CRACKED_KEYWORDS] : normalizeCrackedKeywords(raw.crackedKeywords),
     };
   } catch {
     // 坏配置不能挡住启动: 退回空设置, 让调用方按"未配置"处理。
@@ -117,6 +127,7 @@ export function saveSettings(
     saveImages?: boolean;
     suggestAliases?: boolean;
     scrapeConcurrency?: number;
+    crackedKeywords?: string[];
   },
 ): Settings {
   const current = loadSettings(paths);
@@ -132,6 +143,9 @@ export function saveSettings(
     suggestAliases: patch.suggestAliases !== undefined ? patch.suggestAliases : (current.suggestAliases ?? true),
     scrapeConcurrency: normalizeScrapeConcurrency(
       patch.scrapeConcurrency !== undefined ? patch.scrapeConcurrency : current.scrapeConcurrency,
+    ),
+    crackedKeywords: normalizeCrackedKeywords(
+      patch.crackedKeywords !== undefined ? patch.crackedKeywords : current.crackedKeywords,
     ),
   };
 
@@ -206,6 +220,7 @@ export function maskSettings(settings: Settings): Settings {
     saveImages: settings.saveImages ?? true,
     suggestAliases: settings.suggestAliases ?? true,
     scrapeConcurrency: normalizeScrapeConcurrency(settings.scrapeConcurrency),
+    crackedKeywords: normalizeCrackedKeywords(settings.crackedKeywords),
     tmdbApiKey: maskSecret(settings.tmdbApiKey ?? ""),
     // 代理地址不含密钥, 原样展示便于排障。
     proxy: settings.proxy,

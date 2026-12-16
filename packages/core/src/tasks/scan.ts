@@ -186,7 +186,7 @@ async function scanAv(rt: Runtime, opts: ScanOptions): Promise<ScanReport> {
       // 老库这一列是空的 → 第一次重扫时按"眼下这个名字"补上(已经改过名的补不回来,
       // 但从此以后再改名也不会丢)。
       const origName = previous?.orig_name ?? basename(file.path);
-      const cracked = isCrackedName(origName) ? 1 : 0;
+      const cracked = isCrackedName(origName, rt.settings.crackedKeywords) ? 1 : 0;
       // cracked 也要比: 关键字表改了之后, 重扫一次就能自愈(orig_name 还在)。
       const crackedChanged = (previous?.cracked ?? null) !== cracked;
 
