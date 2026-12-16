@@ -52,6 +52,7 @@ import {
   getItem,
   listItems,
   listItemKeys,
+  itemFacets,
   countCracked,
   countItems,
   bindManyTask,
@@ -249,6 +250,8 @@ interface ItemListInput {
   series?: string;
   director?: string;
   tag?: string;
+  tags?: string[];
+  actors?: string[];
   state?: "unscraped" | "scraped" | "exhausted";
   favorite?: boolean;
   missing?: "poster";
@@ -1365,6 +1368,7 @@ function registerIpc(): void {
     const filters = {
       type: input.type,
       actor: input.actor,
+      actors: input.actors,
       libraryId: input.libraryId,
       q: input.q,
       studio: input.studio,
@@ -1372,6 +1376,7 @@ function registerIpc(): void {
       series: input.series,
       director: input.director,
       tag: input.tag,
+      tags: input.tags,
       state: input.state,
       favorite: input.favorite,
       missing: input.missing,
@@ -1421,6 +1426,8 @@ function registerIpc(): void {
         series: input.series,
         director: input.director,
         tag: input.tag,
+        tags: input.tags,
+        actors: input.actors,
         state: input.state,
         favorite: input.favorite,
         missing: input.missing,
@@ -1429,6 +1436,9 @@ function registerIpc(): void {
       }),
     };
   });
+
+  /** 筛选抽屉的候选值: 每个维度有哪些取值、各多少条 (按当前库统计)。 */
+  handle("item:facets", (_event, input: { libraryId?: number } = {}) => itemFacets(mustRuntime(), { libraryId: input.libraryId }));
 
   handle(
     "files:unparsed",

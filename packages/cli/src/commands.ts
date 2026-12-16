@@ -1206,13 +1206,13 @@ export const COMMANDS: Command[] = [
       { name: "number", type: "string", description: "番号 (get/set/lock/unlock)", positional: true },
       { name: "fields", type: "string", description: "lock/unlock 的字段, 逗号分隔; retype 时要写的类型", positional: true },
       { name: "type", type: "string", description: "按类型筛选 (list)" },
-      { name: "actor", type: "string", description: "按演员筛选 (list), 空白与全半角差异不影响命中" },
+      { name: "actor", type: "string", description: "按演员筛选 (list), 逗号分隔可多选(任一); 空白与全半角差异不影响命中" },
       { name: "q", type: "string", description: "关键词: 番号/标题/原名/片商/系列/演员/标签" },
       { name: "studio", type: "string", description: "按片商筛选 (list)" },
       { name: "label", type: "string", description: "按厂牌筛选 (list)" },
       { name: "series", type: "string", description: "按系列筛选 (list)" },
       { name: "director", type: "string", description: "按导演筛选 (list)" },
-      { name: "tag", type: "string", description: "按标签筛选 (list)" },
+      { name: "tag", type: "string", description: "按标签筛选 (list), 逗号分隔可多选(要同时包含)" },
       { name: "library", type: "string", description: "只看某个媒体库 (list)" },
       { name: "state", type: "string", description: "list: unscraped (还没标题) | scraped | exhausted (刮削失败到上限)" },
       { name: "favorite", type: "boolean", description: "list: 只看收藏过的", default: false },
@@ -1269,17 +1269,24 @@ export const COMMANDS: Command[] = [
 
       if (action === "list") {
         const text = (name: string) => (typeof args.options[name] === "string" ? (args.options[name] as string) : undefined);
+        // 多选: 逗号分隔 (中英文逗号都认); 空串 → undefined (不筛)
+        const splitList = (value: string | undefined): string[] | undefined => {
+          const list = (value ?? "").split(/[,，]/).map((part) => part.trim()).filter(Boolean);
+          return list.length > 0 ? list : undefined;
+        };
         const libraryRef = text("library");
         const library = libraryRef ? requireLibrary(ctx, libraryRef) : null;
         const filters = {
           type: text("type"),
           actor: text("actor"),
+          actors: splitList(text("actor")),
           q: text("q"),
           studio: text("studio"),
           label: text("label"),
           series: text("series"),
           director: text("director"),
           tag: text("tag"),
+          tags: splitList(text("tag")),
           libraryId: library?.id,
           state: text("state") as "unscraped" | "scraped" | "exhausted" | undefined,
           // --favorite 只有两态: 给了就是“只看收藏”, 没给就是不限 —— 没有“只看没收藏”的需求,

@@ -190,6 +190,27 @@ interface KuraScanReport {
   durationMs: number;
 }
 
+/** 筛选抽屉的候选值: 每个维度有哪些取值、各多少条。 */
+interface KuraFacet {
+  value: string;
+  count: number;
+}
+interface KuraFacets {
+  type: KuraFacet[];
+  tags: KuraFacet[];
+  actors: KuraFacet[];
+  studios: KuraFacet[];
+  labels: KuraFacet[];
+  series: KuraFacet[];
+  directors: KuraFacet[];
+  unscraped: number;
+  scraped: number;
+  exhausted: number;
+  favorites: number;
+  missingPoster: number;
+  cracked: number;
+}
+
 interface KuraItem {
   number: string;
   key: string;
@@ -510,6 +531,8 @@ interface KuraBridge {
     offset?: number;
     type?: string;
     actor?: string;
+    /** 演员多选: 任一 */
+    actors?: string[];
     libraryId?: number;
     q?: string;
     studio?: string;
@@ -517,6 +540,8 @@ interface KuraBridge {
     series?: string;
     director?: string;
     tag?: string;
+    /** 标签多选: 同时包含 */
+    tags?: string[];
     state?: "unscraped" | "scraped" | "exhausted";
     favorite?: boolean;
     /** 只看缓存里还没下到海报的条目 —— 「补图」入口用的那个口径。 */
@@ -537,6 +562,8 @@ interface KuraBridge {
   itemKeys(params?: {
     type?: string;
     actor?: string;
+    /** 演员多选: 任一 */
+    actors?: string[];
     libraryId?: number;
     q?: string;
     studio?: string;
@@ -544,12 +571,16 @@ interface KuraBridge {
     series?: string;
     director?: string;
     tag?: string;
+    /** 标签多选: 同时包含 */
+    tags?: string[];
     state?: "unscraped" | "scraped" | "exhausted";
     favorite?: boolean;
     missing?: "poster";
     cracked?: boolean;
     sort?: { field: "updated" | "number" | "title" | "release" | "studio" | "duration" | "favorited"; desc?: boolean };
   }): Promise<{ keys: string[] }>;
+  /** 筛选抽屉的候选值 (按当前库统计, 每个维度带条数)。 */
+  itemFacets(params?: { libraryId?: number }): Promise<KuraFacets>;
   item(number: string): Promise<KuraItem | null>;
   unparsedFiles(params?: { libraryId?: number; limit?: number; offset?: number }): Promise<{
     files: { path: string; number: string | null; libraryId: number; size: number }[];

@@ -625,8 +625,13 @@ export interface ListItemOptions {
   limit?: number;
   offset?: number;
   type?: string;
-  /** 按演员过滤。接受任意写法, 内部按 normalizeActorName 归一后匹配。 */
+  /** 按演员过滤(单个)。接受任意写法, 内部按 normalizeActorName 归一后匹配。 */
   actor?: string;
+  /**
+   * 多个演员: **任一**命中即可 (找"这两个女优的片子")。
+   * 与 `actor` 同时给时会一起算进这一组。
+   */
+  actors?: string[];
   /** 只看这个媒体库里的条目 (按 media_files 反查)。 */
   libraryId?: number;
   /** 关键词: 番号/标题/原名/片商/系列/演员/标签 都算命中。 */
@@ -640,7 +645,13 @@ export interface ListItemOptions {
   label?: string;
   series?: string;
   director?: string;
+  /** 单个标签 (= `tags` 只有一个元素)。 */
   tag?: string;
+  /**
+   * 多个标签: **同时包含**(AND) —— 越选越窄, 这是筛片的用法。
+   * 演员那边是"任一", 两边语义不同是因为问题不同: 标签是收窄, 演员是找同类。
+   */
+  tags?: string[];
   /** 只看收藏 / 只看没收藏。不给就两边都要。 */
   favorite?: boolean;
   /**
@@ -739,12 +750,14 @@ function itemFilters(options: Omit<ListItemOptions, "limit" | "offset">): { wher
     params.push(options.libraryId);
   }
 
-  if (options.actor) {
+  const actorList = [...new Set([...(options.actors ?? []), ...(options.actor ? [options.actor] : [])].map(normalizeActorName).filter(Boolean))];
+  if (actorList.length > 0) {
     // 演员是实体索引, 所以这里是 join 而不是 like —— 名字里的空白/全半角差异不该影响命中。
+    // 多选是**任一**(OR): 想看的是"这几个女优的片子", 不是"同时出演她们的片子"。
     where.push(
-      "items.number in (select ia.number from item_actors ia join actors a on a.id = ia.actor_id where a.normalized = ?)",
+      `items.number in (select ia.number from item_actors ia join actors a on a.id = ia.actor_id where a.normalized in (${actorList.map(() => "?").join(", ")}))`,
     );
-    params.push(normalizeActorName(options.actor));
+    params.push(...actorList);
   }
 
   for (const [field, column] of [
@@ -760,15 +773,16 @@ function itemFilters(options: Omit<ListItemOptions, "limit" | "offset">): { wher
   }
 
   // 多值字段是 JSON 数组, 用 json_each 拆开精确比对 (LIKE 会把 "甲" 匹配到 "甲乙")
-  for (const [field, column] of [
-    ["director", "directors"],
-    ["tag", "tags"],
-  ] as const) {
-    const value = options[field];
-    if (value) {
-      where.push(`exists (select 1 from json_each(items.${column}) where value = ? collate nocase)`);
-      params.push(value);
-    }
+  if (options.director) {
+    where.push(`exists (select 1 from json_each(items.directors) where value = ? collate nocase)`);
+    params.push(options.director);
+  }
+
+  // 标签多选 = 每一个都要有 (AND): 一个条件一条 exists, 越选越窄
+  const tagList = [...new Set([...(options.tags ?? []), ...(options.tag ? [options.tag] : [])].filter(Boolean))];
+  for (const tag of tagList) {
+    where.push(`exists (select 1 from json_each(items.tags) where value = ? collate nocase)`);
+    params.push(tag);
   }
 
   // 列表筛选必须与 countPending / countExhausted **逐字一致**, 否则"未刮削 0"点进去却是 76 条。
@@ -846,6 +860,100 @@ export function listItemKeys(rt: Runtime, options: Omit<ListItemOptions, "limit"
   const { where, params } = itemFilters(options);
   const sql = `select items.number from items${where.length > 0 ? ` where ${where.join(" and ")}` : ""} ${itemOrderBy(options.sort)}`;
   return rt.db.all<{ number: string }>(sql, params).map((row) => row.number);
+}
+
+/**
+ * 筛选抽屉要的候选值: 每个维度有哪些取值、各有多少条。
+ *
+ * 只给**当前库**里的 (选了什么库就统计什么库), 否则"演员 A 12 条"点进去只有 0 条。
+ * 每个维度按条数倒序取前 `limit` 个 —— 标签/演员在真库里有几百个, 全列出来是灾难。
+ * `types` / `state` 这些是有限集合, 一起给出来省得界面再自己数一遍。
+ */
+export interface Facet {
+  value: string;
+  count: number;
+}
+
+export interface ItemFacets {
+  type: Facet[];
+  tags: Facet[];
+  actors: Facet[];
+  studios: Facet[];
+  labels: Facet[];
+  series: Facet[];
+  directors: Facet[];
+  /** 三个状态互斥, 与 listItems 的 state 筛选同口径 */
+  unscraped: number;
+  scraped: number;
+  exhausted: number;
+  favorites: number;
+  missingPoster: number;
+  cracked: number;
+}
+
+export function itemFacets(rt: Runtime, options: { libraryId?: number; limit?: number } = {}): ItemFacets {
+  const limit = options.limit ?? 200;
+  const scoped =
+    options.libraryId !== undefined
+      ? "and items.number in (select number from media_files where library_id = ? and number is not null)"
+      : "";
+  const scopeParams = options.libraryId !== undefined ? [options.libraryId] : [];
+
+  /** 单值列: 直接 group by */
+  const byColumn = (column: string): Facet[] =>
+    rt.db
+      .all<Facet>(
+        `select items.${column} as value, count(*) as count from items
+         where items.${column} is not null and items.${column} <> '' ${scoped}
+         group by items.${column} order by count(*) desc, items.${column} collate nocase limit ?`,
+        [...scopeParams, limit],
+      );
+
+  /** JSON 数组列: json_each 拆开数 */
+  const byJsonArray = (column: string): Facet[] =>
+    rt.db.all<Facet>(
+      `select value, count(*) as count from items, json_each(items.${column})
+       where 1 = 1 ${scoped}
+       group by value order by count(*) desc, value collate nocase limit ?`,
+      [...scopeParams, limit],
+    );
+
+  const actors = rt.db.all<Facet>(
+    `select a.name as value, count(*) as count
+     from item_actors ia join actors a on a.id = ia.actor_id
+     join items on items.number = ia.number
+     where 1 = 1 ${scoped}
+     group by a.id order by count(*) desc, a.name collate nocase limit ?`,
+    [...scopeParams, limit],
+  );
+
+  const type = rt.db.all<Facet>(
+    `select items.content_type as value, count(*) as count from items where 1 = 1 ${scoped}
+     group by items.content_type order by count(*) desc, items.content_type limit ?`,
+    [...scopeParams, limit],
+  );
+
+  const stateCount = (clause: string): number =>
+    (rt.db.get<{ c: number }>(`select count(*) c from items where ${clause} ${scoped}`, scopeParams)?.c ?? 0);
+
+  return {
+    type,
+    tags: byJsonArray("tags"),
+    actors,
+    studios: byColumn("studio"),
+    labels: byColumn("label"),
+    series: byColumn("series"),
+    directors: byJsonArray("directors"),
+    unscraped: stateCount(`(${pendingWhere("items.")} and items.scrape_attempts < ${MAX_SCRAPE_ATTEMPTS})`),
+    scraped: stateCount(`items.content_type <> 'ugc' and not ${pendingWhere("items.")}`),
+    exhausted: stateCount(`(${pendingWhere("items.")} and items.scrape_attempts >= ${MAX_SCRAPE_ATTEMPTS})`),
+    favorites: stateCount("items.favorited_at is not null"),
+    missingPoster:
+      options.libraryId !== undefined
+        ? countMissingPoster(rt, { libraryId: options.libraryId })
+        : countMissingPoster(rt),
+    cracked: countCracked(rt, { libraryId: options.libraryId }),
+  };
 }
 
 /** 「破解 N」那个入口的数字: 与 `cracked: true` 的筛选同口径 (= 那个列表的长度)。 */

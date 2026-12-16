@@ -162,12 +162,19 @@ const viewMode = ref<"list" | "wall">(localStorage.getItem("kura.view") === "wal
  */
 const pageSize = computed(() => (viewMode.value === "wall" ? 60 : 100));
 const itemTotal = ref(0);
-/** 当前生效的筛选条件。空对象 = 不过滤。键名与 core 的 listItems 选项一致。 */
-type FilterKey = "q" | "actor" | "studio" | "label" | "series" | "director" | "tag" | "state";
+/**
+ * 当前生效的筛选条件。空对象 = 不过滤。键名与 core 的 listItems 选项一致。
+ *
+ * 标签和演员**不在这张表里**: 那张表是「字段 = 一个值」。标签可多选(同时包含, AND)、
+ * 演员可多选(任一, OR), 各自一个数组 —— 塞进"一个 key 一个字符串"的表里迟早要打架。
+ */
+type FilterKey = "q" | "type" | "actor" | "studio" | "label" | "series" | "director" | "tag" | "state";
+type SingleFilterKey = Exclude<FilterKey, "actor" | "tag">;
 const FILTERABLE_SINGLE: string[] = ["studio", "label", "series"];
 const LIST_FIELDS: string[] = ["actors", "directors", "tags"];
 const FILTER_LABEL: Record<FilterKey, string> = {
   q: "关键词",
+  type: "类型",
   actor: "演员",
   studio: "片商",
   label: "厂牌",
@@ -176,7 +183,24 @@ const FILTER_LABEL: Record<FilterKey, string> = {
   tag: "标签",
   state: "状态",
 };
-const filters = ref<Partial<Record<FilterKey, string>>>({});
+const filters = ref<Partial<Record<SingleFilterKey, string>>>({});
+/** 标签多选: 每个都要有 (AND) */
+const tagFilters = ref<string[]>([]);
+/** 演员多选: 任一命中 (OR) */
+const actorFilters = ref<string[]>([]);
+/** 筛选抽屉开没开 */
+const filterDrawer = ref(false);
+/** 抽屉里的候选值 (每个维度的取值 + 条数), 开抽屉时按当前库取一次 */
+const facets = ref<KuraFacets | null>(null);
+const tagQuery = ref("");
+const actorQuery = ref("");
+/** 抽屉里那几组"单选、直接对应 items 某一列"的维度。标签/演员单独写(多选 + 搜索框)。 */
+const FACET_GROUPS = [
+  { key: "studios", label: "片商", filter: "studio" },
+  { key: "labels", label: "厂牌", filter: "label" },
+  { key: "series", label: "系列", filter: "series" },
+  { key: "directors", label: "导演", filter: "director" },
+] as const;
 /**
  * 列表排序。点表头切换: 第一次升序, 再点倒序, 第三次回到默认(按更新时间)。
  * 空值永远排最后 (core 里处理), 所以"未刮削"不会占满第一页。
@@ -206,7 +230,23 @@ function sortState(field: SortField): "none" | "ascending" | "descending" {
   return sort.value.desc ? "descending" : "ascending";
 }
 const hasFilters = computed(
-  () => Object.keys(filters.value).length > 0 || onlyFavorites.value || onlyMissing.value || onlyCracked.value,
+  () =>
+    Object.keys(filters.value).length > 0 ||
+    tagFilters.value.length > 0 ||
+    actorFilters.value.length > 0 ||
+    onlyFavorites.value ||
+    onlyMissing.value ||
+    onlyCracked.value,
+);
+/** 「筛选 (N)」按钮上的数字: 有几个条件在生效 (标签/演员按个数算, 不是按组)。 */
+const activeFilterCount = computed(
+  () =>
+    Object.keys(filters.value).length +
+    tagFilters.value.length +
+    actorFilters.value.length +
+    (onlyFavorites.value ? 1 : 0) +
+    (onlyMissing.value ? 1 : 0) +
+    (onlyCracked.value ? 1 : 0),
 );
 /** 当前选中的库是不是影视域; 全部库时为 null (按 av 的界面走)。 */
 const currentDomain = computed<"av" | "video" | null>(() => {
@@ -1670,6 +1710,8 @@ async function refreshItems(): Promise<void> {
       // filters 里的值是 string 宽类型, 这里收窄回 IPC 契约上的枚举
       state: filters.value.state as "unscraped" | "scraped" | "exhausted" | undefined,
       // 收藏是开关不是"字段=值", 所以单独一个 ref 而不是塞进 filters
+      ...(tagFilters.value.length > 0 ? { tags: [...tagFilters.value] } : {}),
+      ...(actorFilters.value.length > 0 ? { actors: [...actorFilters.value] } : {}),
       ...(onlyFavorites.value ? { favorite: true } : {}),
       ...(onlyMissing.value ? { missing: "poster" as const } : {}),
       ...(onlyCracked.value ? { cracked: true } : {}),
@@ -1747,19 +1789,74 @@ function showRoot(library: KuraLibrary): boolean {
 }
 
 /** 筛选条上的值展示: state 存的是英文枚举, 展示要给人看。 */
-function filterText(key: FilterKey, value: string): string {
+function filterText(key: SingleFilterKey, value: string): string {
   if (key !== "state") return value;
   return { unscraped: "未刮削", scraped: "已刮削", exhausted: "已达上限" }[value] ?? value;
 }
 
-/** 点同一个值第二次就取消该条件。 */
+/** 已选条件那一行: 每条都是「组名 + 值 + ✕」, 点一下就取消。 */
+const filterChips = computed(() => {
+  const chips: { id: string; key: string; text: string; remove: () => void }[] = [];
+  for (const [key, value] of Object.entries(filters.value)) {
+    if (!value) continue;
+    chips.push({
+      id: `single:${key}`,
+      key: FILTER_LABEL[key as SingleFilterKey],
+      text: key === "type" ? (TYPE_LABEL[value] ?? value) : filterText(key as SingleFilterKey, value),
+      remove: () => void applyFilter(key as FilterKey, value),
+    });
+  }
+  for (const tag of tagFilters.value) {
+    chips.push({ id: `tag:${tag}`, key: "标签", text: tag, remove: () => void toggleFacet(tagFilters, tag) });
+  }
+  for (const actor of actorFilters.value) {
+    chips.push({ id: `actor:${actor}`, key: "演员", text: actor, remove: () => void toggleFacet(actorFilters, actor) });
+  }
+  if (onlyFavorites.value) chips.push({ id: "fav", key: "标记", text: "★ 收藏", remove: () => void toggleFavoritesOnly() });
+  if (onlyMissing.value) chips.push({ id: "missing", key: "标记", text: "缺封面", remove: () => void toggleMissingOnly() });
+  if (onlyCracked.value) chips.push({ id: "cracked", key: "标记", text: "破解", remove: () => void toggleCrackedOnly() });
+  return chips;
+});
+
+/** 抽屉里标签/演员的候选值按输入过滤 (真库几百个, 不给搜索没法用)。 */
+const tagOptions = computed(() => {
+  const q = tagQuery.value.trim().toLowerCase();
+  const all = facets.value?.tags ?? [];
+  return q ? all.filter((facet) => facet.value.toLowerCase().includes(q)) : all;
+});
+const actorOptions = computed(() => {
+  const q = actorQuery.value.trim().toLowerCase();
+  const all = facets.value?.actors ?? [];
+  return q ? all.filter((facet) => facet.value.toLowerCase().includes(q)) : all;
+});
+
+/** 点同一个值第二次就取消该条件。标签/演员走多选数组 (点一下加进去, 再点一下拿出来)。 */
 async function applyFilter(key: FilterKey, value: string): Promise<void> {
   if (!value) return;
+  if (key === "tag") return toggleFacet(tagFilters, value);
+  if (key === "actor") return toggleFacet(actorFilters, value);
   if (filters.value[key] === value) delete filters.value[key];
   else filters.value[key] = value;
   page.value = 0;
   clearPicked();
   await refreshItems();
+}
+
+/** 多选维度点一下: 有就去掉, 没有就加进去。 */
+async function toggleFacet(target: typeof tagFilters, value: string): Promise<void> {
+  target.value = target.value.includes(value) ? target.value.filter((item) => item !== value) : [...target.value, value];
+  page.value = 0;
+  clearPicked();
+  await refreshItems();
+}
+
+/** 开/关筛选抽屉。打开时顺手把候选值拉一遍 (库可能换了)。 */
+async function toggleFilterDrawer(next?: boolean): Promise<void> {
+  filterDrawer.value = next ?? !filterDrawer.value;
+  if (!filterDrawer.value) return;
+  tagQuery.value = "";
+  actorQuery.value = "";
+  facets.value = await run("读取筛选项", () => window.kura.itemFacets({ libraryId: selectedId.value ?? undefined }));
 }
 
 /** 输入即搜, 但压到 300ms 一次 —— 边打字边查库会让列表一直闪。 */
@@ -1783,6 +1880,8 @@ async function applySearch(): Promise<void> {
 
 async function clearFilters(): Promise<void> {
   filters.value = {};
+  tagFilters.value = [];
+  actorFilters.value = [];
   onlyFavorites.value = false;
   onlyMissing.value = false;
   onlyCracked.value = false;
@@ -2232,6 +2331,8 @@ async function pickAllMatching(): Promise<void> {
       ...filters.value,
       libraryId: selectedId.value ?? undefined,
       state: filters.value.state as "unscraped" | "scraped" | "exhausted" | undefined,
+      ...(tagFilters.value.length > 0 ? { tags: [...tagFilters.value] } : {}),
+      ...(actorFilters.value.length > 0 ? { actors: [...actorFilters.value] } : {}),
       ...(onlyFavorites.value ? { favorite: true } : {}),
       ...(onlyMissing.value ? { missing: "poster" as const } : {}),
       ...(onlyCracked.value ? { cracked: true } : {}),
@@ -3044,60 +3145,30 @@ async function testDmm(): Promise<void> {
                 全选全部 {{ itemTotal }} 条
               </button>
               <span class="spacer" />
-              <button
-                type="button"
-                class="chip"
-                :class="{ on: filters.state === 'unscraped' }"
-                :title="`还没联网刮到过、且还能自动重试的条目 (共 ${pendingTotal} 条)`"
-                @click="applyFilter('state', 'unscraped')"
-              >
-                未刮削 {{ pendingTotal }}
-              </button>
-              <!-- 收藏是「我自己挑的」, 与刮削状态是两套口径, 所以不放进状态筛选那条尾巴 -->
-              <button
-                type="button"
-                class="chip"
-                :class="{ on: onlyFavorites }"
-                :title="`只看我收藏过的 (共 ${favoritesTotal} 条)`"
-                @click="toggleFavoritesOnly"
-              >
-                ★ 收藏 {{ favoritesTotal }}
-              </button>
               <!--
-                缺封面是「要干活」的入口, 与浏览类筛选分开: 点它 → 全选 → 下载图片。
-                数字只统计缓存里没有海报的条目, 点进去必须正好这么多条。
+                所有条件都收进这个抽屉: 以前只有 4 个 chip + 一个搜索框, 演员/片商/厂牌/
+                系列/导演/标签 这些根本没法筛 —— 只能先在详情里点一下(那是"先找到一条").
               -->
               <button
                 type="button"
-                class="chip"
-                :class="{ on: onlyMissing }"
-                :title="`只看缓存里还没有海报的条目 (共 ${missingTotal} 条) —— 全选后用「下载图片」补。视频旁边本来就有图的不算缓存, 仍会算在这里`"
-                @click="toggleMissingOnly"
+                class="filter-trigger"
+                :class="{ open: filterDrawer }"
+                :aria-expanded="filterDrawer"
+                :title="`所有筛选条件 (类型 / 刮削状态 / 标记 / 标签 / 演员 / 片商 / 厂牌 / 系列 / 导演)`"
+                @click="toggleFilterDrawer()"
               >
-                缺封面 {{ missingTotal }}
-              </button>
-              <!--
-                破解版: 判定看**原始文件名**有没有 无码/破解/U/UC/LTX… 这些关键字。
-                整理改名后的文件靠扫描时记下的 orig_name, 所以不会因为改过名就丢。
-              -->
-              <button
-                type="button"
-                class="chip"
-                :class="{ on: onlyCracked }"
-                :title="`只看破解版 (共 ${crackedTotal} 条) —— 按原始文件名里的 无码/破解/U/UC/LTX 等关键字判定`"
-                @click="toggleCrackedOnly"
-              >
-                破解 {{ crackedTotal }}
+                筛选
+                <span v-if="activeFilterCount > 0" class="count">{{ activeFilterCount }}</span>
               </button>
               <input
                 v-model="searchDraft"
                 class="search"
                 type="search"
                 placeholder="搜番号 / 标题 / 演员 / 标签…"
+                @input="onSearchInput"
                 @keyup.enter="applySearch"
                 @search="applySearch"
               />
-              <button v-if="hasFilters" type="button" class="chip" @click="clearFilters">清空筛选 ✕</button>
               <!--
                 视图切换放在筛选栏, 不放翻页行: 它决定的是「怎么看」,
                 跟「第几页 / 批量动作」不是一类东西。
@@ -3183,16 +3254,21 @@ async function testDmm(): Promise<void> {
             勾选后点「刮削选中」可以再试一次；网络拿到值会覆盖 nfo 带来的旧值。
           </p>
 
-          <div v-if="hasFilters" class="filter-bar">
-            <span
-              v-for="(value, key) in filters"
-              :key="key"
-              class="chip"
-              :title="`点一下取消这个条件`"
-              @click="applyFilter(key as FilterKey, value as string)"
+          <!-- 已选条件: 每条都是一个可点的条件, 点一下取消; 右侧是"共 N 条" -->
+          <div v-if="filterChips.length > 0" class="picked-row">
+            <span class="picked-label">已选</span>
+            <button
+              v-for="chip in filterChips"
+              :key="chip.id"
+              type="button"
+              class="cond"
+              :title="`取消这个条件`"
+              @click="chip.remove()"
             >
-              {{ FILTER_LABEL[key as FilterKey] }}: {{ filterText(key as FilterKey, value as string) }} ✕
-            </span>
+              <span class="cond-key">{{ chip.key }}</span>{{ chip.text }}<span class="cond-x">✕</span>
+            </button>
+            <button type="button" class="link" @click="clearFilters">清空</button>
+            <span class="picked-total">共 {{ itemTotal }} 条</span>
           </div>
 
           <div class="split">
@@ -3591,6 +3667,125 @@ async function testDmm(): Promise<void> {
               </div>
             </aside>
           </div>
+
+          <!--
+            筛选抽屉: 所有条件列在一处。
+            以前工具栏只有 4 个 chip + 一个搜索框, 演员/片商/厂牌/系列/导演/标签 这些
+            根本没法筛 —— 只能先在详情里点一下(那是"先找到一条才能筛同类")。
+          -->
+          <div v-if="filterDrawer" class="filter-scrim" @click="toggleFilterDrawer(false)"></div>
+          <aside v-if="filterDrawer" class="filter-drawer" aria-label="筛选">
+            <header class="drawer-head">
+              <h2>筛选</h2>
+              <button type="button" class="icon-btn" aria-label="关闭筛选" @click="toggleFilterDrawer(false)">✕</button>
+            </header>
+            <div class="drawer-body">
+              <section class="drawer-group">
+                <div class="group-head"><h3>类型</h3><span class="hint">单选</span></div>
+                <div class="chips">
+                  <button
+                    v-for="facet in facets?.type ?? []"
+                    :key="facet.value"
+                    type="button"
+                    class="opt"
+                    :class="{ on: filters.type === facet.value }"
+                    @click="applyFilter('type', facet.value)"
+                  >
+                    {{ TYPE_LABEL[facet.value] ?? facet.value }}<span class="n">{{ facet.count }}</span>
+                  </button>
+                </div>
+                <p v-if="facets && facets.type.length === 0" class="muted">还没有条目</p>
+              </section>
+
+              <section class="drawer-group">
+                <div class="group-head"><h3>刮削状态</h3><span class="hint">单选</span></div>
+                <div class="chips">
+                  <button type="button" class="opt" :class="{ on: filters.state === 'unscraped' }" @click="applyFilter('state', 'unscraped')">
+                    未刮削<span class="n">{{ facets?.unscraped ?? pendingTotal }}</span>
+                  </button>
+                  <button type="button" class="opt" :class="{ on: filters.state === 'scraped' }" @click="applyFilter('state', 'scraped')">
+                    已刮削<span class="n">{{ facets?.scraped ?? 0 }}</span>
+                  </button>
+                  <button type="button" class="opt" :class="{ on: filters.state === 'exhausted' }" @click="applyFilter('state', 'exhausted')">
+                    已达上限<span class="n">{{ facets?.exhausted ?? exhaustedTotal }}</span>
+                  </button>
+                </div>
+              </section>
+
+              <section class="drawer-group">
+                <div class="group-head"><h3>标记</h3><span class="hint">可叠加</span></div>
+                <div class="chips">
+                  <button type="button" class="opt" :class="{ on: onlyFavorites }" @click="toggleFavoritesOnly()">
+                    ★ 收藏<span class="n">{{ facets?.favorites ?? favoritesTotal }}</span>
+                  </button>
+                  <button type="button" class="opt" :class="{ on: onlyMissing }" @click="toggleMissingOnly()">
+                    缺封面<span class="n">{{ facets?.missingPoster ?? missingTotal }}</span>
+                  </button>
+                  <button type="button" class="opt" :class="{ on: onlyCracked }" @click="toggleCrackedOnly()">
+                    破解<span class="n">{{ facets?.cracked ?? crackedTotal }}</span>
+                  </button>
+                </div>
+              </section>
+
+              <section class="drawer-group">
+                <div class="group-head"><h3>标签</h3><span class="hint">多选 · 同时包含</span></div>
+                <input v-model="tagQuery" class="search-inline" type="search" placeholder="搜标签…" aria-label="搜标签" />
+                <div class="chips">
+                  <button
+                    v-for="facet in tagOptions"
+                    :key="facet.value"
+                    type="button"
+                    class="opt"
+                    :class="{ on: tagFilters.includes(facet.value) }"
+                    @click="applyFilter('tag', facet.value)"
+                  >
+                    {{ facet.value }}<span class="n">{{ facet.count }}</span>
+                  </button>
+                </div>
+                <p v-if="tagOptions.length === 0" class="muted">没有匹配的标签</p>
+              </section>
+
+              <section class="drawer-group">
+                <div class="group-head"><h3>演员</h3><span class="hint">多选 · 任一</span></div>
+                <input v-model="actorQuery" class="search-inline" type="search" placeholder="搜演员…" aria-label="搜演员" />
+                <div class="chips">
+                  <button
+                    v-for="facet in actorOptions"
+                    :key="facet.value"
+                    type="button"
+                    class="opt"
+                    :class="{ on: actorFilters.includes(facet.value) }"
+                    @click="applyFilter('actor', facet.value)"
+                  >
+                    {{ facet.value }}<span class="n">{{ facet.count }}</span>
+                  </button>
+                </div>
+                <p v-if="actorOptions.length === 0" class="muted">没有匹配的演员</p>
+              </section>
+
+              <section v-for="group in FACET_GROUPS" :key="group.key" class="drawer-group">
+                <div class="group-head"><h3>{{ group.label }}</h3><span class="hint">单选</span></div>
+                <div class="chips">
+                  <button
+                    v-for="facet in facets?.[group.key] ?? []"
+                    :key="facet.value"
+                    type="button"
+                    class="opt"
+                    :class="{ on: filters[group.filter] === facet.value }"
+                    @click="applyFilter(group.filter, facet.value)"
+                  >
+                    {{ facet.value }}<span class="n">{{ facet.count }}</span>
+                  </button>
+                </div>
+                <p v-if="facets && (facets[group.key] ?? []).length === 0" class="muted">—</p>
+              </section>
+            </div>
+            <footer class="drawer-foot">
+              <span class="foot-count">筛完剩 {{ itemTotal }} 条</span>
+              <button type="button" class="ghost" :disabled="!hasFilters" @click="clearFilters">清空全部</button>
+              <button type="button" class="primary" @click="toggleFilterDrawer(false)">看这 {{ itemTotal }} 条</button>
+            </footer>
+          </aside>
         </div>
 
         <!-- 未识别 (影视库): 树。目录一层给"整目录"的动作, 文件一层给"就这一个"的动作 -->
@@ -5900,6 +6095,265 @@ td.suggest-cell {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  /* 筛选抽屉相对它定位: 抽屉盖在列表上, 不把内容挤窄 */
+  position: relative;
+}
+
+/* ---------- 筛选: 入口按钮 / 已选条件行 / 抽屉 ---------- */
+.filter-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+}
+
+.filter-trigger:hover {
+  background: var(--panel-2);
+}
+
+.filter-trigger.open {
+  border-color: var(--accent);
+  background: var(--panel-2);
+}
+
+.filter-trigger .count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: var(--fs-label);
+  font-weight: 600;
+}
+
+/* 已选条件: 每条都可点(取消), 不在抽屉里也能一眼看到列表被什么限住了 */
+.picked-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 0 20px;
+}
+
+.picked-label,
+.picked-total {
+  color: var(--text-faint);
+  font-size: var(--fs-label);
+}
+
+.picked-total {
+  margin-left: auto;
+}
+
+.cond {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 8px 0 12px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-pill);
+  background: none;
+  color: var(--text);
+  font-size: var(--fs-label);
+}
+
+.cond:hover {
+  background: var(--panel-2);
+}
+
+.cond-key {
+  color: var(--accent);
+}
+
+.cond-x {
+  color: var(--muted);
+}
+
+.filter-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  background: rgba(15, 17, 21, 0.55);
+}
+
+.filter-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  width: 384px;
+  max-width: 100%;
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+  box-shadow: 0 0 24px rgba(0, 0, 0, 0.35);
+}
+
+.drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--line);
+}
+
+.drawer-head h2 {
+  margin: 0;
+  font-size: var(--fs-section);
+  font-weight: 600;
+}
+
+.icon-btn {
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--muted);
+}
+
+.icon-btn:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.drawer-body {
+  flex: 1;
+  overflow: auto;
+  padding: 4px 20px 16px;
+}
+
+.drawer-group {
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.drawer-group:last-child {
+  border-bottom: none;
+}
+
+.group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.group-head h3 {
+  margin: 0;
+  font-size: var(--fs-label);
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+}
+
+.group-head .hint {
+  color: var(--text-faint);
+  font-size: var(--fs-label);
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: none;
+  color: var(--text);
+  font-size: var(--fs-label);
+}
+
+.opt:hover {
+  background: var(--panel-2);
+  border-color: var(--line-strong);
+}
+
+.opt .n {
+  color: var(--text-faint);
+}
+
+.opt.on {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.opt.on .n {
+  color: var(--accent);
+}
+
+.search-inline {
+  width: 100%;
+  height: 32px;
+  margin-bottom: 12px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: var(--fs-label);
+}
+
+.search-inline::placeholder {
+  color: var(--text-faint);
+}
+
+.drawer-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 20px;
+  border-top: 1px solid var(--line);
+}
+
+.drawer-foot .foot-count {
+  margin-right: auto;
+  color: var(--text-faint);
+  font-size: var(--fs-label);
+}
+
+.drawer-foot .primary {
+  height: 32px;
+  padding: 0 16px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: var(--fs-label);
+  font-weight: 600;
+}
+
+.drawer-foot .ghost {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--muted);
+  font-size: var(--fs-label);
+}
+
+.drawer-foot .ghost:hover:not(:disabled) {
+  background: var(--panel-2);
+  color: var(--text);
 }
 
 .toolbar {

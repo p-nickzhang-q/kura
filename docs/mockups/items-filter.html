@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>Kura · 条目筛选（设计稿）</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-2: #1e232d;
+    --panel-3: #232935;
+    --line: #262b35;
+    --line-strong: #3a455c;
+    --text: #e6e8ee;
+    --muted: #8b93a7;
+    --text-faint: #78829b;
+    --accent: #5b8cff;
+    --warn: #e5b567;
+    --on-accent: #0f1115;
+    --radius-sm: 12px;
+    --radius-md: 16px;
+    --radius-lg: 20px;
+    --radius-pill: 999px;
+    --fs-display: 18px;
+    --fs-section: 16px;
+    --fs-body: 14px;
+    --fs-label: 12px;
+    --ease: cubic-bezier(0.2, 0, 0, 1);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-size: var(--fs-body); }
+  button { font: inherit; cursor: pointer; }
+  /* 触控目标 ≥44px; 键盘可达: focus 环用品牌色, 只在键盘上出现 */
+  button, input { min-height: 44px; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .mono { font-family: ui-monospace, "JetBrains Mono", ui-monospace, monospace; }
+
+  /* 外壳 */
+  .titlebar { height: 36px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; border-bottom: 1px solid var(--line); color: var(--text-faint); font-size: var(--fs-label); }
+  .shell { display: grid; grid-template-columns: 232px 1fr; height: calc(100% - 36px); }
+
+  /* 侧栏 */
+  .side { border-right: 1px solid var(--line); padding: 16px 12px; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+  .side h1 { margin: 0 0 8px; font-size: var(--fs-label); color: var(--muted); font-weight: 500; letter-spacing: 0.04em; }
+  .lib { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); color: var(--text); background: none; text-align: left; }
+  .lib span:last-child { color: var(--muted); font-size: var(--fs-label); }
+  .lib.on { border-color: var(--accent); background: var(--panel-2); }
+  .sources { margin-top: auto; color: var(--text-faint); font-size: var(--fs-label); line-height: 1.6; }
+
+  /* 主区 */
+  .pane { display: flex; flex-direction: column; min-width: 0; }
+  .tabs { display: flex; gap: 4px; padding: 12px 20px 0; border-bottom: 1px solid var(--line); }
+  .tab { padding: 8px 12px; border: none; background: none; color: var(--muted); border-radius: var(--radius-sm) var(--radius-sm) 0 0; }
+  .tab.on { color: var(--text); background: var(--panel); }
+
+  /* 工具栏: 现在只有 筛选 / 搜索 / 视图, 其它条件都收进抽屉 */
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 20px; }
+  .toolbar .spacer { flex: 1; }
+  .filter-trigger { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); background: var(--panel); color: var(--text); }
+  .filter-trigger:hover { background: var(--panel-2); }
+  .filter-trigger .count { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 4px; border-radius: var(--radius-pill); background: var(--accent); color: var(--on-accent); font-size: var(--fs-label); font-weight: 600; }
+  .filter-trigger.open { border-color: var(--accent); background: var(--panel-2); }
+  .search { height: 44px; width: 260px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel); color: var(--text); font-size: var(--fs-label); }
+  .search::placeholder { color: var(--text-faint); }
+  .view-switch { display: inline-flex; border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; }
+  .view-switch button { height: 44px; padding: 0 12px; border: none; background: none; color: var(--muted); font-size: var(--fs-label); }
+  .view-switch button.on { background: var(--panel-2); color: var(--text); }
+
+  /* 已选条件 */
+  .picked-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 20px 12px; }
+  .picked-row .label { color: var(--text-faint); font-size: var(--fs-label); }
+  .cond { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 8px 0 12px; border: 1px solid var(--accent); border-radius: var(--radius-pill); color: var(--text); font-size: var(--fs-label); background: none; }
+  .cond:hover { background: var(--panel-2); }
+  .cond .k { color: var(--accent); }
+  .cond .x { color: var(--muted); }
+  .link-btn { border: none; background: none; color: var(--muted); font-size: var(--fs-label); text-decoration: underline; text-underline-offset: 2px; padding: 0 4px; }
+  .link-btn:hover { color: var(--text); }
+
+  /* 海报墙(被抽屉挤窄, 三列) */
+  .grid { flex: 1; overflow: hidden; padding: 0 20px 20px; display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px; align-content: start; }
+  .card { border-radius: var(--radius-md); background: var(--panel); border: 1px solid var(--line); overflow: hidden; }
+  .cover { height: 200px; background: linear-gradient(160deg, var(--panel-3), var(--panel-2)); display: grid; place-items: center; color: var(--text-faint); font-size: var(--fs-label); }
+  .card .meta { padding: 8px 12px 12px; display: flex; flex-direction: column; gap: 4px; }
+  .card .num { color: var(--muted); font-size: var(--fs-label); }
+  .badge { display: inline-flex; align-items: center; height: 24px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: var(--radius-pill); color: var(--text-faint); font-size: var(--fs-label); }
+
+  /* 抽屉 */
+  .scrim { position: absolute; inset: 36px 0 0 232px; background: rgba(15, 17, 21, 0.55); }
+  .drawer { position: absolute; top: 36px; right: 0; bottom: 0; width: 384px; background: var(--panel); border-left: 1px solid var(--line); display: flex; flex-direction: column; }
+  .drawer-head { display: flex; align-items: center; justify-content: space-between; padding: 16px 20px; border-bottom: 1px solid var(--line); }
+  .drawer-head h2 { margin: 0; font-size: var(--fs-section); font-weight: 600; }
+  .icon-btn { width: 32px; height: 44px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: none; color: var(--muted); }
+  .icon-btn:hover { background: var(--panel-2); color: var(--text); }
+  .drawer-body { flex: 1; overflow: auto; padding: 8px 20px 20px; }
+  .group { padding: 16px 0; border-bottom: 1px solid var(--line); }
+  .group:last-child { border-bottom: none; }
+  .group-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 12px; }
+  .group-head h3 { margin: 0; font-size: var(--fs-label); font-weight: 600; color: var(--muted); letter-spacing: 0.04em; }
+  .group-head .hint { color: var(--text-faint); font-size: var(--fs-label); }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .opt { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--radius-pill); background: none; color: var(--text); font-size: var(--fs-label); }
+  .opt:hover { background: var(--panel-2); border-color: var(--line-strong); }
+  .opt .n { color: var(--text-faint); }
+  .opt.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+  .opt.on .n { color: var(--accent); }
+  .search-inline { width: 100%; height: 44px; margin-bottom: 12px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel-2); color: var(--text); font-size: var(--fs-label); }
+  .search-inline::placeholder { color: var(--text-faint); }
+  .drawer-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 20px; border-top: 1px solid var(--line); }
+  .primary { height: 44px; padding: 0 16px; border: 1px solid var(--accent); border-radius: var(--radius-sm); background: var(--accent); color: var(--on-accent); font-weight: 600; font-size: var(--fs-label); }
+  .ghost { height: 44px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: none; color: var(--muted); font-size: var(--fs-label); }
+  .ghost:hover { color: var(--text); background: var(--panel-2); }
+  .foot-count { color: var(--text-faint); font-size: var(--fs-label); margin-right: auto; }
+</style>
+</head>
+<body>
+  <div class="titlebar"><span>条目 2856 · 文件 4604</span><span>搜索 / 动作 Ctrl K　⚙</span></div>
+  <div class="shell">
+    <aside class="side">
+      <h1>媒体库</h1>
+      <button class="lib"><span>全部库</span><span>2856</span></button>
+      <button class="lib on"><span>#整理完成</span><span>2602</span></button>
+      <button class="lib"><span>新库</span><span>254</span></button>
+      <p class="sources">来源: javbus(可用) javdb(可用) jav321(可用)</p>
+    </aside>
+
+    <main class="pane">
+      <nav class="tabs">
+        <button class="tab">待办</button>
+        <button class="tab on">条目</button>
+        <button class="tab">任务</button>
+      </nav>
+
+      <!-- 工具栏: 只有一个「筛选」入口, 其它条件全部收进抽屉 -->
+      <div class="toolbar">
+        <button class="filter-trigger open" aria-expanded="true">筛选 <span class="count">3</span></button>
+        <input class="search" placeholder="搜番号 / 标题 / 演员 / 标签…" />
+        <span class="spacer"></span>
+        <div class="view-switch">
+          <button>☰ 列表</button>
+          <button class="on">▦ 海报墙</button>
+        </div>
+      </div>
+
+      <!-- 已选条件: 永远在工具栏下面一行, 点一下取消 -->
+      <div class="picked-row">
+        <span class="label">已选</span>
+        <button class="cond"><span class="k">类型</span>有码<span class="x">✕</span></button>
+        <button class="cond"><span class="k">标签</span>中出 · 巨乳<span class="x">✕</span></button>
+        <button class="cond"><span class="k">演员</span>長谷川リホ<span class="x">✕</span></button>
+        <button class="link-btn">清空</button>
+        <span class="label" style="margin-left:auto">共 128 条</span>
+      </div>
+
+      <div class="grid">
+        <article class="card"><div class="cover">未刮削</div><div class="meta"><span class="num mono">BLK-221</span><span class="badge">有码</span></div></article>
+        <article class="card"><div class="cover">未刮削</div><div class="meta"><span class="num mono">BLK-220</span><span class="badge">有码</span></div></article>
+        <article class="card"><div class="cover">未刮削</div><div class="meta"><span class="num mono">FPRE-129</span><span class="badge">有码</span></div></article>
+        <article class="card"><div class="cover">未刮削</div><div class="meta"><span class="num mono">FPRE-139</span><span class="badge">有码</span></div></article>
+        <article class="card"><div class="cover">未刮削</div><div class="meta"><span class="num mono">FWAY-060</span><span class="badge">有码</span></div></article>
+        <article class="card"><div class="cover">未刮削</div><div class="meta"><span class="num mono">GAS-271</span><span class="badge">有码</span></div></article>
+      </div>
+    </main>
+  </div>
+
+  <div class="scrim"></div>
+  <aside class="drawer" aria-label="筛选">
+    <div class="drawer-head">
+      <h2>筛选</h2>
+      <button class="icon-btn" aria-label="关闭">✕</button>
+    </div>
+    <div class="drawer-body">
+      <section class="group">
+        <div class="group-head"><h3>类型</h3><span class="hint">单选</span></div>
+        <div class="chips">
+          <button class="opt on">有码 <span class="n">2422</span></button>
+          <button class="opt">无码 <span class="n">188</span></button>
+          <button class="opt">素人 <span class="n">104</span></button>
+          <button class="opt">FC2 <span class="n">61</span></button>
+          <button class="opt">国产 <span class="n">45</span></button>
+          <button class="opt">动漫 <span class="n">22</span></button>
+          <button class="opt">欧美 <span class="n">10</span></button>
+          <button class="opt">UGC <span class="n">4</span></button>
+        </div>
+      </section>
+
+      <section class="group">
+        <div class="group-head"><h3>刮削状态</h3><span class="hint">单选</span></div>
+        <div class="chips">
+          <button class="opt">未刮削 <span class="n">1</span></button>
+          <button class="opt">已刮削 <span class="n">2421</span></button>
+          <button class="opt">已达上限 <span class="n">2</span></button>
+        </div>
+      </section>
+
+      <section class="group">
+        <div class="group-head"><h3>标记</h3><span class="hint">可叠加</span></div>
+        <div class="chips">
+          <button class="opt">★ 收藏 <span class="n">37</span></button>
+          <button class="opt">缺封面 <span class="n">228</span></button>
+          <button class="opt">破解 <span class="n">96</span></button>
+        </div>
+      </section>
+
+      <section class="group">
+        <div class="group-head"><h3>标签</h3><span class="hint">多选 · 同时包含</span></div>
+        <input class="search-inline" placeholder="搜标签…" />
+        <div class="chips">
+          <button class="opt on">中出 <span class="n">128</span></button>
+          <button class="opt on">巨乳 <span class="n">96</span></button>
+          <button class="opt">単体作品 <span class="n">74</span></button>
+          <button class="opt">DMM専属 <span class="n">61</span></button>
+          <button class="opt">女优 <span class="n">55</span></button>
+          <button class="opt">高画質 <span class="n">48</span></button>
+          <button class="opt">NTR <span class="n">33</span></button>
+          <button class="opt">4K <span class="n">27</span></button>
+          <button class="opt">人妻 <span class="n">24</span></button>
+        </div>
+      </section>
+
+      <section class="group">
+        <div class="group-head"><h3>演员</h3><span class="hint">多选 · 任一</span></div>
+        <input class="search-inline" placeholder="搜演员…" />
+        <div class="chips">
+          <button class="opt on">長谷川リホ <span class="n">22</span></button>
+          <button class="opt">三上悠亜 <span class="n">18</span></button>
+          <button class="opt">深田えいみ <span class="n">16</span></button>
+          <button class="opt">河北彩花 <span class="n">14</span></button>
+          <button class="opt">小澤マリア <span class="n">11</span></button>
+        </div>
+      </section>
+
+      <section class="group">
+        <div class="group-head"><h3>片商</h3><span class="hint">单选</span></div>
+        <div class="chips">
+          <button class="opt">kira★kira <span class="n">74</span></button>
+          <button class="opt">S1 NO.1 STYLE <span class="n">188</span></button>
+          <button class="opt">MOODYZ <span class="n">142</span></button>
+          <button class="opt">FALENO <span class="n">96</span></button>
+        </div>
+      </section>
+
+      <section class="group">
+        <div class="group-head"><h3>厂牌</h3><span class="hint">单选</span></div>
+        <div class="chips">
+          <button class="opt">kira★kira BLACK GAL <span class="n">31</span></button>
+          <button class="opt">S1 <span class="n">188</span></button>
+        </div>
+      </section>
+
+      <section class="group">
+        <div class="group-head"><h3>系列</h3><span class="hint">单选</span></div>
+        <div class="chips">
+          <button class="opt">女優ベスト <span class="n">40</span></button>
+          <button class="opt">プレステージ <span class="n">28</span></button>
+        </div>
+      </section>
+
+      <section class="group">
+        <div class="group-head"><h3>导演</h3><span class="hint">单选</span></div>
+        <div class="chips">
+          <button class="opt">ZAMPA <span class="n">55</span></button>
+          <button class="opt">溜池ゴロー <span class="n">31</span></button>
+        </div>
+      </section>
+    </div>
+
+    <div class="drawer-foot">
+      <span class="foot-count">筛完剩 128 条</span>
+      <button class="ghost">清空全部</button>
+      <button class="primary">看这 128 条</button>
+    </div>
+  </aside>
+</body>
+</html>

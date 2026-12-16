@@ -84,6 +84,7 @@ contextBridge.exposeInMainWorld("kura", {
   },
   items: (params) => ipcRenderer.invoke("item:list", params ?? {}),
   itemKeys: (params) => ipcRenderer.invoke("item:keys", params ?? {}),
+  itemFacets: (params) => ipcRenderer.invoke("item:facets", params ?? {}),
   item: (number) => ipcRenderer.invoke("item:get", number),
   unparsedFiles: (params) => ipcRenderer.invoke("files:unparsed", params ?? {}),
   // 自绘标题栏: 系统按钮没了, 这三个走 IPC
