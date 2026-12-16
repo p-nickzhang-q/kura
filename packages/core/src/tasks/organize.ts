@@ -86,8 +86,8 @@ export async function organize(rt: Runtime, opts: OrganizeOptions): Promise<Orga
     };
   }
 
-  const rows = rt.db.all<ItemRow & { path: string; phase: string | null }>(
-    `select m.path, m.phase, i.*
+  const rows = rt.db.all<ItemRow & { path: string; phase: string | null; cracked: number | null }>(
+    `select m.path, m.phase, m.cracked, i.*
      from media_files m join items i on i.number = m.number
      where m.library_id = ? and m.number is not null
      order by m.path`,
@@ -108,6 +108,7 @@ export async function organize(rt: Runtime, opts: OrganizeOptions): Promise<Orga
       // thumb 与 poster 同源 (展开图裁出的竖版封面): 来源那张 147×200 太糊。
       thumbPath: cachedPoster(rt, metadata)?.path ?? cachedThumb(rt, metadata)?.path ?? sidecar.thumb ?? undefined,
       fanartPath: cachedPanorama(rt, metadata)?.path ?? cachedWideThumb(rt, metadata)?.path ?? undefined,
+      cracked: row.cracked === 1,
     });
   }
 

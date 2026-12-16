@@ -46,6 +46,7 @@ export {
   detectContentType,
   extractNumber,
   identify,
+  isCrackedName,
   isLocalKey,
   isSiteKey,
   localItemKey,
@@ -131,7 +132,7 @@ export type { NfoFields, NfoUpdate } from "./domain/nfo";
 export type { MediaFileView } from "./tasks/scan";
 export type { ScanEvent, ScanOptions, ScanReport } from "./tasks/scan";
 
-export { countExhausted, countItems, countPending, getItem, isItemSortField, listItemKeys, listItems, MAX_SCRAPE_ATTEMPTS, pendingKeys, scrape, scrapeKeysTask, scrapePending, scrapePendingTask } from "./tasks/scrape";
+export { countCracked, countExhausted, countItems, countPending, getItem, isItemSortField, listItemKeys, listItems, MAX_SCRAPE_ATTEMPTS, pendingKeys, scrape, scrapeKeysTask, scrapePending, scrapePendingTask } from "./tasks/scrape";
 export { organizeTask, type OrganizeTaskOptions } from "./tasks/organize-task";
 export { bindManyTask, type BindManyItem, type BindManyOptions, type BindManyResultItem } from "./tasks/bind-many";
 export { openAliasEngine, createAliasEngine, parseAliasResponse, type AliasEngine, type AliasGuess } from "./llm/ai-title";

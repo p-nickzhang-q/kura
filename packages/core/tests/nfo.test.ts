@@ -48,6 +48,26 @@ describe("nfo 回读", () => {
     expect(fields!.tags).toEqual(["标签x"]);
   });
 
+  test("破解标记: 写了读得回来, 库里不再是破解版就摘掉", () => {
+    const withFlag = buildNfo(metadata, undefined, { cracked: true });
+    expect(withFlag).toContain("<cracked>true</cracked>");
+    expect(parseNfo(withFlag)?.cracked).toBe(true);
+
+    // 不是破解版时不写这个元素, 免得每条 nfo 都多一行噪声
+    const plain = buildNfo(metadata);
+    expect(plain).not.toContain("<cracked>");
+    expect(parseNfo(plain)?.cracked).toBeUndefined();
+
+    // 已有的 nfo: 加上去 → 幂等 → 摘掉
+    const added = updateNfoContent(plain, metadata, { cracked: true });
+    expect(added.changed).toContain("破解 新增");
+    expect(updateNfoContent(added.content, metadata, { cracked: true }).changed).toEqual([]);
+    const removed = updateNfoContent(added.content, metadata, { cracked: false });
+    expect(removed.content).not.toContain("<cracked>");
+    // 调用方没表态 (extras 里没有 cracked) 时完全不动它
+    expect(updateNfoContent(added.content, metadata).content).toContain("<cracked>true</cracked>");
+  });
+
   test("nfo 路径与视频同名", () => {
     expect(nfoPathFor("/库/SSIS-001.mkv")).toBe("/库/SSIS-001.nfo");
     expect(nfoPathFor("/库/SSIS-001.chs.mp4")).toBe("/库/SSIS-001.chs.nfo");

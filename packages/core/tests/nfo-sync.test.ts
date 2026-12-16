@@ -145,6 +145,36 @@ describe("nfo 同步任务", () => {
     }
   });
 
+  test("破解标记写进 nfo; 换机器从 nfo 读回来时补标 (只升不降)", async () => {
+    const rt = await openRuntime({ dataDir });
+    try {
+      const library = createLibrary(rt.db, { name: "库", root: media, organizeEnabled: false });
+      await scan(rt, { library });
+      // 文件名带关键字 → 扫描已经记成破解版
+      await writeFile(join(media, "ABC-123-U无码破解.mkv"), "video", "utf8");
+      await scan(rt, { library });
+      rt.db.run("update items set title = '新标题', field_sources = ? where number = 'ABC-123'", [
+        JSON.stringify({ title: "javbus" }),
+      ]);
+
+      await syncNfo(rt, { libraryId: library.id, apply: true });
+      // 写出去的那份带着标记 (同目录下 先扫到的 ABC-123.mkv 有自己的 nfo, 这里看新的那个)
+      const written = await readFile(join(media, "ABC-123-U无码破解.nfo"), "utf8");
+      expect(written).toContain("<cracked>true</cracked>");
+
+      // 模拟"换机器": 库里没有这个标记, 只有盘上的 nfo
+      rt.db.run("update media_files set cracked = 0, orig_name = 'ABC-123-U无码破解.mkv'");
+      rt.db.run("update items set field_sources = '{}', title = null where number = 'ABC-123'");
+      expect((await syncNfo(rt, { libraryId: library.id, apply: true })).imported).toBeGreaterThan(0);
+      const flagged = rt.db.get<{ cracked: number }>(
+        "select cracked from media_files where path like '%无码破解%'",
+      );
+      expect(flagged?.cracked).toBe(1);
+    } finally {
+      rt.close();
+    }
+  });
+
   test("库里只有 nfo 来源时读入补空字段; 干跑不落库", async () => {
     const rt = await openRuntime({ dataDir });
     try {

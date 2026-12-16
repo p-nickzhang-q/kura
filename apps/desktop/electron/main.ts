@@ -52,6 +52,7 @@ import {
   getItem,
   listItems,
   listItemKeys,
+  countCracked,
   countItems,
   bindManyTask,
   countPending,
@@ -249,6 +250,7 @@ interface ItemListInput {
   state?: "unscraped" | "scraped" | "exhausted";
   favorite?: boolean;
   missing?: "poster";
+  cracked?: boolean;
   sort?: { field: "updated" | "number" | "title" | "release" | "studio" | "duration" | "favorited"; desc?: boolean };
 }
 
@@ -1371,6 +1373,7 @@ function registerIpc(): void {
       state: input.state,
       favorite: input.favorite,
       missing: input.missing,
+      cracked: input.cracked,
       sort: input.sort,
     };
     const items = listItems(rt, { ...filters, limit: input.limit ?? 100, offset: input.offset ?? 0 });
@@ -1393,6 +1396,7 @@ function registerIpc(): void {
       favorites: countFavorites(rt, { libraryId: input.libraryId }),
       // 缺封面数同理: 它是「去补图」的入口, 不是在当前筛选里再数一遍
       missingPoster: countMissingPoster(rt, { libraryId: input.libraryId }),
+      cracked: countCracked(rt, { libraryId: input.libraryId }),
     };
   });
 
@@ -1418,6 +1422,7 @@ function registerIpc(): void {
         state: input.state,
         favorite: input.favorite,
         missing: input.missing,
+        cracked: input.cracked,
         sort: input.sort,
       }),
     };

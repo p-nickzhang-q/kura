@@ -1217,6 +1217,7 @@ export const COMMANDS: Command[] = [
       { name: "state", type: "string", description: "list: unscraped (还没标题) | scraped | exhausted (刮削失败到上限)" },
       { name: "favorite", type: "boolean", description: "list: 只看收藏过的", default: false },
       { name: "missing", type: "string", description: "list: poster = 只看缓存里还没下到海报的 (整理前要补图的那批)" },
+      { name: "cracked", type: "boolean", description: "list: 只看破解版 (原始文件名带 无码/破解/U/UC/LTX… 关键字的)", default: false },
       { name: "off", type: "boolean", description: "favorite: 取消收藏 (默认是收藏)", default: false },
       { name: "sort", type: "string", description: "list: number | title | release | studio | duration | favorited | updated (默认 updated)" },
       { name: "desc", type: "boolean", description: "list: 排序方向改为倒序", default: false },
@@ -1293,6 +1294,7 @@ export const COMMANDS: Command[] = [
             }
             return "poster" as const;
           })(),
+          cracked: args.options.cracked === true ? true : undefined,
           sort: (() => {
             const field = text("sort");
             if (!field) return undefined;

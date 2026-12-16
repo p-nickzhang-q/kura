@@ -50,6 +50,8 @@ export interface PlanInput {
   fanartPath?: string;
   /** 已缓存的本地缩略图 (横版); 没有就退回用海报那张。 */
   thumbPath?: string;
+  /** 破解版 (原始文件名带关键字的)。写进 nfo, 换机器/重装之后还认得出来。 */
+  cracked?: boolean;
 }
 
 const ILLEGAL = /[\\/:*?"<>|]/g;
@@ -141,7 +143,7 @@ export function escapeXml(value: string): string {
 }
 
 /** Emby / Jellyfin / Kodi 通用的 movie nfo。 */
-export function buildNfo(metadata: Metadata, thumbFile?: string): string {
+export function buildNfo(metadata: Metadata, thumbFile?: string, extras: { cracked?: boolean } = {}): string {
   const lines: string[] = ['<?xml version="1.0" encoding="utf-8" standalone="yes"?>', "<movie>"];
 
   const field = (tag: string, value: string | undefined | null): void => {
@@ -159,6 +161,9 @@ export function buildNfo(metadata: Metadata, thumbFile?: string): string {
   field("label", metadata.label);
   field("num", metadata.number ?? metadata.key);
   lines.push(`  <genre>${escapeXml(CONTENT_TYPE_LABEL[metadata.contentType] ?? metadata.contentType)}</genre>`);
+  // Kura 自己的元素 (Kodi/Emby 会忽略不认识的标签): 破解版的标记原本只活在文件名里,
+  // 整理一改名就没了 —— 写进 nfo 之后换机器也还在。
+  if (extras.cracked) lines.push("  <cracked>true</cracked>");
 
   for (const tag of metadata.tags ?? []) field("tag", tag);
   for (const director of metadata.directors ?? []) field("director", director);
@@ -295,7 +300,7 @@ export async function buildPlan(library: Library, inputs: PlanInput[]): Promise<
     entries.push({
       action: "write-nfo",
       to: target.replace(/\.[^.]+$/, ".nfo"),
-      content: buildNfo(input.metadata, thumbFile),
+      content: buildNfo(input.metadata, thumbFile, { cracked: input.cracked }),
     });
     summary.writeNfo++;
   }

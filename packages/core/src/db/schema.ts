@@ -233,6 +233,20 @@ const MIGRATIONS: string[] = [
   alter table items add column favorited_at integer;
   create index if not exists items_favorited on items(favorited_at) where favorited_at is not null;
   `,
+
+  // v19 — 破解版识别: 靠**原始文件名**里有没有「破解/无码/UC/LTX…」这类关键字。
+  //
+  // 为什么要单独存 `orig_name`: 扫描每次都是拿**当前路径**重算 phase, 而整理会把文件改名
+  // 成 `演员/番号/番号.mp4` —— 关键字当场就没了(真机 4604 个文件 mosaic 全是 null)。
+  // 第一次扫到时记下原始文件名, 之后不管怎么搬怎么改都还记得住。
+  //
+  // `cracked` 是 0/1 的判定结果, 一并存下来是为了筛选能走部分索引 —— 每次查询都去
+  // 重解析 orig_name 等于把这张表当文本扫描。
+  `
+  alter table media_files add column orig_name text;
+  alter table media_files add column cracked integer;
+  create index if not exists media_files_cracked on media_files(number) where cracked = 1;
+  `,
 ];
 
 /**

@@ -216,7 +216,12 @@ export async function syncNfo(rt: Runtime, options: NfoSyncOptions = {}): Promis
   // 双保险: 扫描已经不再登记 Emby 的 theme_video / trailer, 但老库里还有 45 行,
   // 直接写会去改 Emby 自己的 .nfo。另外同一个 nfo 路径只处理一次(同番号多文件会重复)。
   const seenNfo = new Set<string>();
-  const workRows: { row: ItemRow & { path: string }; nfoPath: string }[] = [];
+  // 破解标记在 media_files 上 (不是 items), 所以要单独带出来 —— 写 nfo 时得带上,
+  // 读 nfo 时得比一比 (nfo 说是破解版而库里没标, 就补上)。
+  const crackedByPath = new Map(
+    rt.db.all<{ path: string; cracked: number }>("select path, cracked from media_files where cracked = 1").map((row) => [row.path, row.cracked]),
+  );
+  const workRows: { row: ItemRow & { path: string }; nfoPath: string; cracked: boolean }[] = [];
   const preSkipped: NfoSyncEntry[] = [];
   for (const row of rows) {
     const nfoPath = nfoPathFor(row.path);
@@ -236,7 +241,7 @@ export async function syncNfo(rt: Runtime, options: NfoSyncOptions = {}): Promis
       continue;
     }
     seenNfo.add(nfoPath);
-    workRows.push({ row, nfoPath });
+    workRows.push({ row, nfoPath, cracked: crackedByPath.has(row.path) });
   }
 
   const total = workRows.length + preSkipped.length;
@@ -270,8 +275,9 @@ export async function syncNfo(rt: Runtime, options: NfoSyncOptions = {}): Promis
   const importRows = options.writeOnly ? [] : workRows.filter((item) => !hasNetworkSource(rowToMetadata(item.row).fieldSources));
   const importPaths = new Set(importRows.map((item) => item.row.path));
   const pendingUpdates: { number: string; merged: Metadata; changed: string[] }[] = [];
+  const crackedFixes: string[] = [];
 
-  await forEachLimit(importRows, concurrency, async ({ row, nfoPath }) => {
+  await forEachLimit(importRows, concurrency, async ({ row, nfoPath, cracked }) => {
     const index = indexOf.get(row.path)!;
     if (options.signal?.aborted) return;
     const current = rowToMetadata(row);
@@ -285,11 +291,16 @@ export async function syncNfo(rt: Runtime, options: NfoSyncOptions = {}): Promis
       return;
     }
     const { merged, changed } = mergeNfoFields(current, fields);
+    // nfo 说是破解版而库里没标 → 补上 (文件名早被整理洗过了, nfo 是唯一还记得的地方)。
+    // 反过来不成立: nfo 没写不代表不是破解版 (老 nfo 里根本没这个元素)。
+    const needCracked = fields.cracked === true && !cracked;
+    if (needCracked) changed.push("破解 (来自 nfo)");
     if (changed.length === 0) {
       entry.reason = "库里的字段都齐了";
       finish(index, entry);
       return;
     }
+    if (needCracked) crackedFixes.push(row.path);
     pendingUpdates.push({ number: current.key, merged, changed });
     finish(index, { ...entry, action: "import", changed });
   });
@@ -299,6 +310,9 @@ export async function syncNfo(rt: Runtime, options: NfoSyncOptions = {}): Promis
     const touchedActors: string[] = [];
     rt.db.exec("begin");
     try {
+      for (const path of crackedFixes) {
+        rt.db.run("update media_files set cracked = 1 where path = ? and coalesce(cracked, 0) = 0", [path]);
+      }
       for (const update of pendingUpdates) {
         const columns = metadataColumns(update.merged);
         const names = Object.keys(columns);
@@ -327,7 +341,7 @@ export async function syncNfo(rt: Runtime, options: NfoSyncOptions = {}): Promis
 
   // ── 方向二: 库里有网络来源 → 用库里的值改 nfo ──
   const writeRows = workRows.filter((item) => !importPaths.has(item.row.path));
-  await forEachLimit(writeRows, concurrency, async ({ row, nfoPath }) => {
+  await forEachLimit(writeRows, concurrency, async ({ row, nfoPath, cracked }) => {
     const index = indexOf.get(row.path)!;
     if (options.signal?.aborted) return;
     const metadata = rowToMetadata(row);
@@ -346,7 +360,7 @@ export async function syncNfo(rt: Runtime, options: NfoSyncOptions = {}): Promis
 
     try {
       if (!existsSync(nfoPath)) {
-        if (apply) await writeFileAtomic(nfoPath, buildNfo(metadata));
+        if (apply) await writeFileAtomic(nfoPath, buildNfo(metadata, undefined, { cracked }));
         finish(index, { ...entry, action: "create", changed: ["(新建)"] });
         return;
       }
@@ -354,7 +368,7 @@ export async function syncNfo(rt: Runtime, options: NfoSyncOptions = {}): Promis
       const original = await readNfoText(nfoPath);
       // 存在却读不出来(权限/占用/EISDIR)是**失败**, 不能算"跳过": 人需要看到它。
       if (original === null) throw new Error("nfo 存在但读不出来 (权限 / 被占用 / 不是文件)");
-      const update = updateNfoContent(original, metadata);
+      const update = updateNfoContent(original, metadata, { cracked });
       if (update.changed.length === 0) {
         finish(index, { ...entry, reason: "内容已经一致" });
         return;

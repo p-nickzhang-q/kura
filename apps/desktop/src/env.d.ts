@@ -213,6 +213,8 @@ interface KuraItem {
   fieldSources: Record<string, string>;
   /** 收藏时间 (unix 秒); 没有这个字段 = 没收藏。 */
   favoritedAt?: number | null;
+  /** 破解版 (原始文件名带关键字的); 没有这个字段 = 不是。 */
+  cracked?: boolean;
   pinned: string[];
 }
 
@@ -513,6 +515,8 @@ interface KuraBridge {
     favorite?: boolean;
     /** 只看缓存里还没下到海报的条目 —— 「补图」入口用的那个口径。 */
     missing?: "poster";
+    /** 只看破解版 (原始文件名带关键字的)。 */
+    cracked?: boolean;
     sort?: { field: "updated" | "number" | "title" | "release" | "studio" | "duration" | "favorited"; desc?: boolean };
   }): Promise<{
     items: KuraItem[];
@@ -521,6 +525,7 @@ interface KuraBridge {
     exhausted: number;
     favorites: number;
     missingPoster: number;
+    cracked: number;
   }>;
   /** 当前筛选下的全部 key (不分页) —— 跨页"全选全部 N 条"用。 */
   itemKeys(params?: {
@@ -536,6 +541,7 @@ interface KuraBridge {
     state?: "unscraped" | "scraped" | "exhausted";
     favorite?: boolean;
     missing?: "poster";
+    cracked?: boolean;
     sort?: { field: "updated" | "number" | "title" | "release" | "studio" | "duration" | "favorited"; desc?: boolean };
   }): Promise<{ keys: string[] }>;
   item(number: string): Promise<KuraItem | null>;

@@ -606,12 +606,19 @@ export interface ItemView extends Metadata {
   pinned: string[];
   /** 收藏时间 (unix 秒); null / undefined = 没收藏。 */
   favoritedAt?: number | null;
+  /** 破解版: 名下任一文件的**原始文件名**带关键字。 */
+  cracked?: boolean;
 }
 
 export function getItem(rt: Runtime, key: string): ItemView | null {
   const row = rt.db.get<ItemRow>("select * from items where number = ?", [key]);
   if (!row) return null;
-  return { ...rowToMetadata(row), pinned: pinnedFields(rt.db, key), favoritedAt: row.favorited_at ?? null };
+  return {
+    ...rowToMetadata(row),
+    pinned: pinnedFields(rt.db, key),
+    favoritedAt: row.favorited_at ?? null,
+    ...(crackedKeys(rt, [key]).has(key) ? { cracked: true } : {}),
+  };
 }
 
 export interface ListItemOptions {
@@ -643,6 +650,13 @@ export interface ListItemOptions {
    * 不存在, 所以不给第二个值 —— 多选题会让界面和 CLI 各写一套口径。
    */
   missing?: "poster";
+  /**
+   * 只看破解版 (原始文件名里带「无码/破解/UC/LTX…」这类关键字)。
+   *
+   * 判定落在 `media_files.cracked` —— 扫描时按**原始文件名**算好存下来的,
+   * 所以这里只是一条 in 子查询, 不去翻文件名(整理改名后就翻不到了)。
+   */
+  cracked?: boolean;
   /** 排序。不给就按更新时间倒序 (最近刮到的在最前)。 */
   sort?: ItemSort;
 }
@@ -775,6 +789,10 @@ function itemFilters(options: Omit<ListItemOptions, "limit" | "offset">): { wher
 
   if (options.missing === "poster") where.push(MISSING_POSTER_WHERE);
 
+  if (options.cracked) {
+    where.push("items.number in (select number from media_files where cracked = 1 and number is not null)");
+  }
+
   if (options.q) {
     const like = `%${options.q}%`;
     where.push(`(
@@ -798,11 +816,24 @@ export function listItems(rt: Runtime, options: ListItemOptions = {}): ItemView[
   const { where, params } = itemFilters(options);
   const sql = `select items.* from items${where.length > 0 ? ` where ${where.join(" and ")}` : ""} ${itemOrderBy(options.sort)} limit ? offset ?`;
   const rows = rt.db.all<ItemRow>(sql, [...params, options.limit ?? 50, options.offset ?? 0]);
+  // 破解标记一页查一次, 不是逐条 correlated exists —— 列表 100 条就是 100 次点查。
+  const cracked = crackedKeys(rt, rows.map((row) => row.number));
   return rows.map((row) => ({
     ...rowToMetadata(row),
     pinned: parseJson<string[]>(row.pinned) ?? [],
     favoritedAt: row.favorited_at ?? null,
+    ...(cracked.has(row.number) ? { cracked: true } : {}),
   }));
+}
+
+/** 这一批 key 里哪些是破解版 (按 media_files.cracked 标记, 走部分索引)。 */
+function crackedKeys(rt: Runtime, keys: string[]): Set<string> {
+  if (keys.length === 0) return new Set();
+  const rows = rt.db.all<{ number: string }>(
+    `select distinct number from media_files where cracked = 1 and number in (${keys.map(() => "?").join(", ")})`,
+    keys,
+  );
+  return new Set(rows.map((row) => row.number));
 }
 
 /**
@@ -815,6 +846,18 @@ export function listItemKeys(rt: Runtime, options: Omit<ListItemOptions, "limit"
   const { where, params } = itemFilters(options);
   const sql = `select items.number from items${where.length > 0 ? ` where ${where.join(" and ")}` : ""} ${itemOrderBy(options.sort)}`;
   return rt.db.all<{ number: string }>(sql, params).map((row) => row.number);
+}
+
+/** 「破解 N」那个入口的数字: 与 `cracked: true` 的筛选同口径 (= 那个列表的长度)。 */
+export function countCracked(rt: Runtime, options: { libraryId?: number } = {}): number {
+  const row =
+    options.libraryId !== undefined
+      ? rt.db.get<{ c: number }>(
+          "select count(*) c from items where items.number in (select number from media_files where cracked = 1 and number is not null and library_id = ?)",
+          [options.libraryId],
+        )
+      : rt.db.get<{ c: number }>("select count(*) c from items where items.number in (select number from media_files where cracked = 1 and number is not null)");
+  return row?.c ?? 0;
 }
 
 /** 分页要显示"第 x/共 N 条", 所以总数得单独算一次。 */

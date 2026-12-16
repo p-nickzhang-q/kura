@@ -25,6 +25,8 @@ export interface NfoFields {
   actors: string[];
   directors: string[];
   tags: string[];
+  /** Kura 自己写的破解标记 (`<cracked>true</cracked>`)。 */
+  cracked?: boolean;
 }
 
 export function nfoPathFor(videoPath: string): string {
@@ -69,6 +71,7 @@ export function parseNfo(xml: string): NfoFields | null {
     actors: texts($, "movie > actor > name, episodedetails > actor > name"),
     directors: texts($, "movie > director, episodedetails > director"),
     tags: texts($, "movie > tag, episodedetails > tag"),
+    cracked: /^(1|true|yes)$/i.test(text($, "movie > cracked, episodedetails > cracked") ?? "") || undefined,
   };
 
   const empty =
@@ -154,7 +157,7 @@ function asText(value: string | number | undefined | null): string | undefined {
   return text.length > 0 ? text : undefined;
 }
 
-export function updateNfoContent(original: string, metadata: Metadata): NfoUpdate {
+export function updateNfoContent(original: string, metadata: Metadata, extras: { cracked?: boolean } = {}): NfoUpdate {
   // decodeEntities: false —— 否则中文会被写成 &#x767d; 这种实体, 文件给人打开就没法看了。
   // 代价是写入时要自己转义(`escapeXml`), 读取比较也按转义后的形态比, 否则每次都判"变了"。
   const $ = load(original, { xmlMode: true, decodeEntities: false } as Parameters<typeof load>[1]);
@@ -282,6 +285,25 @@ export function updateNfoContent(original: string, metadata: Metadata): NfoUpdat
   setActors();
   unionAppend("tag", metadata.tags, "标签");
   unionAppend("director", metadata.directors, "导演");
+
+  // 破解标记: 有就写上去, 库里的文件不再是破解版 (换了文件/重新下过) 就把旧的摘掉。
+  // 不给 extras.cracked 就完全不动它 —— 调用方不知道的时候不该替人做决定。
+  if (extras.cracked !== undefined) {
+    const nodes = own("cracked");
+    if (extras.cracked) {
+      if (nodes.length === 0) {
+        root.append($("<cracked/>").text("true"));
+        changed.push("破解 新增");
+      } else if (nodes.first().text().trim() !== "true") {
+        nodes.first().text("true");
+        nodes.slice(1).remove();
+        changed.push("破解 是");
+      }
+    } else if (nodes.length > 0) {
+      nodes.remove();
+      changed.push("破解 移除");
+    }
+  }
 
   // 自己的 id: Emby 不读, 但重扫时能认出这行是我们写的。
   const ids = own("uniqueid").filter((_index, element) => ($(element).attr("type") ?? "").toLowerCase() === "kura");

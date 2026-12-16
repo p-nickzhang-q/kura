@@ -205,7 +205,9 @@ function sortState(field: SortField): "none" | "ascending" | "descending" {
   if (sort.value?.field !== field) return "none";
   return sort.value.desc ? "descending" : "ascending";
 }
-const hasFilters = computed(() => Object.keys(filters.value).length > 0 || onlyFavorites.value || onlyMissing.value);
+const hasFilters = computed(
+  () => Object.keys(filters.value).length > 0 || onlyFavorites.value || onlyMissing.value || onlyCracked.value,
+);
 /** 当前选中的库是不是影视域; 全部库时为 null (按 av 的界面走)。 */
 const currentDomain = computed<"av" | "video" | null>(() => {
   if (selectedId.value === null) return null;
@@ -295,6 +297,15 @@ const missingTotal = ref(0);
  * 塞进去会让 clearFilters 与计数口径都变浑。
  */
 const onlyMissing = ref(false);
+/** 破解版条目数 —— 「破解 N」入口上的数字。 */
+const crackedTotal = ref(0);
+/**
+ * 只看破解版。
+ *
+ * 判定依据是**原始文件名**(扫描时就记进 media_files.orig_name 了), 不是当前路径 ——
+ * 整理改名之后文件名里已经没有关键字了。
+ */
+const onlyCracked = ref(false);
 /** 只看收藏。布尔而不是塞进 filters: 那张表是「字段 = 值」的字符串。 */
 const onlyFavorites = ref(false);
 const pageCount = computed(() => Math.max(1, Math.ceil(itemTotal.value / pageSize.value)));
@@ -1658,6 +1669,7 @@ async function refreshItems(): Promise<void> {
       // 收藏是开关不是"字段=值", 所以单独一个 ref 而不是塞进 filters
       ...(onlyFavorites.value ? { favorite: true } : {}),
       ...(onlyMissing.value ? { missing: "poster" as const } : {}),
+      ...(onlyCracked.value ? { cracked: true } : {}),
       sort: sort.value ? { ...sort.value } : undefined,
       limit: pageSize.value,
       offset: page.value * pageSize.value,
@@ -1671,6 +1683,7 @@ async function refreshItems(): Promise<void> {
     exhaustedTotal.value = result.exhausted;
     favoritesTotal.value = result.favorites;
     missingTotal.value = result.missingPoster;
+    crackedTotal.value = result.cracked;
 
     // 总数变少 (筛选、刮削后条目合并等) 时, 停在越界的页码上会看到空列表
     if (page.value > pageCount.value - 1) {
@@ -1769,6 +1782,7 @@ async function clearFilters(): Promise<void> {
   filters.value = {};
   onlyFavorites.value = false;
   onlyMissing.value = false;
+  onlyCracked.value = false;
   searchDraft.value = "";
   page.value = 0;
   clearPicked();
@@ -1797,6 +1811,14 @@ async function toggleFavoritesOnly(): Promise<void> {
  */
 async function toggleMissingOnly(): Promise<void> {
   onlyMissing.value = !onlyMissing.value;
+  page.value = 0;
+  clearPicked();
+  await refreshItems();
+}
+
+/** 只看破解版。与「缺封面」同理: 这是"要干活"的入口, 不是「字段 = 值」的筛选。 */
+async function toggleCrackedOnly(): Promise<void> {
+  onlyCracked.value = !onlyCracked.value;
   page.value = 0;
   clearPicked();
   await refreshItems();
@@ -2209,6 +2231,7 @@ async function pickAllMatching(): Promise<void> {
       state: filters.value.state as "unscraped" | "scraped" | "exhausted" | undefined,
       ...(onlyFavorites.value ? { favorite: true } : {}),
       ...(onlyMissing.value ? { missing: "poster" as const } : {}),
+      ...(onlyCracked.value ? { cracked: true } : {}),
       sort: sort.value ? { ...sort.value } : undefined,
     }),
   );
@@ -3044,6 +3067,19 @@ async function testDmm(): Promise<void> {
               >
                 缺封面 {{ missingTotal }}
               </button>
+              <!--
+                破解版: 判定看**原始文件名**有没有 无码/破解/U/UC/LTX… 这些关键字。
+                整理改名后的文件靠扫描时记下的 orig_name, 所以不会因为改过名就丢。
+              -->
+              <button
+                type="button"
+                class="chip"
+                :class="{ on: onlyCracked }"
+                :title="`只看破解版 (共 ${crackedTotal} 条) —— 按原始文件名里的 无码/破解/U/UC/LTX 等关键字判定`"
+                @click="toggleCrackedOnly"
+              >
+                破解 {{ crackedTotal }}
+              </button>
               <input
                 v-model="searchDraft"
                 class="search"
@@ -3187,6 +3223,13 @@ async function testDmm(): Promise<void> {
                     <span v-if="item.contentType" class="poster-type type-badge">
                       {{ TYPE_LABEL[item.contentType] ?? item.contentType }}
                     </span>
+                    <span
+                      v-if="item.cracked"
+                      class="poster-cracked"
+                      title="破解版: 原始文件名里带 无码/破解/U/UC/LTX 这类关键字"
+                    >
+                      破解
+                    </span>
                     <span v-if="item.pinned.length" class="poster-lock" aria-label="有锁定字段">🔒</span>
                     <span class="poster-caption">
                       <span class="poster-title">{{ displayTitle(item) }}</span>
@@ -3262,6 +3305,13 @@ async function testDmm(): Promise<void> {
                       <span class="mono">{{ item.number }}</span>
                       <span v-if="item.contentType" class="type-badge">
                         {{ TYPE_LABEL[item.contentType] ?? item.contentType }}
+                      </span>
+                      <span
+                        v-if="item.cracked"
+                        class="type-badge cracked-badge"
+                        title="破解版: 原始文件名里带 无码/破解/U/UC/LTX 这类关键字"
+                      >
+                        破解
                       </span>
                       <span v-if="item.pinned.length" title="有锁定字段" aria-label="有锁定字段">🔒</span>
                     </td>
@@ -6053,6 +6103,7 @@ td.suggest-cell {
 
 .poster-ep,
 .poster-type,
+.poster-cracked,
 .poster-lock {
   position: absolute;
   top: 8px;
@@ -6081,6 +6132,17 @@ td.suggest-cell {
 .poster-type {
   left: 8px;
   color: var(--text-faint);
+}
+
+/* 破解版角标: 放右上, 与左边的类型徽标分开; 有集数角标时往下让一格 */
+.poster-cracked {
+  right: 8px;
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+}
+
+.poster-card:has(.poster-ep) .poster-cracked {
+  top: 36px;
 }
 
 /* 类型徽标与集数角标同在左上时让位: 影视库没有内容类型, 番号库没有集数, 很少撞 */
@@ -6373,6 +6435,11 @@ td.num-cell {
   color: var(--muted);
   font-size: var(--fs-label);
   font-family: ui-sans-serif, system-ui, sans-serif;
+}
+
+.num-cell .cracked-badge {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
 }
 
 td.title-cell {

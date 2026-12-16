@@ -2,7 +2,7 @@ import { readdir, stat } from "node:fs/promises";
 import { assertLibraryMounted, bindVolume } from "../db/volume";
 import { AppError, EXIT } from "../exit";
 import { basename, extname, join } from "node:path";
-import { detectContentType, extractNumber, isAuxiliaryMedia, parseFileInfo } from "../domain/identify";
+import { detectContentType, extractNumber, isAuxiliaryMedia, isCrackedName, parseFileInfo } from "../domain/identify";
 import { existsSync } from "node:fs";
 import { inferEpisodesFromNames, locateEpisode, showDirOf } from "../domain/episodes";
 import { nfoPathFor } from "../domain/nfo";
@@ -134,7 +134,7 @@ async function scanAv(rt: Runtime, opts: ScanOptions): Promise<ScanReport> {
 
   const known = new Map<string, MediaFileRow>();
   for (const row of rt.db.all<MediaFileRow>(
-    "select path, library_id, number, size, mtime_ms, sha256, phase from media_files where library_id = ?",
+    "select path, library_id, number, size, mtime_ms, sha256, phase, orig_name, cracked from media_files where library_id = ?",
     [library.id],
   )) {
     known.set(row.path, row);
@@ -181,8 +181,17 @@ async function scanAv(rt: Runtime, opts: ScanOptions): Promise<ScanReport> {
       // 永远拿不到 cd 号。所以 phase 变了也算更新。
       const phaseJson = stringify(phase);
       const phaseChanged = (previous?.phase ?? null) !== phaseJson;
+
+      // 原始文件名只记一次: 整理改名之后当前路径就不带关键字了, 靠它才判得出破解版。
+      // 老库这一列是空的 → 第一次重扫时按"眼下这个名字"补上(已经改过名的补不回来,
+      // 但从此以后再改名也不会丢)。
+      const origName = previous?.orig_name ?? basename(file.path);
+      const cracked = isCrackedName(origName) ? 1 : 0;
+      // cracked 也要比: 关键字表改了之后, 重扫一次就能自愈(orig_name 还在)。
+      const crackedChanged = (previous?.cracked ?? null) !== cracked;
+
       const untouched = previous && previous.size === file.size && previous.mtime_ms === file.mtimeMs;
-      if (untouched && previous.number === number && !phaseChanged) {
+      if (untouched && previous.number === number && !phaseChanged && !crackedChanged && previous.orig_name) {
         counts.unchanged++;
         emit({ type: "file.unchanged", path: file.path, number });
         continue;
@@ -203,12 +212,13 @@ async function scanAv(rt: Runtime, opts: ScanOptions): Promise<ScanReport> {
 
       if (!dryRun) {
         rt.db.run(
-          `insert into media_files (path, library_id, number, size, mtime_ms, sha256, phase, seen_at)
-           values (?, ?, ?, ?, ?, ?, ?, unixepoch())
+          `insert into media_files (path, library_id, number, size, mtime_ms, sha256, phase, orig_name, cracked, seen_at)
+           values (?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())
            on conflict(path) do update set library_id = excluded.library_id, number = excluded.number,
              size = excluded.size, mtime_ms = excluded.mtime_ms, sha256 = excluded.sha256,
-             phase = excluded.phase, seen_at = excluded.seen_at`,
-          [file.path, library.id, number, file.size, file.mtimeMs, sha256, phaseJson],
+             phase = excluded.phase, cracked = excluded.cracked, seen_at = excluded.seen_at,
+             orig_name = coalesce(media_files.orig_name, excluded.orig_name)`,
+          [file.path, library.id, number, file.size, file.mtimeMs, sha256, phaseJson, origName, cracked],
         );
       }
       emit({ type, path: file.path, number });

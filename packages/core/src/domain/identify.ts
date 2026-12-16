@@ -131,6 +131,34 @@ export function detectContentType(number: string, hintText = ""): ContentType | 
   return null;
 }
 
+/**
+ * 「破解版」关键字 —— 判定只看**原始文件名**。
+ *
+ * 口径自己维护 (不照抄别处的表): 无码/破解的发布组习惯这么命名 ——
+ *   `MNGS-087-U无码破解` / `JUR-645-AI` / `SNOS-469 LTX` / `[javdb]ABC-123-uncensored`
+ *
+ * 两条容易出错的边界:
+ *  - `ai` **不算**: `ABC-123 AI修复.mp4` 是 AI 超分复刻, 不是无码破解。整词表里没有它。
+ *  - 中文关键字按**子串**匹配 (文件名里常和别的字粘在一起), 拉丁字母按**整词**匹配
+ *    (否则 `Leak` 会命中 `Leaked` 之外的 `K-leak` 之类; 更重要的是 `un` 不能命中 `uncut`)。
+ */
+const CRACKED_HINTS = ["无码", "無碼", "无修正", "無修正", "破解", "uncensored", "decensored", "uncen", "leaked"];
+const CRACKED_TOKENS = new Set(["u", "uc", "un", "ltx", "leak", "leaked", "uncensored", "uncen", "decensored"]);
+
+/** 文件名 (不带目录也算) 是不是破解版。纯函数, 与识别番号那套一样可穷举测试。 */
+export function isCrackedName(pathOrName: string): boolean {
+  // 只取文件名主体 —— 传进来的可能是整条路径, 而目录名里的字不说明这条片子是什么
+  // (`D:\无码破解专区\SSIS-100.mp4` 里的"无码破解"是分区名)。
+  // 只砍**视频扩展名**: 通用 `\.[^.]+$` 会把 `[javdb.com]ABC-123 uncensored` 从 `.com]…` 处砍断
+  const fileName = pathOrName.replace(/^.*[\\/]/, "").replace(/\.(?:mp4|mkv|avi|wmv|mov|m4v|ts|flv|rmvb|rm|webm|iso|mpg|mpeg)$/i, "");
+  const base = normalizeText(fileName).toLowerCase();
+  if (CRACKED_HINTS.some((hint) => base.includes(hint))) return true;
+  return base
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+    .some((token) => CRACKED_TOKENS.has(token));
+}
+
 /** 站内 ID 形式的输入 (素人/国产), 需要调用方给 site。 */
 export function identify(input: { text: string; site?: string; siteId?: string }): ItemKey | null {
   if (input.site && input.siteId) {

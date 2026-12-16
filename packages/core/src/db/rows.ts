@@ -50,6 +50,10 @@ export interface MediaFileRow {
   mtime_ms: number;
   sha256: string | null;
   phase: string | null;
+  /** 第一次扫到时的文件名 (整理改名后仍留着) —— 破解判定靠它。 */
+  orig_name?: string | null;
+  /** 原始文件名里带破解/无码关键字: 1 是, 0 不是, null = 还没判过。 */
+  cracked?: number | null;
 }
 
 export function rowToMetadata(row: ItemRow): Metadata {
