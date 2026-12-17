@@ -19,7 +19,18 @@ const SITE_HEADERS: Record<string, string> = {
   "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
 };
 
-export function createJavdbSource(http: HttpClient): Source {
+export interface JavdbOptions {
+  /**
+   * 浏览器登录后的 Cookie 串。无码/素人条目的详情页要求登录 ——
+   * 不带它时详情页是 200 的登录页, 报"需要登录"而不是"没有这条"。
+   */
+  cookie?: string;
+}
+
+export function createJavdbSource(http: HttpClient, options: JavdbOptions = {}): Source {
+  const cookie = options.cookie?.trim();
+  const headers: Record<string, string> = cookie ? { ...SITE_HEADERS, cookie } : SITE_HEADERS;
+
   return {
     id: "javdb",
     label: "JavDB",
@@ -29,23 +40,45 @@ export function createJavdbSource(http: HttpClient): Source {
     providesPlot: false,
     requirements: () => [],
     async fetch(key, ctx) {
-      const url = await findDetailUrl(http, key.value, ctx.signal);
+      const url = await findDetailUrl(http, key.value, headers, ctx.signal);
       if (!url) return null;
-      const html = await http.getText(url, { headers: SITE_HEADERS, signal: ctx.signal });
+      const html = await http.getText(url, { headers, signal: ctx.signal });
       return parseDetail(html, url);
     },
-  };
+  } as Source;
 }
 
-async function findDetailUrl(http: HttpClient, number: string, signal?: AbortSignal): Promise<string | null> {
-  const searchUrl = `${JAVDB_BASE}/search?q=${encodeURIComponent(number)}&locale=zh`;
-  const html = await http.getText(searchUrl, { headers: SITE_HEADERS, signal });
-  const candidates = parseSearch(html);
-  const index = selectCandidateIndex(
-    candidates.map((candidate) => candidate.number),
-    number,
-  );
-  return index === null ? null : candidates[index]!.url;
+/**
+ * 站内检索词: 原样 + 把 `-` 换成 `_` (或反过来)。
+ *
+ * JavDB 上 `071316_003` 与 `071316-003` 是**两部片** (日期号两种写法各自成条),
+ * 而 Kura 的番号归一化会把 `_` 折成 `-` —— 库里存的是连字符形态, 站上那条却带下划线。
+ * 所以六位日期号两种写法都搜一次, 谁命中算谁 (候选比对仍按同一部来)。
+ * 普通番号只有一种写法, 不为此多打一次请求。
+ */
+export function javdbSearchTerms(number: string): string[] {
+  if (!/^\d{6}[-_]\d{2,4}$/.test(number)) return [number];
+  const swapped = number.includes("_") ? number.replace(/_/g, "-") : number.replace(/-/g, "_");
+  return swapped === number ? [number] : [number, swapped];
+}
+
+async function findDetailUrl(
+  http: HttpClient,
+  number: string,
+  headers: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  for (const term of javdbSearchTerms(number)) {
+    const searchUrl = `${JAVDB_BASE}/search?q=${encodeURIComponent(term)}&locale=zh`;
+    const html = await http.getText(searchUrl, { headers, signal });
+    const candidates = parseSearch(html);
+    const index = selectCandidateIndex(
+      candidates.map((candidate) => candidate.number),
+      number,
+    );
+    if (index !== null) return candidates[index]!.url;
+  }
+  return null;
 }
 
 export interface JavdbCandidate {
@@ -82,14 +115,25 @@ export function parseSearch(html: string): JavdbCandidate[] {
 }
 
 /**
- * 登录页与正常页同为 200, 只能看页面自身:
- * 动作地址指向 user_sessions 的表单 + 密码框。光靠"登入"文案会误伤导航栏。
+ * 登录页与正常页同为 200, 只能看页面自身。
+ *
+ * 判据取**登录表单自身**, 不靠"登入"文案 (公开页的导航栏也有"登入"):
+ *  - 老站: `form[action*="user_sessions"]` + 密码框
+ *  - 现在的站: `form[action*="/auth/signin"]` + 密码框, 标题以「登入」开头
+ *    (只认老选择器的话, 新登录页会被当成"搜索没结果" → 误报 NOT_FOUND,
+ *     还会白扣 scrape_attempts)
  */
 export function assertNotLoginPage($: CheerioAPI): void {
-  if ($('form[action*="user_sessions"] input[type="password"]').length > 0) {
+  const legacy = $('form[action*="user_sessions"] input[type="password"]').length > 0;
+  const current = $('form[action*="/auth/signin"] input[type="password"]').length > 0;
+  // 标题兜底: 登录页的 title 是「登入 | JavDB 成人影片數據庫」, 且页面上既没有结果卡片也没有详情
+  const title = $("title").first().text().trim();
+  const titleOnly = /^登入\b/.test(title) && $("a.box").length === 0 && $("h2.title.is-4").length === 0;
+  if (legacy || current || titleOnly) {
     throw new AppError("JavDB 需要登录 (无码条目要求账号)", EXIT.NEEDS_INPUT, {
       source: "javdb",
-      hint: "在浏览器登录后把 Cookie 提供给程序, 或改用其它来源",
+      hint: "在浏览器登录 JavDB 后复制 Cookie, 填到「设置 → 刮削 → JavDB Cookie」或 `kura config set --javdb-cookie '…'`",
+      configKey: "javdbCookie",
     });
   }
 }

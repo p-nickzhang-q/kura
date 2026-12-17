@@ -63,7 +63,12 @@ export async function scrape(rt: Runtime, opts: ScrapeOptions): Promise<ScrapeRe
   } catch (err) {
     // 取消不算一次失败尝试; dry-run 不动数据库。
     // 影视身份不该记番号刮削的失败次数 —— 它走的是另一个刮削器, 记了会让"需手动重试"虚高。
-    if (!opts.dryRun && !opts.signal?.aborted && !opts.key.value.startsWith("tmdb:")) {
+    //
+    // 配置类问题 (NEEDS_INPUT: JavDB 要登录 / 要换节点) 同样**不算这条的失败**:
+    // 条目本身没问题, 是凭据没配。以前照扣不误, 于是填好 cookie 之前就把无码条目试满 3 次
+    // 送进「已达上限」, 得手动重试才回来。
+    const configProblem = err instanceof AppError && err.exitCode === EXIT.NEEDS_INPUT;
+    if (!opts.dryRun && !opts.signal?.aborted && !configProblem && !opts.key.value.startsWith("tmdb:")) {
       recordFailure(rt, opts.key.value, err instanceof Error ? err.message : String(err));
     }
     throw err;

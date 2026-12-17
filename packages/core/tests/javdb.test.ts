@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { load } from "cheerio";
 import { join } from "node:path";
 import { AppError, EXIT } from "../src/exit";
-import { assertNotLoginPage, parseDetail, parseSearch } from "../src/sources/javdb";
+import { assertNotLoginPage, javdbSearchTerms, parseDetail, parseSearch } from "../src/sources/javdb";
 
 const fixtures = join(import.meta.dir, "fixtures");
 const detailHtml = readFileSync(join(fixtures, "javdb-detail.html"), "utf8");
@@ -11,6 +11,17 @@ const searchHtml = readFileSync(join(fixtures, "javdb-search.html"), "utf8");
 
 const LOGIN_PAGE = `<html><body>
   <form action="/user_sessions" method="post"><input type="password" name="password"></form>
+</body></html>`;
+
+/** 现在 JavDB 的登录页: 表单向 /auth/signin, 标题以「登入 |」开头, 没有 user_sessions 字样。 */
+const LOGIN_PAGE_NEW = `<html><head><title> 登入 | JavDB 成人影片數據庫 </title></head><body>
+  <form class="auth-view" method="post" action="/auth/signin"><input type="password" name="password"></form>
+</body></html>`;
+
+/** 公开页面: 导航里也有「登入」字样, 不能误判成登录页 */
+const PUBLIC_PAGE_WITH_LOGIN_LINK = `<html><head><title> JavDB 成人影片數據庫 </title></head><body>
+  <nav><a href="/users/sign_in">登入</a></nav>
+  <a class="box" href="/v/abc"><div class="video-title"><strong>ABC-123</strong></div></a>
 </body></html>`;
 
 describe("parseDetail", () => {
@@ -69,6 +80,28 @@ describe("登录页识别", () => {
   test("正常页面不会被误判", () => {
     expect(() => parseDetail(detailHtml)).not.toThrow();
   });
+
+  test("新版登录页 (/auth/signin) 同样识别为需要登录", () => {
+    const error = (() => {
+      try {
+        assertNotLoginPage(load(LOGIN_PAGE_NEW));
+        return null;
+      } catch (err) {
+        return err;
+      }
+    })();
+    expect(error).toBeInstanceOf(AppError);
+    expect((error as AppError).exitCode).toBe(EXIT.NEEDS_INPUT);
+    // 报错要能告诉人去哪儿修
+    expect((error as AppError).message).toContain("登录");
+    expect((error as AppError).details?.configKey).toBe("javdbCookie");
+    expect(() => parseSearch(LOGIN_PAGE_NEW)).toThrow(AppError);
+  });
+
+  test("公开页面导航里有「登入」字样不算登录页", () => {
+    expect(() => assertNotLoginPage(load(PUBLIC_PAGE_WITH_LOGIN_LINK))).not.toThrow();
+    expect(parseSearch(PUBLIC_PAGE_WITH_LOGIN_LINK).map((c) => c.number)).toEqual(["ABC-123"]);
+  });
 });
 
 const BLOCKED_PAGE = `<html><body>Due to copyright restrictions, access to this site is prohibited in the country where your internet is located.</body></html>`;
@@ -103,5 +136,15 @@ describe("parseSearch", () => {
 
   test("登录页的搜索结果直接报 NEEDS_INPUT", () => {
     expect(() => parseSearch(LOGIN_PAGE)).toThrow(AppError);
+  });
+});
+
+
+describe("日期号的下划线写法", () => {
+  test("071316-003 与 071316_003 都搜一次; 普通番号只搜一次", () => {
+    expect(javdbSearchTerms("071316-003")).toEqual(["071316-003", "071316_003"]);
+    expect(javdbSearchTerms("080616_355")).toEqual(["080616_355", "080616-355"]);
+    expect(javdbSearchTerms("SSIS-001")).toEqual(["SSIS-001"]);
+    expect(javdbSearchTerms("FC2-PPV-1234567")).toEqual(["FC2-PPV-1234567"]);
   });
 });

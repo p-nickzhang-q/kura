@@ -75,6 +75,13 @@ describe("numberVariants", () => {
   test("开头纯数字段的番号补一条去掉数字的写法", () => {
     expect(numberVariants("259LUXU-1234")).toEqual(["259LUXU-1234", "LUXU-1234"]);
   });
+
+  test("六位日期号补另一种分隔符写法 (0771316-003 站上可能写成下划线)", () => {
+    expect(numberVariants("071316-003")).toEqual(["071316-003", "071316_003"]);
+    expect(numberVariants("080616_355")).toEqual(["080616_355", "080616-355"]);
+    // 普通番号不为此多打一次请求
+    expect(numberVariants("SSIS-001")).toEqual(["SSIS-001"]);
+  });
 });
 
 describe("numberMatch / selectCandidateIndex", () => {

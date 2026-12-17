@@ -165,6 +165,7 @@ stdout 仍只有最后那一个结果信封。Ctrl-C 会中断在途请求并提
 | `KURA_DATA_DIR` | 覆盖数据目录(测试与多库场景) |
 | `KURA_DEBUG` | 异常栈打到 stderr |
 | `KURA_PROXY` | HTTP 代理, 覆盖配置文件里的 proxy |
+| `KURA_JAVDB_COOKIE` | JavDB 登录 Cookie, 覆盖配置 (无码/素人详情页要登录) |
 
 ## 何时会失效
 

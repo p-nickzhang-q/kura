@@ -520,6 +520,8 @@ const suggestAliasesOn = ref(true);
 const scrapeConcurrencyInput = ref(3);
 /** 「破解」关键字表 (逗号分隔的输入框)。判定看原始文件名。 */
 const crackedKeywordsInput = ref("");
+/** JavDB 的 Cookie。回显的是脱敏值 (••••后四位), 改了才提交。 */
+const javdbCookieInput = ref("");
 const dmmTest = ref<KuraDmmTest | null>(null);
 
 let unsubscribe: (() => void) | null = null;
@@ -622,6 +624,7 @@ async function refreshAll(): Promise<void> {
   suggestAliasesOn.value = config.value?.settings.suggestAliases !== false;
   scrapeConcurrencyInput.value = config.value?.settings.scrapeConcurrency ?? 3;
   crackedKeywordsInput.value = (config.value?.settings.crackedKeywords ?? []).join(", ");
+  javdbCookieInput.value = "";
   libraries.value = nextLibraries ?? libraries.value;
   tasks.value = nextTasks ?? tasks.value;
   if (selectedId.value === null && libraries.value[0]) selectedId.value = libraries.value[0].id;
@@ -2716,6 +2719,7 @@ async function saveConfig(): Promise<void> {
     suggestAliases?: boolean;
     scrapeConcurrency?: number;
     crackedKeywords?: string[];
+    javdbCookie?: string;
     tmdbApiKey?: string;
   } = {};
   if (apiIdInput.value.trim()) patch.apiId = apiIdInput.value.trim();
@@ -2729,6 +2733,7 @@ async function saveConfig(): Promise<void> {
   patch.saveImages = saveImagesOn.value;
   patch.suggestAliases = suggestAliasesOn.value;
   patch.scrapeConcurrency = Number(scrapeConcurrencyInput.value);
+  if (javdbCookieInput.value.trim()) patch.javdbCookie = javdbCookieInput.value.trim();
   patch.crackedKeywords = crackedKeywordsInput.value
     .split(/[,，]/)
     .map((word) => word.trim())
@@ -2741,7 +2746,8 @@ async function saveConfig(): Promise<void> {
     patch.saveImages !== (config.value?.settings.saveImages !== false) ||
     patch.suggestAliases !== (config.value?.settings.suggestAliases !== false) ||
     patch.scrapeConcurrency !== (config.value?.settings.scrapeConcurrency ?? 3) ||
-    patch.crackedKeywords.join(",") !== (config.value?.settings.crackedKeywords ?? []).join(",");
+    patch.crackedKeywords.join(",") !== (config.value?.settings.crackedKeywords ?? []).join(",") ||
+    patch.javdbCookie !== undefined;
   if (!changed) {
     note.value = "没有改动";
     return;
@@ -2754,6 +2760,7 @@ async function saveConfig(): Promise<void> {
     llmBaseUrlInput.value = "";
     llmApiKeyInput.value = "";
     llmModelInput.value = "";
+    javdbCookieInput.value = "";
     tmdbKeyInput.value = "";
     tmdbTest.value = null;
     await refreshAll();
@@ -4356,6 +4363,27 @@ async function testDmm(): Promise<void> {
             正则抽出来的名字在 TMDB 一条都搜不到时, 问一次模型"它还可能叫什么"(港台译名/外文原名),
             拿它给的写法再搜一遍。**模型只产搜索词**, 命中与否仍由 TMDB 决定, 找到的一律降一档并标「按别名」。
             只对搜不到的候选发请求, 同一个文件名只问一次(缓存)。
+          </p>
+
+          <h2>JavDB 登录</h2>
+          <p class="muted">
+            JavDB 的**无码/素人条目详情页要求登录** —— 不填 Cookie 时这类条目只能靠别的来源，
+            抓不到会明确提示「需要登录」(不再误报成「没有这个番号」)。
+            在浏览器登录 javdb.com 后，开发者工具 → Network → 任一请求的 <code>Cookie</code> 整串复制进来。
+            存在 config.json (0600)，界面和日志只回显后四位。
+          </p>
+          <label class="field">
+            <span>JavDB Cookie</span>
+            <input
+              v-model="javdbCookieInput"
+              type="password"
+              spellcheck="false"
+              aria-label="JavDB Cookie"
+              :placeholder="config?.javdbCookieFromEnv ? '已由 KURA_JAVDB_COOKIE 环境变量提供' : config?.settings.javdbCookie || '粘贴浏览器里的 Cookie 整串'"
+            />
+          </label>
+          <p v-if="config?.settings.javdbCookie" class="muted hint">
+            当前: {{ config.settings.javdbCookie }}（留空表示不改）
           </p>
 
           <h2>刮削</h2>

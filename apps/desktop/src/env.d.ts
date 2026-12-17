@@ -286,6 +286,8 @@ interface KuraConfig {
     scrapeConcurrency: number;
     /** 「破解」关键字表 —— 判定看原始文件名。 */
     crackedKeywords: string[];
+    /** JavDB 登录 Cookie (脱敏返回)。无码/素人条目的详情页要求登录。 */
+    javdbCookie: string;
     /** 找建议时让模型补别名 (默认开; 没配 LLM 时自动不生效)。 */
     suggestAliases: boolean;
     proxy: string;
@@ -297,6 +299,8 @@ interface KuraConfig {
   tmdbFromEnv: boolean;
   /** 「破解」关键字表的默认值 (界面「恢复默认」用)。 */
   crackedKeywordsDefault: string[];
+  /** 环境变量 KURA_JAVDB_COOKIE 有值时优先于配置。 */
+  javdbCookieFromEnv: boolean;
 }
 
 interface KuraTmdbTest {

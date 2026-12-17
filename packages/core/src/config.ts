@@ -55,6 +55,13 @@ export interface Settings {
    * 匹配规则见 domain/identify.ts: 纯拉丁且 ≤3 字符按整词, 其余按子串。
    */
   crackedKeywords: string[];
+  /**
+   * JavDB 的 Cookie (浏览器里登录后复制出来的 `name=value; name2=value2`)。
+   *
+   * 无码/素人条目的详情页在 JavDB **要求登录** —— 未登录时站点返回 200 的登录页,
+   * 字段一条都拿不到。公开页面 (有码详情、搜索) 不发也可以。
+   */
+  javdbCookie: string;
 }
 
 /** 批量刮削并发: 默认值与允许区间。 */
@@ -78,6 +85,7 @@ export const EMPTY_SETTINGS: Settings = {
   suggestAliases: true,
   scrapeConcurrency: DEFAULT_SCRAPE_CONCURRENCY,
   crackedKeywords: [...DEFAULT_CRACKED_KEYWORDS],
+  javdbCookie: "",
 };
 
 export function settingsPath(paths: Paths): string {
@@ -109,6 +117,7 @@ export function loadSettings(paths: Paths): Settings {
       // 老配置文件里没有这一项 → 用默认表; 显式写空数组 = 用户主动关掉
       crackedKeywords:
         raw.crackedKeywords === undefined ? [...DEFAULT_CRACKED_KEYWORDS] : normalizeCrackedKeywords(raw.crackedKeywords),
+      javdbCookie: normalizeCookie(raw.javdbCookie),
     };
   } catch {
     // 坏配置不能挡住启动: 退回空设置, 让调用方按"未配置"处理。
@@ -128,6 +137,7 @@ export function saveSettings(
     suggestAliases?: boolean;
     scrapeConcurrency?: number;
     crackedKeywords?: string[];
+    javdbCookie?: string;
   },
 ): Settings {
   const current = loadSettings(paths);
@@ -147,6 +157,12 @@ export function saveSettings(
     crackedKeywords: normalizeCrackedKeywords(
       patch.crackedKeywords !== undefined ? patch.crackedKeywords : current.crackedKeywords,
     ),
+    // 脱敏值不是真 cookie (跟 tmdb key 同一个坑): 收到星号就当成"没改"
+    javdbCookie: isMasked(patch.javdbCookie)
+      ? current.javdbCookie
+      : patch.javdbCookie !== undefined
+        ? normalizeCookie(patch.javdbCookie)
+        : current.javdbCookie,
   };
 
   mkdirSync(paths.dataDir, { recursive: true });
@@ -198,6 +214,23 @@ export function resolveDmmEnv(
   };
 }
 
+/** cookie 串清洗: 去首尾空白与换行 (从开发者工具复制常带一段换行), 压成一行。 */
+export function normalizeCookie(value: unknown): string {
+  return String(value ?? "").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * JavDB cookie: 环境变量优先 (CI / 临时覆盖), 否则用配置里的。
+ * 空串 = 没配 —— 抓无码条目会在登录页上停下并报"需要登录", 不会当成"没有这个番号"。
+ */
+export function resolveJavdbCookie(
+  settings: Settings,
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  const value = normalizeCookie(env.KURA_JAVDB_COOKIE ?? "") || normalizeCookie(settings.javdbCookie);
+  return value || undefined;
+}
+
 /** 只留后四位。`config get` 与 GUI 都拿它, 避免把密钥回显到日志或界面。 */
 export function maskSecret(value: string): string {
   if (!value) return "";
@@ -221,6 +254,7 @@ export function maskSettings(settings: Settings): Settings {
     suggestAliases: settings.suggestAliases ?? true,
     scrapeConcurrency: normalizeScrapeConcurrency(settings.scrapeConcurrency),
     crackedKeywords: normalizeCrackedKeywords(settings.crackedKeywords),
+    javdbCookie: maskSecret(settings.javdbCookie ?? ""),
     tmdbApiKey: maskSecret(settings.tmdbApiKey ?? ""),
     // 代理地址不含密钥, 原样展示便于排障。
     proxy: settings.proxy,

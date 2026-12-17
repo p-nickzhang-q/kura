@@ -53,13 +53,15 @@ function unimplemented(id: string, label: string, contentTypes: Source["contentT
 
 export interface SourceConfig {
   dmm: DmmEnv;
+  /** JavDB 的登录 Cookie (无码/素人详情页要求登录) */
+  javdbCookie?: string;
 }
 
 export function createSources(http: HttpClient, config: SourceConfig): Source[] {
   return [
     createDmmSource(http, config.dmm),
     createJavbusSource(http),
-    createJavdbSource(http),
+    createJavdbSource(http, { cookie: config.javdbCookie }),
     createJav321Source(http),
     fixtureSource,
   ];

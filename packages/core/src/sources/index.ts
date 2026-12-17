@@ -45,7 +45,7 @@ export function defaultSources(options: DefaultSourcesOptions = {}): Registry {
     apiId: env.KURA_DMM_API_ID,
     affiliateId: env.KURA_DMM_AFFILIATE_ID,
   };
-  return createRegistry(createSources(options.http ?? new HttpClient(), { dmm }));
+  return createRegistry(createSources(options.http ?? new HttpClient(), { dmm, javdbCookie: options.javdbCookie }));
 }
 
 /** `--source fixture` 之类的显式覆盖: 只跑指定源, 顺序即优先级。 */

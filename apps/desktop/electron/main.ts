@@ -119,6 +119,7 @@ import {
   scrapePendingTask,
   DEFAULT_CRACKED_KEYWORDS,
   normalizeScrapeConcurrency,
+  resolveJavdbCookie,
   type Library,
   type Runtime,
   type ScanEvent,
@@ -155,6 +156,7 @@ let settings: Settings = {
   suggestAliases: true,
   scrapeConcurrency: 3,
   crackedKeywords: [...DEFAULT_CRACKED_KEYWORDS],
+  javdbCookie: "",
 };
 
 /** Electron 主进程的 fetch: 跟随系统代理(Clash 开了系统代理/TUN 就直接生效)。 */
@@ -618,7 +620,7 @@ async function rerunTask(id: number, onlyFailed = false): Promise<{ taskId: numb
       const { task: fresh } = await scrapePendingTask(
         rt,
         {
-          registry: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings) }),
+          registry: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings), javdbCookie: resolveJavdbCookie(settings) }),
           fixturesDir,
           sources: fixturesDir ? ["fixture"] : undefined,
           translator: await buildTranslator(),
@@ -641,7 +643,7 @@ async function rerunTask(id: number, onlyFailed = false): Promise<{ taskId: numb
         rt,
         {
           keys,
-          registry: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings) }),
+          registry: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings), javdbCookie: resolveJavdbCookie(settings) }),
           fixturesDir,
           sources: fixturesDir ? ["fixture"] : undefined,
           translator: await buildTranslator(),
@@ -807,7 +809,7 @@ function registerIpc(): void {
       pendingTranslation: translateEnabled(settings) ? countPendingTranslation(rt) : 0,
       translation: translateEnabled(settings) ? translationStats(rt) : null,
       dimensions: DIMENSIONS,
-      sources: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings) })
+      sources: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings), javdbCookie: resolveJavdbCookie(settings) })
         .list()
         .map((source) => ({ id: source.id, label: source.label, ...sourceAvailability(source) })),
     };
@@ -1284,7 +1286,7 @@ function registerIpc(): void {
       const { task, result } = await scrapePendingTask(
         rt,
         {
-          registry: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings) }),
+          registry: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings), javdbCookie: resolveJavdbCookie(settings) }),
           fixturesDir,
           sources: fixturesDir ? ["fixture"] : undefined,
           translator: await buildTranslator(),
@@ -1664,7 +1666,7 @@ function registerIpc(): void {
         rt,
         {
           keys: numbers,
-          registry: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings) }),
+          registry: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings), javdbCookie: resolveJavdbCookie(settings) }),
           fixturesDir,
           sources: fixturesDir ? ["fixture"] : undefined,
           translator: await buildTranslator(),
@@ -1734,6 +1736,7 @@ function registerIpc(): void {
     tmdbFromEnv: Boolean(process.env.KURA_TMDB_API_KEY),
     // 渲染进程不能 import core, 所以默认词表从这边给 (界面「恢复默认」用)
     crackedKeywordsDefault: DEFAULT_CRACKED_KEYWORDS,
+    javdbCookieFromEnv: Boolean(process.env.KURA_JAVDB_COOKIE),
   }));
 
   handle(
@@ -1752,6 +1755,7 @@ function registerIpc(): void {
         suggestAliases?: boolean;
         scrapeConcurrency?: number;
         crackedKeywords?: string[];
+        javdbCookie?: string;
         tmdbApiKey?: string;
       },
     ) => {
@@ -1774,6 +1778,7 @@ function registerIpc(): void {
         ...(patch.suggestAliases !== undefined ? { suggestAliases: patch.suggestAliases } : {}),
         ...(patch.scrapeConcurrency !== undefined ? { scrapeConcurrency: patch.scrapeConcurrency } : {}),
         ...(patch.crackedKeywords !== undefined ? { crackedKeywords: patch.crackedKeywords } : {}),
+        ...(patch.javdbCookie !== undefined ? { javdbCookie: patch.javdbCookie } : {}),
         ...(patch.tmdbApiKey !== undefined ? { tmdbApiKey: patch.tmdbApiKey.trim() } : {}),
       });
       settings = saved;

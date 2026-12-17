@@ -37,7 +37,13 @@ export function createJavbusSource(http: HttpClient): Source {
   };
 }
 
-/** 站内地址只认"去掉开头纯数字段"的写法, 因此逐个形态尝试, 原样写法优先。 */
+/**
+ * 站内地址只认"去掉开头纯数字段"的写法, 因此逐个形态尝试, 原样写法优先。
+ *
+ * 六位日期号 (071316-003) 还要**两种分隔符都试**: 这类号在站点上常写成下划线
+ * (071316_003), 而库里的番号被归一成了连字符 —— 只试一种就永远 404。
+ * 只对日期号做, 普通番号不该为此多打一次请求。
+ */
 export function numberVariants(number: string): string[] {
   const variants = [number];
 
@@ -46,6 +52,10 @@ export function numberVariants(number: string): string[] {
     variants.push(`FC2-${fc2[1]}`);
   } else if (/^\d{2,}(?=[A-Z])/.test(number)) {
     variants.push(number.replace(/^\d+/, ""));
+  }
+
+  if (/^\d{6}[-_]\d{2,4}$/.test(number)) {
+    variants.push(number.includes("_") ? number.replace(/_/g, "-") : number.replace(/-/g, "_"));
   }
 
   return [...new Set(variants)];
