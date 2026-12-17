@@ -110,6 +110,21 @@ describe("登录页识别", () => {
     expect(parseSearch(PUBLIC_PAGE_WITH_LOGIN_LINK).map((c) => c.number)).toEqual(["ABC-123"]);
   });
 
+  test("带了 cookie 还看到登录页: 文案说的是失效, 不是没配", () => {
+    const error = (() => {
+      try {
+        assertNotLoginPage(load(LOGIN_PAGE_NEW), true);
+        return null;
+      } catch (err) {
+        return err;
+      }
+    })();
+    expect(error).toBeInstanceOf(AppError);
+    expect((error as AppError).exitCode).toBe(EXIT.NEEDS_INPUT);
+    expect((error as AppError).message).toContain("失效");
+    expect((error as AppError).details?.configKey).toBe("javdbCookie");
+  });
+
   test("正常页面里藏着 /auth/signin 登录弹窗也不算 (只有标题才是判据)", () => {
     expect(() => assertNotLoginPage(load(PUBLIC_PAGE_WITH_HIDDEN_AUTH_MODAL))).not.toThrow();
     expect(parseSearch(PUBLIC_PAGE_WITH_HIDDEN_AUTH_MODAL).map((c) => c.number)).toEqual(["ABC-123"]);

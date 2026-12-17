@@ -40,10 +40,10 @@ export function createJavdbSource(http: HttpClient, options: JavdbOptions = {}):
     providesPlot: false,
     requirements: () => [],
     async fetch(key, ctx) {
-      const url = await findDetailUrl(http, key.value, headers, ctx.signal);
+      const url = await findDetailUrl(http, key.value, headers, Boolean(cookie), ctx.signal);
       if (!url) return null;
       const html = await http.getText(url, { headers, signal: ctx.signal });
-      return parseDetail(html, url);
+      return parseDetail(html, url, Boolean(cookie));
     },
   } as Source;
 }
@@ -66,12 +66,13 @@ async function findDetailUrl(
   http: HttpClient,
   number: string,
   headers: Record<string, string>,
+  hasCookie: boolean,
   signal?: AbortSignal,
 ): Promise<string | null> {
   for (const term of javdbSearchTerms(number)) {
     const searchUrl = `${JAVDB_BASE}/search?q=${encodeURIComponent(term)}&locale=zh`;
     const html = await http.getText(searchUrl, { headers, signal });
-    const candidates = parseSearch(html);
+    const candidates = parseSearch(html, hasCookie);
     const index = selectCandidateIndex(
       candidates.map((candidate) => candidate.number),
       number,
@@ -99,10 +100,10 @@ export function assertNotBlocked(html: string): void {
   }
 }
 
-export function parseSearch(html: string): JavdbCandidate[] {
+export function parseSearch(html: string, hasCookie = false): JavdbCandidate[] {
   assertNotBlocked(html);
   const $ = load(html);
-  assertNotLoginPage($);
+  assertNotLoginPage($, hasCookie);
 
   const candidates: JavdbCandidate[] = [];
   $("a.box").each((_index, element) => {
@@ -123,7 +124,7 @@ export function parseSearch(html: string): JavdbCandidate[] {
  *    (只认老选择器的话, 新登录页会被当成"搜索没结果" → 误报 NOT_FOUND,
  *     还会白扣 scrape_attempts)
  */
-export function assertNotLoginPage($: CheerioAPI): void {
+export function assertNotLoginPage($: CheerioAPI, hasCookie = false): void {
   const legacy = $('form[action*="user_sessions"] input[type="password"]').length > 0;
   /**
    * 现在的登录页: `<title>登入 | JavDB 成人影片數據庫</title>`。
@@ -133,13 +134,21 @@ export function assertNotLoginPage($: CheerioAPI): void {
    */
   const title = $("title").first().text().trim();
   const loginTitle = /^登入/.test(title);
-  if (legacy || loginTitle) {
-    throw new AppError("JavDB 需要登录 (无码条目要求账号)", EXIT.NEEDS_INPUT, {
+  if (!legacy && !loginTitle) return;
+  // 带了 cookie 还是登录页 = 登录态失效 (会话过期/在别处登出) 或请求过快被站点退回登录页;
+  // 没带 = 压根没配。两者给的动作不一样, 不能一句「需要登录」糊过去。
+  if (hasCookie) {
+    throw new AppError("JavDB 登录态已失效 (Cookie 过期或被站点退回登录页)", EXIT.NEEDS_INPUT, {
       source: "javdb",
-      hint: "在浏览器登录 JavDB 后复制 Cookie, 填到「设置 → 刮削 → JavDB Cookie」或 `kura config set --javdb-cookie '…'`",
+      hint: "在浏览器重新登录 JavDB 后复制新的 Cookie 填回设置; 若刚换过且频繁出现, 把「同时刮削几条」调到 1 或稍后再试",
       configKey: "javdbCookie",
     });
   }
+  throw new AppError("JavDB 需要登录 (无码条目要求账号)", EXIT.NEEDS_INPUT, {
+    source: "javdb",
+    hint: "在浏览器登录 JavDB 后复制 Cookie, 填到「设置 → JavDB 登录」或 `kura config set --javdb-cookie '…'`",
+    configKey: "javdbCookie",
+  });
 }
 
 /** 行式布局: `<strong>标签:</strong><span class="value">…</span>`。 */
@@ -165,10 +174,10 @@ function rowLinks($: CheerioAPI, label: string): string[] {
   return names;
 }
 
-export function parseDetail(html: string, url: string = JAVDB_BASE): RawFields | null {
+export function parseDetail(html: string, url: string = JAVDB_BASE, hasCookie = false): RawFields | null {
   assertNotBlocked(html);
   const $ = load(html);
-  assertNotLoginPage($);
+  assertNotLoginPage($, hasCookie);
 
   const number = $("a[data-clipboard-text]").first().attr("data-clipboard-text")?.trim();
   if (!number) return null;

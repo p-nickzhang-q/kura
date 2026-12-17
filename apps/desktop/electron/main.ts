@@ -119,6 +119,7 @@ import {
   scrapePendingTask,
   DEFAULT_CRACKED_KEYWORDS,
   normalizeScrapeConcurrency,
+  loadSettings,
   resolveJavdbCookie,
   type Library,
   type Runtime,
@@ -158,6 +159,27 @@ let settings: Settings = {
   crackedKeywords: [...DEFAULT_CRACKED_KEYWORDS],
   javdbCookie: "",
 };
+
+/**
+ * 从磁盘重读配置并同步到两处内存 (本文件的 `settings` 与 `rt.settings`)。
+ *
+ * 界面进程只在启动时读一次 config.json; 用户用 CLI (`kura config set --javdb-cookie …`)
+ * 改了配置而界面还开着时, 内存里那份是旧的 —— 表现是"CLI 单条能刮, 界面批量全报需要登录"。
+ * 每次要用来源/翻译配置前重读一遍, 一个几 KB 的文件, 比让人重启靠谱。
+ */
+function refreshSettings(): Settings {
+  if (!runtime) return settings;
+  const disk = loadSettings(runtime.paths);
+  settings = disk;
+  runtime.settings = disk;
+  return disk;
+}
+
+/** 按当前磁盘配置构造来源表 (j / dmm / 代理等)。 */
+function sourceRegistry() {
+  const fresh = refreshSettings();
+  return defaultSources({ http: createHttp(), dmm: resolveDmmEnv(fresh), javdbCookie: resolveJavdbCookie(fresh) });
+}
 
 /** Electron 主进程的 fetch: 跟随系统代理(Clash 开了系统代理/TUN 就直接生效)。 */
 function browserFetch(url: string, init: FetchInit): Promise<Response> {
@@ -620,7 +642,7 @@ async function rerunTask(id: number, onlyFailed = false): Promise<{ taskId: numb
       const { task: fresh } = await scrapePendingTask(
         rt,
         {
-          registry: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings), javdbCookie: resolveJavdbCookie(settings) }),
+          registry: sourceRegistry(),
           fixturesDir,
           sources: fixturesDir ? ["fixture"] : undefined,
           translator: await buildTranslator(),
@@ -643,7 +665,7 @@ async function rerunTask(id: number, onlyFailed = false): Promise<{ taskId: numb
         rt,
         {
           keys,
-          registry: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings), javdbCookie: resolveJavdbCookie(settings) }),
+          registry: sourceRegistry(),
           fixturesDir,
           sources: fixturesDir ? ["fixture"] : undefined,
           translator: await buildTranslator(),
@@ -809,7 +831,7 @@ function registerIpc(): void {
       pendingTranslation: translateEnabled(settings) ? countPendingTranslation(rt) : 0,
       translation: translateEnabled(settings) ? translationStats(rt) : null,
       dimensions: DIMENSIONS,
-      sources: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings), javdbCookie: resolveJavdbCookie(settings) })
+      sources: sourceRegistry()
         .list()
         .map((source) => ({ id: source.id, label: source.label, ...sourceAvailability(source) })),
     };
@@ -1286,7 +1308,7 @@ function registerIpc(): void {
       const { task, result } = await scrapePendingTask(
         rt,
         {
-          registry: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings), javdbCookie: resolveJavdbCookie(settings) }),
+          registry: sourceRegistry(),
           fixturesDir,
           sources: fixturesDir ? ["fixture"] : undefined,
           translator: await buildTranslator(),
@@ -1666,7 +1688,7 @@ function registerIpc(): void {
         rt,
         {
           keys: numbers,
-          registry: defaultSources({ http: createHttp(), dmm: resolveDmmEnv(settings), javdbCookie: resolveJavdbCookie(settings) }),
+          registry: sourceRegistry(),
           fixturesDir,
           sources: fixturesDir ? ["fixture"] : undefined,
           translator: await buildTranslator(),
@@ -1727,7 +1749,7 @@ function registerIpc(): void {
 
   handle("config:get", () => ({
     path: settingsPath(mustRuntime().paths),
-    settings: maskSettings(settings),
+    settings: maskSettings(refreshSettings()),
     dmmConfigured: isDmmConfigured(resolveDmmEnv(settings)),
     /** 环境变量优先; 提示用户实际生效的是哪一层。 */
     dmmFromEnv: Boolean(process.env.KURA_DMM_API_ID || process.env.KURA_DMM_AFFILIATE_ID),
