@@ -71,11 +71,19 @@ function withoutLeadingDigits(value: string): string {
 
 export type NumberMatch = "exact" | "without-leading-digits" | "none";
 
+/** FC2 的两种写法: 索引站多写 `FC2-PPV-<id>`, JavDB 写 `FC2-<id>` —— 同一部。 */
+function fc2Id(value: string): string | null {
+  const match = /^FC2-(?:PPV-)?(\d+)$/i.exec(value.trim());
+  return match ? match[1]! : null;
+}
+
 export function numberMatch(found: string, query: string): NumberMatch {
   const a = normalizeCode(found);
   const b = normalizeCode(query);
   if (!a || !b) return "none";
   if (a === b) return "exact";
+  const fa = fc2Id(found);
+  if (fa !== null && fa === fc2Id(query)) return "exact";
   return withoutLeadingDigits(a) === withoutLeadingDigits(b) ? "without-leading-digits" : "none";
 }
 

@@ -125,11 +125,15 @@ export function parseSearch(html: string): JavdbCandidate[] {
  */
 export function assertNotLoginPage($: CheerioAPI): void {
   const legacy = $('form[action*="user_sessions"] input[type="password"]').length > 0;
-  const current = $('form[action*="/auth/signin"] input[type="password"]').length > 0;
-  // 标题兜底: 登录页的 title 是「登入 | JavDB 成人影片數據庫」, 且页面上既没有结果卡片也没有详情
+  /**
+   * 现在的登录页: `<title>登入 | JavDB 成人影片數據庫</title>`。
+   *
+   * **不能**看 `form[action*="/auth/signin"]`: 公开页的导航里也藏着那个登录弹窗
+   * (class 带 `is-hidden`), 拿它当判据会把已经登录的每一个正常页面都判成登录页。
+   */
   const title = $("title").first().text().trim();
-  const titleOnly = /^登入\b/.test(title) && $("a.box").length === 0 && $("h2.title.is-4").length === 0;
-  if (legacy || current || titleOnly) {
+  const loginTitle = /^登入/.test(title);
+  if (legacy || loginTitle) {
     throw new AppError("JavDB 需要登录 (无码条目要求账号)", EXIT.NEEDS_INPUT, {
       source: "javdb",
       hint: "在浏览器登录 JavDB 后复制 Cookie, 填到「设置 → 刮削 → JavDB Cookie」或 `kura config set --javdb-cookie '…'`",

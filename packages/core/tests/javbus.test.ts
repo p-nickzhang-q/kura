@@ -89,6 +89,10 @@ describe("numberMatch / selectCandidateIndex", () => {
     expect(numberMatch("SSIS-001", "ssis001")).toBe("exact");
     expect(numberMatch("259LUXU-1234", "LUXU-1234")).toBe("without-leading-digits");
     expect(numberMatch("SSIS-999", "SSIS-001")).toBe("none");
+    // FC2: JavDB 写 FC2-<id>, 库里的番号是 FC2-PPV-<id> —— 同一部
+    expect(numberMatch("FC2-1313698", "FC2-PPV-1313698")).toBe("exact");
+    expect(numberMatch("FC2-PPV-1313698", "FC2-1313698")).toBe("exact");
+    expect(numberMatch("FC2-1313698", "FC2-PPV-1313699")).toBe("none");
   });
 
   test("精确命中优先", () => {

@@ -13,9 +13,16 @@ const LOGIN_PAGE = `<html><body>
   <form action="/user_sessions" method="post"><input type="password" name="password"></form>
 </body></html>`;
 
-/** 现在 JavDB 的登录页: 表单向 /auth/signin, 标题以「登入 |」开头, 没有 user_sessions 字样。 */
+/** 现在 JavDB 的登录页: 标题是「登入 | JavDB …」, 根本没有 user_sessions 字样。 */
 const LOGIN_PAGE_NEW = `<html><head><title> 登入 | JavDB 成人影片數據庫 </title></head><body>
   <form class="auth-view" method="post" action="/auth/signin"><input type="password" name="password"></form>
+</body></html>`;
+
+/** 已登录 / 公开页面也带着隐藏登录弹窗 (`is-hidden`) 和 /auth/signin 表单 —— 不能当成登录页 */
+const PUBLIC_PAGE_WITH_HIDDEN_AUTH_MODAL = `<html><head><title> JavDB 成人影片數據庫 </title></head><body>
+  <nav><a href="/auth/signin">登入</a></nav>
+  <form class="auth-view is-hidden" method="post" action="/auth/signin"><input type="password" name="password"></form>
+  <a class="box" href="/v/abc"><div class="video-title"><strong>ABC-123</strong></div></a>
 </body></html>`;
 
 /** 公开页面: 导航里也有「登入」字样, 不能误判成登录页 */
@@ -101,6 +108,11 @@ describe("登录页识别", () => {
   test("公开页面导航里有「登入」字样不算登录页", () => {
     expect(() => assertNotLoginPage(load(PUBLIC_PAGE_WITH_LOGIN_LINK))).not.toThrow();
     expect(parseSearch(PUBLIC_PAGE_WITH_LOGIN_LINK).map((c) => c.number)).toEqual(["ABC-123"]);
+  });
+
+  test("正常页面里藏着 /auth/signin 登录弹窗也不算 (只有标题才是判据)", () => {
+    expect(() => assertNotLoginPage(load(PUBLIC_PAGE_WITH_HIDDEN_AUTH_MODAL))).not.toThrow();
+    expect(parseSearch(PUBLIC_PAGE_WITH_HIDDEN_AUTH_MODAL).map((c) => c.number)).toEqual(["ABC-123"]);
   });
 });
 

@@ -214,9 +214,17 @@ export function resolveDmmEnv(
   };
 }
 
-/** cookie 串清洗: 去首尾空白与换行 (从开发者工具复制常带一段换行), 压成一行。 */
+/**
+ * cookie 串清洗: 去首尾空白与换行 (从开发者工具复制常带一段换行), 压成一行。
+ *
+ * 只粘贴了**值** (浏览器 Cookies 列表里 `_jdb_session` 的 Value, 形如
+ * `uIfDC5ex…%3D%3D`, 不含 `=`) 时补上名字 —— 裸值当 cookie 头发出去是无效的,
+ * 站点只会当未登录, 而症状看着像"cookie 没生效"。
+ */
 export function normalizeCookie(value: unknown): string {
-  return String(value ?? "").replace(/\s+/g, " ").trim();
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  return text.includes("=") ? text : `_jdb_session=${text}`;
 }
 
 /**
