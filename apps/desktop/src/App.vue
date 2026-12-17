@@ -3295,27 +3295,33 @@ async function testDmm(): Promise<void> {
                     <!-- 没图: 拿标题首字当占位。画个灰框图标反而像出错 -->
                     <span v-else class="poster-blank" aria-hidden="true">{{ posterInitial(item) }}</span>
                     <span class="poster-shade" aria-hidden="true" />
-                    <span
-                      v-if="item.episodeStats"
-                      class="poster-ep badge"
-                      :class="{ warn: item.episodeStats.declared > 0 && item.episodeStats.bound < item.episodeStats.declared }"
-                      :title="item.episodeStats.declared > 0
-                        ? `盘上 ${item.episodeStats.bound} 集 / 声明 ${item.episodeStats.declared} 集`
-                        : `盘上 ${item.episodeStats.bound} 集（来源没声明集数）`"
-                    >
-                      {{ item.episodeStats.bound }}<template v-if="item.episodeStats.declared > 0">/{{ item.episodeStats.declared }}</template>
+                    <!--
+                      角标一列排在左上 (类型 / 破解 / 集数 / 锁); 右上角留给收藏星标,
+                      两个角各管一件事。以前各个角标各自 absolute 摆位置, 破解和星标就撞在一起了。
+                    -->
+                    <span class="poster-badges">
+                      <span v-if="item.contentType" class="poster-type type-badge">
+                        {{ TYPE_LABEL[item.contentType] ?? item.contentType }}
+                      </span>
+                      <span
+                        v-if="item.cracked"
+                        class="poster-cracked"
+                        title="破解版: 原始文件名里带 无码/破解/U/UC/LTX 这类关键字"
+                      >
+                        破解
+                      </span>
+                      <span
+                        v-if="item.episodeStats"
+                        class="poster-ep badge"
+                        :class="{ warn: item.episodeStats.declared > 0 && item.episodeStats.bound < item.episodeStats.declared }"
+                        :title="item.episodeStats.declared > 0
+                          ? `盘上 ${item.episodeStats.bound} 集 / 声明 ${item.episodeStats.declared} 集`
+                          : `盘上 ${item.episodeStats.bound} 集（来源没声明集数）`"
+                      >
+                        {{ item.episodeStats.bound }}<template v-if="item.episodeStats.declared > 0">/{{ item.episodeStats.declared }}</template>
+                      </span>
+                      <span v-if="item.pinned.length" class="poster-lock" aria-label="有锁定字段">🔒</span>
                     </span>
-                    <span v-if="item.contentType" class="poster-type type-badge">
-                      {{ TYPE_LABEL[item.contentType] ?? item.contentType }}
-                    </span>
-                    <span
-                      v-if="item.cracked"
-                      class="poster-cracked"
-                      title="破解版: 原始文件名里带 无码/破解/U/UC/LTX 这类关键字"
-                    >
-                      破解
-                    </span>
-                    <span v-if="item.pinned.length" class="poster-lock" aria-label="有锁定字段">🔒</span>
                     <span class="poster-caption">
                       <span class="poster-title">{{ displayTitle(item) }}</span>
                       <span class="poster-sub mono">{{ item.number }}</span>
@@ -6587,12 +6593,23 @@ td.suggest-cell {
   white-space: nowrap;
 }
 
+/* 角标竖排成一列放在左上。以前每个角标各自 absolute 定坐标, 加一个"破解"就和右上角的
+   收藏星标撞在一起了 —— 现在只有这一列的位置是固定的, 里面有几个就排几个。 */
+.poster-badges {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  pointer-events: none;
+}
+
 .poster-ep,
 .poster-type,
 .poster-cracked,
 .poster-lock {
-  position: absolute;
-  top: 8px;
   margin: 0;
   padding: 2px 8px;
   border-radius: var(--radius-pill);
@@ -6605,7 +6622,6 @@ td.suggest-cell {
 }
 
 .poster-ep {
-  right: 8px;
   color: var(--muted);
 }
 
@@ -6616,29 +6632,12 @@ td.suggest-cell {
 }
 
 .poster-type {
-  left: 8px;
   color: var(--text-faint);
 }
 
-/* 破解版角标: 放右上, 与左边的类型徽标分开; 有集数角标时往下让一格 */
 .poster-cracked {
-  right: 8px;
   color: var(--warn);
   border-color: color-mix(in srgb, var(--warn) 45%, transparent);
-}
-
-.poster-card:has(.poster-ep) .poster-cracked {
-  top: 36px;
-}
-
-/* 类型徽标与集数角标同在左上时让位: 影视库没有内容类型, 番号库没有集数, 很少撞 */
-.poster-lock {
-  left: 8px;
-  top: 36px;
-}
-
-.poster-card:has(.poster-type) .poster-lock {
-  top: 36px;
 }
 
 .poster-pick {
