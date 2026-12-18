@@ -216,7 +216,15 @@ async function syncCookieHeader(url: string, headers: Record<string, string>): P
       const name = pair.slice(0, index).trim();
       const value = pair.slice(index + 1).trim();
       if (!name) continue;
-      await session.defaultSession.cookies.set({ url: origin, name, value, path: "/" }).catch(() => undefined);
+      // Chromium 的 cookies API **不能覆盖 HttpOnly 的 cookie** —— JavDB 的 `_jdb_session` 正是
+      // `HttpOnly; Secure; SameSite=None`, 仓里那份是之前响应种的匿名会话。
+      // 直接 set 会抛 "would have overwritten an HttpOnly cookie", 以前被 catch 吞掉, 于是
+      // 配置里的 cookie 从来没进过仓, 界面一直用匿名会话 → 登录页 → 报"登录态已失效"。
+      // 必须先把旧的那份删掉再写。
+      await session.defaultSession.cookies.remove(origin, name).catch(() => undefined);
+      await session.defaultSession.cookies
+        .set({ url: origin, name, value, path: "/" })
+        .catch((err) => void diag(`jarSetError name=${name} url=${origin} error=${err instanceof Error ? err.message : String(err)}`));
       set.push(name);
     }
     sessionCookieNames.set(origin, set);
