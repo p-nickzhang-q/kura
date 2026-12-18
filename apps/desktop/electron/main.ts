@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
+import { createHash } from "node:crypto";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -251,6 +252,30 @@ async function diag(line: string): Promise<void> {
   }
 }
 
+/** 只打 8 位指纹: 够用来比对"配置里的 cookie 与 cookie 仓里的是不是同一个", 又不泄露值。 */
+function digest(value: string): string {
+  return createHash("sha1").update(value).digest("hex").slice(0, 8);
+}
+
+/** 请求发出**之前**那一刻的 cookie 状态: 头里带了什么、仓里是什么。 */
+async function diagJavdbPre(url: string, rawCookie: string | undefined): Promise<void> {
+  if (!isJavdb(url)) return;
+  const parts: string[] = [`pre req=${url}`];
+  const raw = rawCookie ?? "";
+  const value = raw.includes("=") ? raw.slice(raw.indexOf("=") + 1) : raw;
+  parts.push(`headerLen=${raw.length}`, `headerValueHash=${value ? digest(value) : "-"}`);
+  try {
+    const jar = await session.defaultSession.cookies.get({ url: `https://${new URL(url).host}/` });
+    const sess = jar.find((c) => c.name === "_jdb_session");
+    parts.push(
+      `jarSess=${sess ? `len=${sess.value.length} hash=${digest(sess.value)} secure=${sess.secure} sameSite=${sess.sameSite} domain=${sess.domain} path=${sess.path}` : "MISSING"}`,
+    );
+  } catch (e) {
+    parts.push(`jarError=${String(e)}`);
+  }
+  await diag(parts.join(" "));
+}
+
 async function diagJavdb(url: string, hadCookieHeader: boolean, res: Response | null, err?: unknown): Promise<void> {
   if (!isJavdb(url)) return;
   const parts: string[] = [`req=${url}`, `hadCookieHeader=${hadCookieHeader}`];
@@ -266,12 +291,14 @@ async function diagJavdb(url: string, hadCookieHeader: boolean, res: Response | 
     parts.push(`error=${err instanceof Error ? err.message : String(err)}`);
   } else if (res) {
     parts.push(`status=${res.status}`, `final=${res.url}`, `redirected=${res.redirected}`);
+    const setCookie = res.headers.get("set-cookie") ?? "";
+    if (setCookie) parts.push(`resSetCookie=${setCookie.slice(0, 60).replace(/=[^;]{6}[^;]*/g, "=<值>")}`);
     try {
       const text = await res.clone().text();
       const title = /<title>([^<]*)<\/title>/i.exec(text)?.[1]?.trim() ?? "";
       parts.push(`len=${text.length}`, `title=${JSON.stringify(title.slice(0, 40))}`);
-    } catch {
-      parts.push("body=unreadable");
+    } catch (e) {
+      parts.push(`body=unreadable(${e instanceof Error ? e.message : String(e)})`);
     }
   }
   await diag(parts.join(" "));
@@ -279,8 +306,10 @@ async function diagJavdb(url: string, hadCookieHeader: boolean, res: Response | 
 
 /** Electron 主进程的 fetch: 跟随系统代理(Clash 开了系统代理/TUN 就直接生效)。 */
 async function browserFetch(url: string, init: FetchInit): Promise<Response> {
+  const rawCookie = init.headers?.cookie ?? init.headers?.Cookie;
   const headers = await syncCookieHeader(url, init.headers);
-  const hadCookieHeader = init.headers?.cookie !== undefined || init.headers?.Cookie !== undefined;
+  const hadCookieHeader = rawCookie !== undefined;
+  await diagJavdbPre(url, rawCookie);
   try {
     const res = await net.fetch(url, {
       headers,
