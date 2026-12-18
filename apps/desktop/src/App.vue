@@ -270,6 +270,8 @@ const seasonGroups = computed(() => {
 });
 /** 首次读库还没回来 —— 和"库里确实空"是两件事, 不能混成一个空状态。 */
 const firstLoad = ref(true);
+/** 条目滚动容器 (.list): 刷新后要把滚动位置放回去, 见 refreshItems 里的说明。 */
+const itemsList = ref<HTMLElement | null>(null);
 /**
  * 正在跑的那一行任务(库里 status = running)。
  *
@@ -1700,10 +1702,15 @@ async function revealDir(dir: string): Promise<void> {
   await reveal(dir);
 }
 
-async function refreshItems(): Promise<void> {
+async function refreshItems(options: { resetScroll?: boolean } = {}): Promise<void> {
   // 每次请求带一个序号: 刮削时进度会频繁触发刷新, 早发出的请求可能晚回来,
   // 用旧数据覆盖新数据 (页码突然只剩一页就是这么来的)。
   const seq = ++refreshSeq;
+  const container = itemsList.value;
+  // 换了结果集 (筛选条件一变, 行的 key 全换) 时浏览器会把 scrollTop 夹回 0 ——
+  // 表现是「在抽屉里点了个条件 / 关掉抽屉, 列表跳回最上面」. 位置在刷新前记下来,
+  // 渲染完再放回去. 真正该回顶部的只有: 翻页 / 换搜索词 / 清空全部筛选.
+  const keepTop = options.resetScroll ? 0 : (container?.scrollTop ?? 0);
   listInFlight.value++;
   try {
     const result = await window.kura.items({
@@ -1737,10 +1744,12 @@ async function refreshItems(): Promise<void> {
     if (page.value > pageCount.value - 1) {
       page.value = pageCount.value - 1;
       pageInput.value = String(page.value + 1);
-      if (items.value.length === 0) void refreshItems();
+      if (items.value.length === 0) void refreshItems(options);
       return;
     }
     pageInput.value = String(page.value + 1);
+    await nextTick();
+    if (container && itemsList.value === container) container.scrollTop = keepTop;
   } finally {
     // 抛错也必须减回去, 否则翻页按钮永久禁用 —— 比卡顿更糟
     listInFlight.value--;
@@ -1878,7 +1887,7 @@ async function applySearch(): Promise<void> {
   else delete filters.value.q;
   page.value = 0;
   clearPicked();
-  await refreshItems();
+  await refreshItems({ resetScroll: true });
 }
 
 async function clearFilters(): Promise<void> {
@@ -1891,7 +1900,7 @@ async function clearFilters(): Promise<void> {
   searchDraft.value = "";
   page.value = 0;
   clearPicked();
-  await refreshItems();
+  await refreshItems({ resetScroll: true });
 }
 
 /**
@@ -1950,7 +1959,7 @@ async function goPage(next: number): Promise<void> {
   if (listBusy.value) return;
   page.value = Math.min(Math.max(next, 0), pageCount.value - 1);
   pageInput.value = String(page.value + 1);
-  await refreshItems();
+  await refreshItems({ resetScroll: true });
 }
 
 /**
@@ -3279,7 +3288,7 @@ async function testDmm(): Promise<void> {
           </div>
 
           <div class="split">
-            <div class="list">
+            <div ref="itemsList" class="list">
               <!--
                 海报墙。图来自 coverUrl (kura-res:// 自己下载的 / kura-file:// 库里现成的),
                 两者都没有时才画占位 —— 占位不是「坏了」, 是「还没图」。
