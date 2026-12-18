@@ -57,11 +57,19 @@ export interface SourceConfig {
   javdbCookie?: string;
 }
 
+/**
+ * JavDB 的请求间隔 (毫秒)。全局是 1.2s, 但 JavDB 对密度更敏感:
+ * 批量刮削时 (并发 3) 会开始回登录页, 单条探针却好好的 —— 实测就是这么个形状。
+ * 给它自己一个更慢的节流, 不动别的站。
+ */
+const JAVDB_MIN_INTERVAL_MS = 2_500;
+
 export function createSources(http: HttpClient, config: SourceConfig): Source[] {
+  const javdbHttp = typeof http.withThrottle === "function" ? http.withThrottle(JAVDB_MIN_INTERVAL_MS) : http;
   return [
     createDmmSource(http, config.dmm),
     createJavbusSource(http),
-    createJavdbSource(http, { cookie: config.javdbCookie }),
+    createJavdbSource(javdbHttp, { cookie: config.javdbCookie }),
     createJav321Source(http),
     fixtureSource,
   ];

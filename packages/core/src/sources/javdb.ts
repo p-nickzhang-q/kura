@@ -25,11 +25,29 @@ export interface JavdbOptions {
    * 不带它时详情页是 200 的登录页, 报"需要登录"而不是"没有这条"。
    */
   cookie?: string;
+  /**
+   * 配了 cookie 却拿到登录页时, 等多久再试一次 (毫秒)。默认 4s。
+   *
+   * 单条探针能过、批量时被退回登录页 = 请求太快, 站点把它当异常会话处理 ——
+   * 这种情况等一会儿就好, 不该立刻宣布"cookie 失效"。
+   */
+  loginRetryDelayMs?: number;
 }
+
+/** 默认退避时长。测试里传 0 就不用真等。 */
+const LOGIN_RETRY_DELAY_MS = 4_000;
 
 export function createJavdbSource(http: HttpClient, options: JavdbOptions = {}): Source {
   const cookie = options.cookie?.trim();
   const headers: Record<string, string> = cookie ? { ...SITE_HEADERS, cookie } : SITE_HEADERS;
+  const retryDelay = options.loginRetryDelayMs ?? LOGIN_RETRY_DELAY_MS;
+
+  const once = async (key: { value: string }, signal?: AbortSignal) => {
+    const url = await findDetailUrl(http, key.value, headers, Boolean(cookie), signal);
+    if (!url) return null;
+    const html = await http.getText(url, { headers, signal });
+    return parseDetail(html, url, Boolean(cookie));
+  };
 
   return {
     id: "javdb",
@@ -40,12 +58,40 @@ export function createJavdbSource(http: HttpClient, options: JavdbOptions = {}):
     providesPlot: false,
     requirements: () => [],
     async fetch(key, ctx) {
-      const url = await findDetailUrl(http, key.value, headers, Boolean(cookie), ctx.signal);
-      if (!url) return null;
-      const html = await http.getText(url, { headers, signal: ctx.signal });
-      return parseDetail(html, url, Boolean(cookie));
+      try {
+        return await once(key, ctx.signal);
+      } catch (err) {
+        // 只有"带了 cookie 却被退回登录页"才退避重试 —— 没配 cookie 是没得救,
+        // 其它错误 (网络/地区封锁) 也不该在这里重来一遍。
+        const sessionRejected =
+          Boolean(cookie) && err instanceof AppError && err.exitCode === EXIT.NEEDS_INPUT && /登录态已失效/.test(err.message);
+        if (!sessionRejected) throw err;
+        await wait(retryDelay, ctx.signal);
+        return await once(key, ctx.signal);
+      }
     },
   } as Source;
+}
+
+/** 可被取消的等待: 用户点了取消不该还挂在那儿等 4 秒。 */
+function wait(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new AppError("已取消", EXIT.RETRYABLE));
+    };
+    if (signal?.aborted) {
+      clearTimeout(timer);
+      reject(new AppError("已取消", EXIT.RETRYABLE));
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**

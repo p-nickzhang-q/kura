@@ -106,6 +106,72 @@ describe("带 cookie 的请求", () => {
   });
 });
 
+describe("带了 cookie 却被退回登录页: 退避重试一次", () => {
+  const LOGIN = `<html><head><title> 登入 | JavDB 成人影片數據庫 </title></head><body></body></html>`;
+  const SEARCH_OK = '<a class="box" href="/v/abc"><div class="video-title"><strong>FC2-1122370</strong></div></a>';
+  const DETAIL_OK =
+    '<h2 class="title is-4"><strong class="current-title">标题</strong></h2><a class="button copy-to-clipboard" data-clipboard-text="FC2-PPV-1122370"></a>';
+
+  test("第一次是登录页, 等一会儿再试就成了", async () => {
+    let searchCalls = 0;
+    const http = new HttpClient({
+      minIntervalMs: 0,
+      fetchImpl: async (url) => {
+        if (new URL(url).pathname === "/search") {
+          searchCalls++;
+          return new Response(searchCalls === 1 ? LOGIN : SEARCH_OK, { status: 200 });
+        }
+        return new Response(DETAIL_OK, { status: 200 });
+      },
+    });
+    const source = createJavdbSource(http, { cookie: "_jdb_session=abc", loginRetryDelayMs: 0 });
+    const fields = await source.fetch(
+      { value: "FC2-PPV-1122370", number: "FC2-PPV-1122370", contentType: "fc2" },
+      { fixturesDir: null },
+    );
+    expect(fields?.title).toBe("标题");
+    expect(searchCalls).toBe(2);
+  });
+
+  test("两次都是登录页才报「登录态已失效」", async () => {
+    let searchCalls = 0;
+    const http = new HttpClient({
+      minIntervalMs: 0,
+      fetchImpl: async () => {
+        searchCalls++;
+        return new Response(LOGIN, { status: 200 });
+      },
+    });
+    const source = createJavdbSource(http, { cookie: "_jdb_session=abc", loginRetryDelayMs: 0 });
+    let error: AppError | null = null;
+    try {
+      await source.fetch({ value: "FC2-PPV-1122370", number: "FC2-PPV-1122370", contentType: "fc2" }, { fixturesDir: null });
+    } catch (err) {
+      error = err as AppError;
+    }
+    expect(searchCalls).toBe(2);
+    expect(error).toBeInstanceOf(AppError);
+    expect(error!.exitCode).toBe(EXIT.NEEDS_INPUT);
+    expect(error!.message).toContain("登录态已失效");
+  });
+
+  test("没配 cookie 时登录页立刻报错, 不做退避重试 (没得救)", async () => {
+    let calls = 0;
+    const http = new HttpClient({
+      minIntervalMs: 0,
+      fetchImpl: async () => {
+        calls++;
+        return new Response(LOGIN, { status: 200 });
+      },
+    });
+    const source = createJavdbSource(http, { loginRetryDelayMs: 0 });
+    await source
+      .fetch({ value: "FC2-PPV-1122370", number: "FC2-PPV-1122370", contentType: "fc2" }, { fixturesDir: null })
+      .catch(() => null);
+    expect(calls).toBe(1);
+  });
+});
+
 describe("需要登录不计失败次数", () => {
   const loginSource = (): Source => ({
     id: "javdb",
