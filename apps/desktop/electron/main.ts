@@ -1,7 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, net, protocol, session, shell } from "electron";
 import { appendFileSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
-import { mkdir, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -227,15 +227,73 @@ async function syncCookieHeader(url: string, headers: Record<string, string>): P
   return next;
 }
 
+/**
+ * JavDB 请求诊断日志 (`logs/http-diag.log`), 只在排查"界面拿不到字段但 CLI 能"时看。
+ * 记录的是**形状**不是秘密: cookie 只记名字与长度, 不记值。
+ */
+const JAVDB_HOST = /(^|\.)javdb\.com$/i;
+
+function isJavdb(url: string): boolean {
+  try {
+    return JAVDB_HOST.test(new URL(url).host);
+  } catch {
+    return false;
+  }
+}
+
+async function diag(line: string): Promise<void> {
+  try {
+    if (!runtime) return;
+    await mkdir(runtime.paths.logDir, { recursive: true });
+    await appendFile(join(runtime.paths.logDir, "http-diag.log"), `${new Date().toISOString()} ${line}\n`, "utf8");
+  } catch {
+    // 诊断日志失败不该影响请求
+  }
+}
+
+async function diagJavdb(url: string, hadCookieHeader: boolean, res: Response | null, err?: unknown): Promise<void> {
+  if (!isJavdb(url)) return;
+  const parts: string[] = [`req=${url}`, `hadCookieHeader=${hadCookieHeader}`];
+  try {
+    const jar = await session.defaultSession.cookies.get({ url: `https://${new URL(url).host}/` });
+    parts.push(
+      `jar=[${jar.map((c) => `${c.name}(len=${c.value.length},secure=${c.secure},sameSite=${c.sameSite},path=${c.path},domain=${c.domain})`).join(" ")}]`,
+    );
+  } catch (e) {
+    parts.push(`jarError=${String(e)}`);
+  }
+  if (err) {
+    parts.push(`error=${err instanceof Error ? err.message : String(err)}`);
+  } else if (res) {
+    parts.push(`status=${res.status}`, `final=${res.url}`, `redirected=${res.redirected}`);
+    try {
+      const text = await res.clone().text();
+      const title = /<title>([^<]*)<\/title>/i.exec(text)?.[1]?.trim() ?? "";
+      parts.push(`len=${text.length}`, `title=${JSON.stringify(title.slice(0, 40))}`);
+    } catch {
+      parts.push("body=unreadable");
+    }
+  }
+  await diag(parts.join(" "));
+}
+
 /** Electron 主进程的 fetch: 跟随系统代理(Clash 开了系统代理/TUN 就直接生效)。 */
 async function browserFetch(url: string, init: FetchInit): Promise<Response> {
   const headers = await syncCookieHeader(url, init.headers);
-  return net.fetch(url, {
-    headers,
-    signal: init.signal,
-    method: init.method,
-    body: init.body,
-  } as RequestInit);
+  const hadCookieHeader = init.headers?.cookie !== undefined || init.headers?.Cookie !== undefined;
+  try {
+    const res = await net.fetch(url, {
+      headers,
+      signal: init.signal,
+      method: init.method,
+      body: init.body,
+    } as RequestInit);
+    void diagJavdb(url, hadCookieHeader, res);
+    return res;
+  } catch (err) {
+    void diagJavdb(url, hadCookieHeader, null, err);
+    throw err;
+  }
 }
 
 /**
