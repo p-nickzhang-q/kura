@@ -181,10 +181,57 @@ function sourceRegistry() {
   return defaultSources({ http: createHttp(), dmm: resolveDmmEnv(fresh), javdbCookie: resolveJavdbCookie(fresh) });
 }
 
+/**
+ * 手工 `Cookie` 头 → Chromium 的 cookie 仓。
+ *
+ * 为什么必须这么绕: **Chromium 的 fetch 在 302 之后会把手工设置的 Cookie 头丢掉**
+ * (实测: net.fetch 立刻验证, 跳转后服务端收不到)。而 JavDB 的详情页会 302 到
+ * `/login?redirect_to=…`, 已登录时再跳回来 —— 一跳就把 cookie 丢了, 于是每个无码/素人
+ * 条目都拿到登录页, 报「登录态失效」。CLI 用的是 Bun 的 fetch, 它保留 cookie, 所以同一条
+ * 命令行能刮到。
+ *
+ * 放进 session 的 cookie 仓之后, 每一跳由 Chromium 自己带上。
+ */
+const sessionCookieNames = new Map<string, string[]>();
+
+async function syncCookieHeader(url: string, headers: Record<string, string>): Promise<Record<string, string>> {
+  const next: Record<string, string> = { ...(headers ?? {}) };
+  const raw = next.cookie ?? next.Cookie;
+  delete next.cookie;
+  delete next.Cookie;
+
+  let origin = "";
+  try {
+    origin = `${new URL(url).origin}/`;
+  } catch {
+    return next;
+  }
+  const names = sessionCookieNames.get(origin);
+  if (raw) {
+    const set: string[] = [];
+    for (const pair of String(raw).split(";")) {
+      const index = pair.indexOf("=");
+      if (index <= 0) continue;
+      const name = pair.slice(0, index).trim();
+      const value = pair.slice(index + 1).trim();
+      if (!name) continue;
+      await session.defaultSession.cookies.set({ url: origin, name, value, path: "/" }).catch(() => undefined);
+      set.push(name);
+    }
+    sessionCookieNames.set(origin, set);
+  } else if (names) {
+    // 这一路已经不带 cookie 了 (比如用户从配置里删了 JavDB cookie) → 把上次注入的清掉, 免得残留
+    for (const name of names) await session.defaultSession.cookies.remove(origin, name).catch(() => undefined);
+    sessionCookieNames.delete(origin);
+  }
+  return next;
+}
+
 /** Electron 主进程的 fetch: 跟随系统代理(Clash 开了系统代理/TUN 就直接生效)。 */
-function browserFetch(url: string, init: FetchInit): Promise<Response> {
+async function browserFetch(url: string, init: FetchInit): Promise<Response> {
+  const headers = await syncCookieHeader(url, init.headers);
   return net.fetch(url, {
-    headers: init.headers,
+    headers,
     signal: init.signal,
     method: init.method,
     body: init.body,
