@@ -194,6 +194,15 @@ const filterDrawer = ref(false);
 const facets = ref<KuraFacets | null>(null);
 const tagQuery = ref("");
 const actorQuery = ref("");
+/**
+ * 抽屉自己的滚动位置: 标签/演员候选值动辄几百个, 每次关掉再开就跳回顶部很难受。
+ * 抽屉是 v-if 渲染的, 元素一销毁 scrollTop 就没了 —— 关之前记在 JS 里, 开完再放回去。
+ */
+const drawerBody = ref<HTMLElement | null>(null);
+let drawerScrollTop = 0;
+function rememberDrawerScroll(event: Event): void {
+  drawerScrollTop = (event.target as HTMLElement).scrollTop;
+}
 /** 抽屉里那几组"单选、直接对应 items 某一列"的维度。标签/演员单独写(多选 + 搜索框)。 */
 const FACET_GROUPS = [
   { key: "studios", label: "片商", filter: "studio" },
@@ -1865,10 +1874,16 @@ async function toggleFacet(target: typeof tagFilters, value: string): Promise<vo
 /** 开/关筛选抽屉。打开时顺手把候选值拉一遍 (库可能换了)。 */
 async function toggleFilterDrawer(next?: boolean): Promise<void> {
   filterDrawer.value = next ?? !filterDrawer.value;
-  if (!filterDrawer.value) return;
+  if (!filterDrawer.value) {
+    drawerScrollTop = drawerBody.value?.scrollTop ?? drawerScrollTop;
+    return;
+  }
   tagQuery.value = "";
   actorQuery.value = "";
   facets.value = await run("读取筛选项", () => window.kura.itemFacets({ libraryId: selectedId.value ?? undefined }));
+  // 等候选值渲染完再放回滚动位置 —— 内容还没挂上去时设 scrollTop 会被夹成 0
+  await nextTick();
+  if (drawerBody.value) drawerBody.value.scrollTop = drawerScrollTop;
 }
 
 /** 输入即搜, 但压到 300ms 一次 —— 边打字边查库会让列表一直闪。 */
@@ -3701,7 +3716,7 @@ async function testDmm(): Promise<void> {
               <h2>筛选</h2>
               <button type="button" class="icon-btn" aria-label="关闭筛选" @click="toggleFilterDrawer(false)">✕</button>
             </header>
-            <div class="drawer-body">
+            <div ref="drawerBody" class="drawer-body" @scroll="rememberDrawerScroll">
               <section class="drawer-group">
                 <div class="group-head"><h3>类型</h3><span class="hint">单选</span></div>
                 <div class="chips">
