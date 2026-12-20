@@ -124,6 +124,9 @@ import {
   normalizeScrapeConcurrency,
   loadSettings,
   resolveJavdbCookie,
+  generateLanToken,
+  startLanServer,
+  type LanServerInfo,
   type Library,
   type Runtime,
   type ScanEvent,
@@ -161,7 +164,13 @@ let settings: Settings = {
   scrapeConcurrency: 3,
   crackedKeywords: [...DEFAULT_CRACKED_KEYWORDS],
   javdbCookie: "",
+  lanPlay: false,
+  lanToken: "",
 };
+
+/** 手机局域网播放: 只在主进程里跑的只读 HTTP 服务 (ADR 0012)。 */
+let lanServer: LanServerInfo | null = null;
+let lanError: string | null = null;
 
 /**
  * 从磁盘重读配置并同步到两处内存 (本文件的 `settings` 与 `rt.settings`)。
@@ -176,6 +185,60 @@ function refreshSettings(): Settings {
   settings = disk;
   runtime.settings = disk;
   return disk;
+}
+
+function lanStatus() {
+  return {
+    enabled: settings.lanPlay === true,
+    running: Boolean(lanServer),
+    port: lanServer?.port ?? null,
+    urls: lanServer?.urls ?? [],
+    hasLanAddress: lanServer?.hasLanAddress ?? false,
+    error: lanError,
+  };
+}
+
+async function stopLanService(): Promise<void> {
+  const server = lanServer;
+  lanServer = null;
+  if (!server) return;
+  try {
+    await server.close();
+  } catch {
+    // 关闭失败也要把引用清掉, 不能让状态停在 running。
+  }
+}
+
+function stopLanServiceSync(): void {
+  const server = lanServer;
+  lanServer = null;
+  if (server) void server.close();
+}
+
+async function ensureLanToken(rt: Runtime): Promise<string> {
+  const fresh = refreshSettings();
+  if (fresh.lanToken) return fresh.lanToken;
+  const saved = saveSettings(rt.paths, { lanToken: generateLanToken() });
+  settings = saved;
+  rt.settings = saved;
+  return saved.lanToken;
+}
+
+async function startLanService(): Promise<ReturnType<typeof lanStatus>> {
+  const rt = mustRuntime();
+  if (lanServer) {
+    lanError = null;
+    return lanStatus();
+  }
+  try {
+    const token = await ensureLanToken(rt);
+    lanServer = await startLanServer(rt, { token });
+    lanError = null;
+  } catch (err) {
+    lanServer = null;
+    lanError = err instanceof Error ? err.message : String(err);
+  }
+  return lanStatus();
 }
 
 /** 按当前磁盘配置构造来源表 (j / dmm / 代理等)。 */
@@ -1901,6 +1964,26 @@ function registerIpc(): void {
     }),
   );
 
+  // 手机局域网播放: 开关状态/地址查询, 启动/停止都是独立 IPC (ADR 0012)。
+  handle("lanplay:status", () => lanStatus());
+  handle("lanplay:start", async () => {
+    const rt = mustRuntime();
+    const status = await startLanService();
+    const saved = saveSettings(rt.paths, { lanPlay: status.running });
+    settings = saved;
+    rt.settings = saved;
+    return status;
+  });
+  handle("lanplay:stop", async () => {
+    const rt = mustRuntime();
+    await stopLanService();
+    lanError = null;
+    const saved = saveSettings(rt.paths, { lanPlay: false });
+    settings = saved;
+    rt.settings = saved;
+    return lanStatus();
+  });
+
   handle("config:get", () => ({
     path: settingsPath(mustRuntime().paths),
     settings: maskSettings(refreshSettings()),
@@ -2133,8 +2216,17 @@ if (!app.requestSingleInstanceLock()) {
     await applyProxy();
     registerProtocols();
     registerIpc();
+    if (settings.lanPlay === true) {
+      // 先起服务再建窗口: 界面第一次查状态就是 running, 不会显示成"开关开了但没跑"。
+      const status = await startLanService();
+      if (!status.running) {
+        // 上次开着但这次端口全被占 / 网卡异常: 落成关闭, 界面能看到错误并可重试。
+        const saved = saveSettings(mustRuntime().paths, { lanPlay: false });
+        settings = saved;
+        mustRuntime().settings = saved;
+      }
+    }
     await createWindow();
-
   });
 
   // 渲染进程被杀(内存/GPU/自相残杀)时主进程还在, 界面却没了 —— 记下原因和退出码
@@ -2148,12 +2240,14 @@ if (!app.requestSingleInstanceLock()) {
 
   // 关窗即退出: 这是"只在打开软件时运行"的硬约束, macOS 也不驻留 Dock。
   app.on("window-all-closed", () => {
+    stopLanServiceSync();
     runtime?.close();
     runtime = null;
     app.quit();
   });
 
   app.on("before-quit", () => {
+    stopLanServiceSync();
     runtime?.close();
     runtime = null;
   });

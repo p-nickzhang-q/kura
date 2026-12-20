@@ -9,6 +9,24 @@ export { openRuntime, withRuntime } from "./runtime";
 export { reorderLibraries } from "./db/rows";
 export type { Runtime, RuntimeOptions } from "./runtime";
 export { resolvePaths } from "./paths";
+export {
+  DEFAULT_LAN_PORT,
+  LAN_PORT_ATTEMPTS,
+  authorizeLanRequest,
+  buildLanUrls,
+  classifyLanRoute,
+  contentTypeForPath,
+  generateLanToken,
+  isPathWithinRoot,
+  isValidLanToken,
+  localIPv4Addresses,
+  parseFileId,
+  parseRangeHeader,
+  resolveItemImagePath,
+  resolveRegisteredVideoPath,
+  startLanServer,
+} from "./lan";
+export type { LanImageKind, LanRoute, LanServerInfo, RangeParseResult } from "./lan";
 export { resolveLlm, resolveTmdbEnv, translateEnabled } from "./config";
 export { AUTO_PROXY, DEFAULT_SCRAPE_CONCURRENCY, EMPTY_SETTINGS, MAX_SCRAPE_CONCURRENCY, isDmmConfigured, loadSettings, maskSecret, maskSettings, normalizeCookie, normalizeScrapeConcurrency, proxyCandidates, resetProxyCache, resolveDmmEnv, resolveJavdbCookie, resolveProxy, resolveProxyUrl, saveSettings, settingsPath } from "./config";
 export type { ProbeOptions } from "./config";

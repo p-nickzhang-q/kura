@@ -656,6 +656,9 @@ const paletteIndex = ref(0);
 const paletteInput = ref<HTMLInputElement | null>(null);
 
 const config = ref<KuraConfig | null>(null);
+/** 手机局域网播放的状态 (ADR 0012): null = 还没查到。 */
+const lanPlay = ref<KuraLanPlayStatus | null>(null);
+const lanBusy = ref(false);
 const apiIdInput = ref("");
 const affiliateInput = ref("");
 const proxyInput = ref("");
@@ -772,16 +775,18 @@ async function refreshAll(): Promise<void> {
   };
 
   errors.value = [];
-  // 这四个互不依赖, 一起发。原来是一条一条 await: 切库要排队走完 7 个 IPC,
+  // 这几个互不依赖, 一起发。原来是一条一条 await: 切库要排队走完 7 个 IPC,
   // 每个几十毫秒, 累计起来就是"点了没反应"的那半秒。
-  const [nextInfo, nextConfig, nextLibraries, nextTasks] = await Promise.all([
+  const [nextInfo, nextConfig, nextLibraries, nextTasks, nextLanPlay] = await Promise.all([
     step("读取状态", () => window.kura.info()),
     step("读取配置", () => window.kura.configGet()),
     step("读取媒体库", () => window.kura.libraries()),
     step("读取任务", () => window.kura.tasks(20)),
+    step("读取手机播放状态", () => window.kura.lanPlayStatus()),
   ]);
   info.value = nextInfo ?? info.value;
   config.value = nextConfig ?? config.value;
+  lanPlay.value = nextLanPlay ?? lanPlay.value;
   translateOn.value = config.value?.settings.translate ?? false;
   saveImagesOn.value = config.value?.settings.saveImages !== false;
   suggestAliasesOn.value = config.value?.settings.suggestAliases !== false;
@@ -3343,6 +3348,39 @@ async function saveConfig(): Promise<void> {
   }
 }
 
+async function toggleLanPlay(event: Event): Promise<void> {
+  const enabled = (event.target as HTMLInputElement).checked;
+  lanBusy.value = true;
+  try {
+    const next = await run(enabled ? "开启手机播放" : "关闭手机播放", () =>
+      enabled ? window.kura.lanPlayStart() : window.kura.lanPlayStop(),
+    );
+    if (next) {
+      lanPlay.value = next;
+      if (next.error) {
+        error.value = `手机播放启动失败: ${next.error}`;
+        note.value = null;
+      } else {
+        note.value = enabled ? "手机播放已开启" : "手机播放已关闭";
+      }
+    } else {
+      // IPC 抛错时界面要回到真实状态, 不能留着一个勾不上的复选框。
+      lanPlay.value = (await window.kura.lanPlayStatus().catch(() => null)) ?? lanPlay.value;
+    }
+  } finally {
+    lanBusy.value = false;
+  }
+}
+
+async function copyLanUrl(url: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(url);
+    note.value = "访问地址已复制";
+  } catch {
+    note.value = "复制失败，请手动选中地址复制";
+  }
+}
+
 function openDataDir(): void {
   void window.kura.openDataDir();
 }
@@ -5178,6 +5216,39 @@ async function testDmm(): Promise<void> {
             <input v-model="saveImagesOn" type="checkbox" />
             刮削时下载图片
           </label>
+
+          <h2>手机播放（局域网）</h2>
+          <p class="muted">
+            可选功能，默认关闭。打开后电脑会在局域网内启动一个只读 HTTP 服务：手机连同一 Wi-Fi，
+            用浏览器打开下面的地址即可浏览影片、看封面、播放并拖动进度；
+            也可以复制视频直链丢给 VLC / MX Player。所有请求都要带随机 token，只读不改库，不转码；
+            关闭开关或退出 Kura 会立刻停掉服务。
+          </p>
+          <div class="row">
+            <label class="check">
+              <input
+                type="checkbox"
+                :checked="lanPlay?.running === true"
+                :disabled="busy || lanBusy"
+                @change="toggleLanPlay"
+              />
+              开启手机播放（局域网）
+            </label>
+            <span v-if="lanPlay?.running" class="muted">已监听端口 {{ lanPlay.port }}</span>
+            <span v-else class="muted">未开启</span>
+          </div>
+          <p v-if="lanPlay?.error" class="warn">启动失败：{{ lanPlay.error }}</p>
+          <template v-if="lanPlay?.running">
+            <p v-if="!lanPlay.hasLanAddress" class="warn">
+              没有检测到局域网 IPv4 地址（可能没连 Wi-Fi / 网线），下面的地址只能本机访问。
+            </p>
+            <ul v-if="lanPlay.urls.length" class="lan-urls">
+              <li v-for="url in lanPlay.urls" :key="url">
+                <code>{{ url }}</code>
+                <button type="button" class="link" @click="copyLanUrl(url)">复制</button>
+              </li>
+            </ul>
+          </template>
 
           <h2>代理</h2>
           <label class="field">
@@ -8557,6 +8628,30 @@ td.pick {
   color: var(--muted);
   font-size: var(--fs-label);
   font-family: ui-monospace, monospace;
+}
+
+.lan-urls {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+}
+
+.lan-urls li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+
+.lan-urls code {
+  flex: 1;
+  min-width: 0;
+  word-break: break-all;
+  color: var(--text);
+  font-family: ui-monospace, monospace;
+  font-size: var(--fs-label);
 }
 
 .events {

@@ -62,6 +62,16 @@ export interface Settings {
    * 字段一条都拿不到。公开页面 (有码详情、搜索) 不发也可以。
    */
   javdbCookie: string;
+  /**
+   * 手机局域网播放 (ADR 0012): 默认关。打开后主进程内嵌一个只读 HTTP 服务,
+   * 只监听局域网 + 每次请求校验随机 token, 不写库、不转码。
+   */
+  lanPlay: boolean;
+  /**
+   * 手机播放的访问 token。密码学随机生成后沿用 config.json (0600) 持久化;
+   * 任何日志 / CLI / 界面回显只给脱敏值 (完整链接只在设置页的访问地址里出现)。
+   */
+  lanToken: string;
 }
 
 /** 批量刮削并发: 默认值与允许区间。 */
@@ -86,6 +96,8 @@ export const EMPTY_SETTINGS: Settings = {
   scrapeConcurrency: DEFAULT_SCRAPE_CONCURRENCY,
   crackedKeywords: [...DEFAULT_CRACKED_KEYWORDS],
   javdbCookie: "",
+  lanPlay: false,
+  lanToken: "",
 };
 
 export function settingsPath(paths: Paths): string {
@@ -118,6 +130,9 @@ export function loadSettings(paths: Paths): Settings {
       crackedKeywords:
         raw.crackedKeywords === undefined ? [...DEFAULT_CRACKED_KEYWORDS] : normalizeCrackedKeywords(raw.crackedKeywords),
       javdbCookie: normalizeCookie(raw.javdbCookie),
+      // 老配置没有这两项: 默认关闭且没有 token (打开开关时才生成)。
+      lanPlay: raw.lanPlay === true,
+      lanToken: typeof raw.lanToken === "string" ? raw.lanToken.trim() : "",
     };
   } catch {
     // 坏配置不能挡住启动: 退回空设置, 让调用方按"未配置"处理。
@@ -138,6 +153,8 @@ export function saveSettings(
     scrapeConcurrency?: number;
     crackedKeywords?: string[];
     javdbCookie?: string;
+    lanPlay?: boolean;
+    lanToken?: string;
   },
 ): Settings {
   const current = loadSettings(paths);
@@ -163,6 +180,13 @@ export function saveSettings(
       : patch.javdbCookie !== undefined
         ? normalizeCookie(patch.javdbCookie)
         : current.javdbCookie,
+    lanPlay: patch.lanPlay !== undefined ? patch.lanPlay : Boolean(current.lanPlay),
+    // token 不是用户手填的密钥, 但同样不能被脱敏回显值覆盖。
+    lanToken: isMasked(patch.lanToken)
+      ? current.lanToken
+      : patch.lanToken !== undefined
+        ? patch.lanToken.trim()
+        : current.lanToken,
   };
 
   mkdirSync(paths.dataDir, { recursive: true });
@@ -266,6 +290,8 @@ export function maskSettings(settings: Settings): Settings {
     tmdbApiKey: maskSecret(settings.tmdbApiKey ?? ""),
     // 代理地址不含密钥, 原样展示便于排障。
     proxy: settings.proxy,
+    lanPlay: Boolean(settings.lanPlay),
+    lanToken: maskSecret(settings.lanToken ?? ""),
   };
 }
 

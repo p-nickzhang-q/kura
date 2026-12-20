@@ -123,6 +123,10 @@ contextBridge.exposeInMainWorld("kura", {
   organizeApply: (libraryId) => ipcRenderer.invoke("organize:apply", { libraryId }),
   configGet: () => ipcRenderer.invoke("config:get"),
   configSet: (patch) => ipcRenderer.invoke("config:set", patch),
+  // 手机局域网播放 (ADR 0012): 只读 HTTP 服务的状态 / 启动 / 停止
+  lanPlayStatus: () => ipcRenderer.invoke("lanplay:status"),
+  lanPlayStart: () => ipcRenderer.invoke("lanplay:start"),
+  lanPlayStop: () => ipcRenderer.invoke("lanplay:stop"),
   testDmm: (probe) => ipcRenderer.invoke("dmm:test", probe),
   testLlm: () => ipcRenderer.invoke("llm:test"),
   /** 返回取消订阅函数, 供组件卸载时调用。 */

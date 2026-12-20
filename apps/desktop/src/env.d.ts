@@ -294,6 +294,8 @@ interface KuraConfig {
     suggestAliases: boolean;
     proxy: string;
     tmdbApiKey: string;
+    lanPlay: boolean;
+    lanToken: string;
   };
   dmmConfigured: boolean;
   dmmFromEnv: boolean;
@@ -303,6 +305,16 @@ interface KuraConfig {
   crackedKeywordsDefault: string[];
   /** 环境变量 KURA_JAVDB_COOKIE 有值时优先于配置。 */
   javdbCookieFromEnv: boolean;
+}
+
+interface KuraLanPlayStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number | null;
+  /** 完整访问链接 (含 token), 只在设置页展示给用户。 */
+  urls: string[];
+  hasLanAddress: boolean;
+  error: string | null;
 }
 
 interface KuraTmdbTest {
@@ -667,6 +679,9 @@ interface KuraBridge {
   organizePreview(libraryId: number): Promise<KuraOrganizeReport>;
   organizeApply(libraryId: number): Promise<KuraOrganizeReport>;
   configGet(): Promise<KuraConfig>;
+  lanPlayStatus(): Promise<KuraLanPlayStatus>;
+  lanPlayStart(): Promise<KuraLanPlayStatus>;
+  lanPlayStop(): Promise<KuraLanPlayStatus>;
   configSet(patch: {
     apiId?: string;
     affiliateId?: string;
