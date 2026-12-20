@@ -85,7 +85,14 @@ const items = ref<KuraItem[]>([]);
  * 而条目列表只是结果。以前一进来是 3,883 行的列表, 却要自己去侧栏「更多操作」
  * 里找下一步该点哪个。
  */
-const tab = ref<"todo" | "items" | "unparsed" | "plan" | "tasks" | "settings">("todo");
+type BaseTab = "todo" | "items" | "unparsed" | "plan" | "tasks" | "settings";
+const DETAIL_TAB_PREFIX = "detail:";
+type DetailTabId = `${typeof DETAIL_TAB_PREFIX}${string}`;
+
+function detailTabId(key: string): DetailTabId {
+  return `${DETAIL_TAB_PREFIX}${key}`;
+}
+const tab = ref<BaseTab | DetailTabId>("todo");
 
 /**
  * 「未识别」「整理预览」不再是常驻 tab(它们是从待办进去的一次性页面), 但**进去过就要留着**。
@@ -113,6 +120,92 @@ function viewLabel(view: "unparsed" | "plan"): string {
   }
   return "整理预览";
 }
+
+/**
+ * 详情页开在 tab 条上，可以同时开多个（一个条目一个 tab）。
+ *
+ * 每个 tab 自己存一份详情状态（条目、季/集、锁定确认、刮削反馈…），切走再回来内容还在；
+ * 关闭 tab 时连同这份状态一起删掉。tab 顺序单独记 key 列表。
+ */
+interface DetailTabState {
+  /** tab 上的短标签（编号 · 短标题；过长由 CSS 截断）。 */
+  label: string;
+  item: KuraItem | null;
+  episodeView: { key: string; episodes: KuraEpisode[]; stats: KuraEpisodeStats } | null;
+  itemDirs: { dir: string; files: number; episodeFrom: number | null; episodeTo: number | null; season: number | null }[];
+  seasonDraft: Record<string, string | number>;
+  revealDirs: { dir: string; files: number }[] | null;
+  unbindConfirm: boolean;
+  scrapedNote: string;
+  rescraping: boolean;
+  /** 同一 tab 并发刷新时只让最后一次落地。 */
+  loadSeq: number;
+}
+const detailTabs = ref<string[]>([]);
+const detailStates = ref<Record<string, DetailTabState>>({});
+const activeDetailKey = computed<string | null>(() => {
+  const current = tab.value;
+  return current.startsWith(DETAIL_TAB_PREFIX) ? current.slice(DETAIL_TAB_PREFIX.length) : null;
+});
+const isDetailTab = computed(() => activeDetailKey.value !== null);
+const activeDetailState = computed<DetailTabState | null>(() => {
+  const key = activeDetailKey.value;
+  return key ? (detailStates.value[key] ?? null) : null;
+});
+/**
+ * 当前激活详情 tab 的视图字段（computed 转发到该 tab 自己的状态）。
+ *
+ * 模板和函数照旧读写 detail / episodeView / ……，切换 tab 只是换指向；
+ * 按 tab 分开存也避免切走后异步结果写花另一个 tab。
+ */
+const detail = computed<KuraItem | null>({
+  get: () => activeDetailState.value?.item ?? null,
+  set: (value) => {
+    const state = activeDetailState.value;
+    if (state) state.item = value;
+  },
+});
+const episodeView = computed<DetailTabState["episodeView"]>({
+  get: () => activeDetailState.value?.episodeView ?? null,
+  set: (value) => {
+    const state = activeDetailState.value;
+    if (state) state.episodeView = value;
+  },
+});
+const itemDirs = computed<DetailTabState["itemDirs"]>(() => activeDetailState.value?.itemDirs ?? []);
+const EMPTY_SEASON_DRAFT: Record<string, string | number> = {};
+const seasonDraft = computed<DetailTabState["seasonDraft"]>(() => activeDetailState.value?.seasonDraft ?? EMPTY_SEASON_DRAFT);
+const revealDirs = computed<DetailTabState["revealDirs"]>({
+  get: () => activeDetailState.value?.revealDirs ?? null,
+  set: (value) => {
+    const state = activeDetailState.value;
+    if (state) state.revealDirs = value;
+  },
+});
+/** 解绑要二次确认: 条目没文件指向时会被删掉, 刮削结果跟着没了, 没有撤销。 */
+const unbindConfirm = computed<boolean>({
+  get: () => activeDetailState.value?.unbindConfirm ?? false,
+  set: (value) => {
+    const state = activeDetailState.value;
+    if (state) state.unbindConfirm = value;
+  },
+});
+const scrapedNote = computed<string>({
+  get: () => activeDetailState.value?.scrapedNote ?? "",
+  set: (value) => {
+    const state = activeDetailState.value;
+    if (state) state.scrapedNote = value;
+  },
+});
+/** 「重新刮削」进行中 / 结果 —— 就显示在按钮那一行, 别指望人滚到页面顶部看。 */
+const rescraping = computed<boolean>({
+  get: () => activeDetailState.value?.rescraping ?? false,
+  set: (value) => {
+    const state = activeDetailState.value;
+    if (state) state.rescraping = value;
+  },
+});
+
 const busy = ref(false);
 /** 启动/刷新过程中的错误, 直接显示在界面顶部 —— 白屏最不该让人去猜。 */
 const errors = ref<string[]>([]);
@@ -121,11 +214,6 @@ const note = ref<string | null>(null);
 const plan = ref<KuraPlan | null>(null);
 /** 整理计划的人话提醒(认不出集号、没有缓存海报…)。 */
 const planWarnings = ref<string[]>([]);
-/** 「重新刮削」进行中 / 结果 —— 就显示在按钮那一行, 别指望人滚到页面顶部看。 */
-const rescraping = ref(false);
-/** 解绑要二次确认: 条目没文件指向时会被删掉, 刮削结果跟着没了, 没有撤销。 */
-const unbindConfirm = ref(false);
-const scrapedNote = ref("");
 const events = ref<KuraScanEvent[]>([]);
 const confirmApply = ref(false);
 
@@ -358,13 +446,54 @@ const onlyCracked = ref(false);
 /** 只看收藏。布尔而不是塞进 filters: 那张表是「字段 = 值」的字符串。 */
 const onlyFavorites = ref(false);
 const pageCount = computed(() => Math.max(1, Math.ceil(itemTotal.value / pageSize.value)));
-const detail = ref<KuraItem | null>(null);
 /**
- * 整页详情把列表 (v-if) 换掉了, `.list` 会重新挂载 —— scrollTop 不会自己回来。
- * 进详情前记一次, 回到列表后放回去; 其余状态 (viewMode/筛选/搜索/页码/多选) 都是 ref, 本来就还在。
+ * 切去详情 tab 会把条目列表 (v-if) 卸载, `.list` 重新挂载后 scrollTop 不会自己回来。
+ * 滚动时随手记下, 回到条目 tab 再放回去; 其余状态 (viewMode/筛选/搜索/页码/多选) 都是 ref, 本来就还在。
  */
 const listEl = ref<HTMLElement | null>(null);
 let listScrollTop = 0;
+function rememberListScroll(event?: Event): void {
+  const target = event?.target as HTMLElement | null | undefined;
+  const el = target ?? listEl.value;
+  if (el) listScrollTop = el.scrollTop;
+}
+
+const tabStripEl = ref<HTMLElement | null>(null);
+let tabStripWheelEl: HTMLElement | null = null;
+
+/**
+ * 让当前激活的 tab 滚进 tab 条可视区。
+ *
+ * 只改 tab 条自己的 scrollLeft（按左右边界补差），不调用页面级滚动 ——
+ * 避免专注在别处的页面或外层容器被带着纵向跳。
+ */
+function revealActiveTab(): void {
+  const strip = tabStripEl.value;
+  if (!strip) return;
+  const active = strip.querySelector<HTMLElement>("button.on");
+  if (!active) return;
+  // 详情/未识别 tab 是「标签 + ×」一组，整组滚进来才看得到关闭按钮
+  const target = active.closest<HTMLElement>(".tab-pair") ?? active;
+  const stripRect = strip.getBoundingClientRect();
+  const rect = target.getBoundingClientRect();
+  if (rect.left < stripRect.left) {
+    strip.scrollLeft -= stripRect.left - rect.left;
+  } else if (rect.right > stripRect.right) {
+    strip.scrollLeft += rect.right - stripRect.right;
+  }
+}
+
+/** tab 条上的竖向滚轮转成横向滚动；触控板/滚轮自带的 deltaX 保持原生，不做二次滚动。 */
+function onTabStripWheel(event: WheelEvent): void {
+  const strip = event.currentTarget as HTMLElement | null;
+  if (!strip) return;
+  if (event.deltaX !== 0 || event.deltaY === 0) return;
+  // 没有溢出时不必拦滚轮
+  if (strip.scrollWidth <= strip.clientWidth) return;
+  event.preventDefault();
+  const delta = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? event.deltaY * 16 : event.deltaY;
+  strip.scrollLeft += delta;
+}
 /** 详情页的「返回条目」: 进入时把焦点移过来, 键盘用户不至于还留在被换掉的列表里。 */
 const detailBackEl = ref<HTMLButtonElement | null>(null);
 /**
@@ -425,12 +554,11 @@ const localDialog = ref<{
   busy: boolean;
 } | null>(null);
 
-/** 已绑定条目的来源文件夹 (同一部剧可能来自多个目录)。 */
-const itemDirs = ref<{ dir: string; files: number; episodeFrom: number | null; episodeTo: number | null; season: number | null }[]>([]);
-/** 每行"改成第 N 季"的输入值。 */
-// 注意: `<input type="number">` 上的 v-model 会被 Vue 转成 number(looseToNumber),
-// 所以这里可能是 string, 也可能是 number —— 一律用 numberDraft() 读, 别直接 .trim()
-const seasonDraft = ref<Record<string, string | number>>({});
+/*
+ * 每行"改成第 N 季"的输入值在 DetailTabState.seasonDraft 里（按详情 tab 分开存）。
+ * 注意: `<input type="number">` 上的 v-model 会被 Vue 转成 number(looseToNumber),
+ * 所以它可能是 string, 也可能是 number —— 一律用 numberDraft() 读, 别直接 .trim()
+ */
 /** 待绑定目录的搜索建议 (dir → 建议)。批量找建议的结果, 不是决定。 */
 const suggestions = ref<Record<string, KuraBindingSuggestion>>({});
 /** 勾选要绑的建议 (dir 列表)。 */
@@ -460,8 +588,6 @@ let unsubscribeWindowState: (() => void) | null = null;
 
 /** 整理的进度: 搬文件 + 写 nfo + 复制图片, 三项加起来动辄上千。 */
 const organizeProgress = ref<{ index: number; total: number; key: string } | null>(null);
-/** 打开中的剧的集列表 (影视条目才有)。 */
-const episodeView = ref<{ key: string; episodes: KuraEpisode[]; stats: KuraEpisodeStats } | null>(null);
 const unparsedCount = ref(0);
 const unparsedPage = ref(0);
 const unparsedPageSize = 100;
@@ -562,6 +688,9 @@ let unsubscribeNfo: (() => void) | null = null;
 const selected = computed(() => libraries.value.find((library) => library.id === selectedId.value) ?? null);
 
 onMounted(async () => {
+  tabStripWheelEl = tabStripEl.value;
+  tabStripWheelEl?.addEventListener("wheel", onTabStripWheel, { passive: false });
+  window.addEventListener("pointerdown", onWindowPointerDown, true);
   // 渲染进程里的未捕获异常也显示出来 (以前只在 DevTools 里能看到)
   window.addEventListener("keydown", onKeydown);
   window.addEventListener("error", (event) => errors.value.push(`界面错误: ${event.message}`));
@@ -601,13 +730,20 @@ onMounted(async () => {
   await refreshAll();
 });
 
-// 切到「待办」时才去读磁盘算贵数字
-watch(tab, (value) => {
+// 切到「待办」时才去读磁盘算贵数字；切回条目 tab 时把列表滚动位置放回去；
+// 任何方式改 tab 都把激活 tab 滚进可视区（watch 不 immediate，初始加载不会动滚动位置）
+watch(tab, async (value) => {
   if (value === "todo") void refreshTodo();
+  await nextTick();
+  revealActiveTab();
+  if (value === "items" && listEl.value) listEl.value.scrollTop = listScrollTop;
 });
 
 onUnmounted(() => {
   stopTasksPolling();
+  tabStripWheelEl?.removeEventListener("wheel", onTabStripWheel);
+  tabStripWheelEl = null;
+  window.removeEventListener("pointerdown", onWindowPointerDown, true);
   window.removeEventListener("keydown", onKeydown);
   unsubscribeBind?.();
   unsubscribeOrganize?.();
@@ -675,7 +811,16 @@ async function refreshAll(): Promise<void> {
   dimension.value = (exact ?? byFirstPlaceholder)?.id ?? "";
   // 选中项**不**按当前页裁剪: 用户在第 1 页全选, 翻到第 2 页接着选, 第 1 页那批必须还在
   // ——以前这里减一次, 于是"跨页全选"永远是空的。换库/换筛选才会清 (见 clearPicked)。
-  if (detail.value) detail.value = await window.kura.item(detail.value.key);
+  // 详情 tab 还开着时把当前激活那条重新读一遍; 其它详情 tab 切回来时还会再刷新
+  const activeKey = activeDetailKey.value;
+  if (activeKey) {
+    const fresh = await window.kura.item(activeKey).catch(() => null);
+    const state = detailStates.value[activeKey];
+    if (state && fresh) {
+      state.item = fresh;
+      state.label = detailTabTitleFromItem(fresh);
+    }
+  }
 }
 
 /**
@@ -980,6 +1125,11 @@ function onKeydown(event: KeyboardEvent): void {
     return;
   }
   if (event.key === "Escape") {
+    if (tabMenu.value) {
+      closeTabMenu();
+      event.preventDefault();
+      return;
+    }
     moreOpen.value = false;
     if (paletteOpen.value) {
       paletteOpen.value = false;
@@ -987,9 +1137,9 @@ function onKeydown(event: KeyboardEvent): void {
     }
     // 大图 / 绑定 / 手动加入 / NFO 弹层自己处理 Esc: 不能顺手把整页详情也关了
     if (zoom.value || bindDialog.value || localDialog.value || nfoDialog.value?.open) return;
-    if (tab.value === "items" && detail.value) {
+    if (isDetailTab.value) {
       event.preventDefault();
-      closeDetail();
+      backToItems();
       return;
     }
   }
@@ -1210,18 +1360,27 @@ function episodeLabel(episode: number): string {
   return `E${String(episode).padStart(2, "0")}`;
 }
 
-/** 打开详情时顺带读集列表 (只有影视条目有)。 */
-async function loadEpisodes(key: string, domain: string | undefined): Promise<void> {
-  episodeView.value = null;
-  itemDirs.value = [];
-  if (!domain || domain === "av") return;
+/** 打开/刷新详情时顺带读集列表 (只有影视条目有)。结果写回该 key 自己的详情状态。 */
+async function loadEpisodes(key: string, domain: string | undefined, seq?: number): Promise<void> {
+  const state = detailStates.value[key];
+  if (!state) return;
+  if (seq !== undefined && state.loadSeq !== seq) return;
+  if (!domain || domain === "av") {
+    state.episodeView = null;
+    state.itemDirs = [];
+    return;
+  }
   try {
-    episodeView.value = await window.kura.itemEpisodes(key);
+    const view = await window.kura.itemEpisodes(key);
     // 同一部剧可能来自多个目录(仁医 / 仁医2), 各自可能是不同季
     const dirs = await window.kura.itemDirs(key).catch(() => ({ dirs: [] }));
-    itemDirs.value = dirs.dirs.filter((dir) => dir.files > 1 || dir.season !== null);
+    const current = detailStates.value[key];
+    if (current !== state || (seq !== undefined && current.loadSeq !== seq)) return;
+    current.episodeView = view;
+    current.itemDirs = dirs.dirs.filter((dir) => dir.files > 1 || dir.season !== null);
   } catch {
-    episodeView.value = null;
+    const current = detailStates.value[key];
+    if (current === state && (seq === undefined || current.loadSeq === seq)) current.episodeView = null;
   }
 }
 
@@ -1232,13 +1391,15 @@ async function loadEpisodes(key: string, domain: string | undefined): Promise<vo
  * 全落在第 1 季, 于是集号与声明的第 1 季对不上。
  */
 async function spreadSeasons(): Promise<void> {
-  if (!detail.value) return;
+  const key = activeDetailKey.value;
+  const domain = activeDetailState.value?.item?.domain;
+  if (!key || !domain) return;
   try {
-    const result = await window.kura.spreadSeasons(detail.value.key);
+    const result = await window.kura.spreadSeasons(key);
     note.value = `已按播出顺序摊到各季: ${result.mapped} 个文件 (${result.from} → ${result.to})${
       result.unmapped > 0 ? ` · ${result.unmapped} 个文件超出声明的 ${result.declared} 集` : ""
     }`;
-    await loadEpisodes(detail.value.key, detail.value.domain);
+    await loadEpisodes(key, domain);
   } catch (err) {
     errors.value.push(`摊到各季: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -1246,17 +1407,20 @@ async function spreadSeasons(): Promise<void> {
 
 /** 把某个来源目录整体改成第 N 季。 */
 async function applyDirSeason(dir: string): Promise<void> {
-  if (selectedId.value === null || !detail.value) return;
-  const season = Number(numberDraft(seasonDraft.value[dir]));
+  const key = activeDetailKey.value;
+  const state = activeDetailState.value;
+  const domain = state?.item?.domain;
+  if (selectedId.value === null || !key || !state || !domain) return;
+  const season = Number(numberDraft(state.seasonDraft[dir]));
   if (!Number.isInteger(season) || season < 0) {
     errors.value.push("季号要填非负整数");
     return;
   }
   try {
-    const result = await window.kura.setDirSeason(selectedId.value, dir, season, detail.value.key);
+    const result = await window.kura.setDirSeason(selectedId.value, dir, season, key);
     note.value = `「${dir.split(/[\\/]/).pop()}」已改为第 ${result.season} 季: ${result.files} 个文件`;
-    seasonDraft.value[dir] = "";
-    await loadEpisodes(detail.value.key, detail.value.domain);
+    state.seasonDraft[dir] = "";
+    await loadEpisodes(key, domain);
     await refreshTasks().catch(() => undefined);
   } catch (err) {
     errors.value.push(`改季: ${err instanceof Error ? err.message : String(err)}`);
@@ -1358,17 +1522,18 @@ async function bindPicked(): Promise<void> {
 
 /** 已绑定的影视条目: 换一个 TMDB 身份。 */
 function openRebindDialog(): void {
-  if (!detail.value || detail.value.domain === "av") return;
+  const item = activeDetailState.value?.item;
+  if (!item || item.domain === "av") return;
   bindDialog.value = {
     dir: null,
-    kind: detail.value.domain === "tv" ? "tv" : "movie",
+    kind: item.domain === "tv" ? "tv" : "movie",
     // 预填当前标题, 名字不对就自己改 —— 大多数改绑都是"搜错了一部同名的"
-    query: detail.value.title ?? "",
+    query: item.title ?? "",
     hits: [],
     busy: false,
     mode: "rebind",
-    rebindKey: detail.value.key,
-    label: `${detail.value.title ?? detail.value.key}`,
+    rebindKey: item.key,
+    label: `${item.title ?? item.key}`,
     season: "",
   };
 }
@@ -1463,16 +1628,19 @@ async function relocateLibrary(): Promise<void> {
  * 只做电影 —— 剧集合并要重排季集, 那边有自己的坑, 不做。
  */
 async function mergeCurrent(): Promise<void> {
-  if (!detail.value) return;
-  const from = detail.value.key;
+  const item = activeDetailState.value?.item;
+  if (!item) return;
+  const from = item.key;
   const into = window.prompt(
-    `把「${detail.value.title ?? from}」并到哪个条目?\n\n填目标身份, 比如 tmdb:movie:422153`,
+    `把「${item.title ?? from}」并到哪个条目?\n\n填目标身份, 比如 tmdb:movie:422153`,
     from.startsWith("local:") ? "" : "",
   );
   if (!into || !into.trim()) return;
   try {
     const result = await window.kura.mergeItem(from, into.trim());
-    detail.value = null;
+    // 被合并的条目已经删了: 把它的详情 tab 连同状态一起关掉, 别留死 tab
+    closeDetailTab(from);
+    if (detailStates.value[result.into]) void refreshDetailTab(result.into);
     await refreshAll();
     note.value = `已合并: ${result.moved} 个文件并到 ${result.into}，原条目已删除。跑一次整理就能把这块碟和正片放到一起`;
   } catch (err) {
@@ -1487,13 +1655,13 @@ async function mergeCurrent(): Promise<void> {
  * 四部片时解绑一部会把四部一起退回未识别 (见 tasks/bind.ts 的注释)。
  */
 async function unbindCurrent(): Promise<void> {
-  if (!detail.value || detail.value.domain === "av") return;
-  const key = detail.value.key;
+  const state = activeDetailState.value;
+  const item = state?.item;
+  if (!state || !item || item.domain === "av") return;
+  const key = item.key;
   try {
     const result = await window.kura.unbindItem(key);
-    detail.value = null;
-    episodeView.value = null;
-    unbindConfirm.value = false;
+    closeDetailTab(key);
     await refreshAll();
     note.value = `已解绑 ${key}: ${result.unbound} 个文件退回未识别，可以在「未识别」页重新绑`;
   } catch (err) {
@@ -1579,14 +1747,18 @@ async function bindDir(hit: KuraTmdbHit): Promise<void> {
 
   // 改绑: 不新建条目, 把旧条目的文件转到新身份
   if (dialog.mode === "rebind" && dialog.rebindKey) {
+    const oldKey = dialog.rebindKey;
     dialog.busy = true;
     try {
-      const result = await window.kura.rebindItem(dialog.rebindKey, hit.key);
+      const result = await window.kura.rebindItem(oldKey, hit.key);
       bindDialog.value = null;
-      // 先把详情指到新身份再刷新: refreshAll 会用旧 key 去查, 查不到就把面板关了
-      detail.value = await window.kura.item(hit.key).catch(() => null);
+      const newKey = result.to || hit.key;
+      const fresh = await window.kura.item(newKey).catch(() => null);
+      // 旧身份已经不存在: 详情 tab 从旧 key 换成新 key（位置不跳）; 拿不到新条目就关掉, 别留死 tab
+      if (fresh) replaceDetailTab(oldKey, newKey, fresh);
+      else closeDetailTab(oldKey);
       await refreshAll();
-      await loadEpisodes(hit.key, detail.value?.domain ?? dialog.kind);
+      if (fresh) await loadEpisodes(newKey, fresh.domain ?? dialog.kind);
       note.value = `已改绑到「${hit.title}」: ${result.moved} 个文件${
         result.scraped ? ` · 声明 ${result.scraped.declared} 集 · 缺 ${result.scraped.missing} 集` : ""
       }`;
@@ -1654,24 +1826,31 @@ async function cleanupDirs(): Promise<void> {
 }
 
 async function rescrapeShow(): Promise<void> {
-  if (!detail.value || detail.value.domain === "av") return;
-  const key = detail.value.key;
+  const key = activeDetailKey.value;
+  const state = activeDetailState.value;
+  const domain = state?.item?.domain;
+  if (!key || !state || !domain || domain === "av") return;
   // 反馈就放在按钮旁边: 顶部那条 note 在长页面里看不见, 人会以为"点了没反应"
-  rescraping.value = true;
-  scrapedNote.value = "";
+  state.rescraping = true;
+  state.scrapedNote = "";
   try {
     const report = await window.kura.scrapeShow(key);
-    scrapedNote.value = report.ok
+    const current = detailStates.value[key];
+    if (!current) return;
+    current.scrapedNote = report.ok
       ? `已刮削 ${report.fields.length} 个字段 · ${report.declared} 集（盘上 ${report.bound}，缺 ${report.missing}）`
       : `刮削失败: ${report.error ?? "未知原因"}`;
-    note.value = scrapedNote.value;
+    note.value = current.scrapedNote;
     await refreshAll();
-    await loadEpisodes(key, detail.value.domain);
+    await loadEpisodes(key, detailStates.value[key]?.item?.domain ?? domain);
   } catch (err) {
-    scrapedNote.value = `刮削失败: ${err instanceof Error ? err.message : String(err)}`;
-    errors.value.push(scrapedNote.value);
+    const message = `刮削失败: ${err instanceof Error ? err.message : String(err)}`;
+    const current = detailStates.value[key];
+    if (current) current.scrapedNote = message;
+    errors.value.push(message);
   } finally {
-    rescraping.value = false;
+    const current = detailStates.value[key];
+    if (current) current.rescraping = false;
   }
 }
 
@@ -1699,8 +1878,7 @@ async function reveal(path: string): Promise<void> {
   note.value = `文件不在盘上了: ${name} —— 索引还是旧的, 扫一遍库会清掉这一行`;
 }
 
-/** 详情页"打开位置"的候选文件夹(一个条目可能横跨多个目录)。 */
-const revealDirs = ref<{ dir: string; files: number }[] | null>(null);
+/** 详情页"打开位置"的候选文件夹在 DetailTabState.revealDirs 里（按 tab 分开存）。 */
 
 /**
  * 详情里打开"这一部在磁盘上的位置"。
@@ -1709,8 +1887,9 @@ const revealDirs = ref<{ dir: string; files: number }[] | null>(null);
  * 用户点的可能是第二季的文件。多个目录时先弹出清单让人选。
  */
 async function revealItem(): Promise<void> {
-  const key = detail.value?.key;
-  if (!key) return;
+  const key = activeDetailKey.value;
+  const state = activeDetailState.value;
+  if (!key || !state) return;
   const files = await window.kura.itemFiles(key);
   if (files.length === 0) {
     note.value = `${key} 还没有登记到任何文件`;
@@ -1722,15 +1901,15 @@ async function revealItem(): Promise<void> {
     dirs.set(dir, (dirs.get(dir) ?? 0) + 1);
   }
   if (dirs.size === 1) {
-    revealDirs.value = null;
+    state.revealDirs = null;
     await reveal(files[0]!.path);
     return;
   }
-  revealDirs.value = [...dirs.entries()].map(([dir, count]) => ({ dir, files: count }));
+  state.revealDirs = [...dirs.entries()].map(([dir, count]) => ({ dir, files: count }));
 }
 
 async function revealDir(dir: string): Promise<void> {
-  revealDirs.value = null;
+  if (activeDetailState.value) activeDetailState.value.revealDirs = null;
   await reveal(dir);
 }
 
@@ -2065,6 +2244,7 @@ async function addLibrary(domain: "av" | "video" = "av"): Promise<void> {
   libMenu.value = false;
   const library = await run("添加媒体库", () => window.kura.addLibrary(domain));
   if (library) {
+    closeAllDetailTabs();
     await refreshAll();
     selectedId.value = library.id;
     note.value = `已添加 ${library.name}`;
@@ -2077,6 +2257,8 @@ async function removeLibrary(library: KuraLibrary): Promise<void> {
     const result = await window.kura.removeLibrary(library.id);
     removingId.value = null;
     if (selectedId.value === library.id) selectedId.value = null;
+    // 删库可能让打开的详情条目一起消失, 别留死 tab
+    closeAllDetailTabs();
     await refreshAll();
     note.value = `已删除库「${result.library.name}」: 索引里的 ${result.removedFiles} 个文件已移除, 磁盘上的文件一个都没动。${
       result.removedItems > 0 ? ` 顺带删掉 ${result.removedItems} 个已经没有文件指向的条目。` : ""
@@ -2190,14 +2372,15 @@ function selectLibrary(id: number | null): void {
   selectedId.value = id;
   page.value = 0;
   picked.value = [];
-  detail.value = null;
+  closeAllDetailTabs();
   void onScopeChange();
 }
 
 async function onScopeChange(): Promise<void> {
   page.value = 0;
   picked.value = [];
-  detail.value = null;
+  // 换库/换范围后旧详情 tab 指向的条目可能已经不在范围里了, 一并关掉
+  closeAllDetailTabs();
   await refreshItems();
   await refreshUnparsed();
   await refreshTodo();
@@ -2449,22 +2632,334 @@ async function retryTask(task: KuraTask, onlyFailed: boolean): Promise<void> {
   if (rerun) note.value = `已重跑 #${task.id} → 新任务 #${rerun.taskId} (${rerun.count} 条)`;
 }
 
-async function openDetail(item: KuraItem): Promise<void> {
-  // 从列表进详情: 记下滚动位置 + 收起筛选抽屉 (抽屉是 v-if 渲染的, 留在后面一回来就盖住列表)
-  if (listEl.value) listScrollTop = listEl.value.scrollTop;
-  if (filterDrawer.value) void toggleFilterDrawer(false);
-  const fresh = await run("读取条目", () => window.kura.item(item.key));
-  if (!fresh) return;
-  detail.value = fresh;
-  // 焦点落到「返回条目」: 整页换掉了原来的列表, 键盘焦点不能悬在一个已经不存在的元素上
-  await nextTick();
-  detailBackEl.value?.focus();
-  await loadEpisodes(item.key, item.domain);
+/** tab 上显示的短标签: 编号 (+ 短标题); 过长交给 CSS 截断。 */
+function detailTabTitleFromItem(item: KuraItem): string {
+  const number = item.number || item.key;
+  const title = displayTitle(item);
+  if (!title || title === number || title === "未刮削") return number;
+  return `${number} · ${title}`;
 }
 
-/** 退出整页详情, 回到条目列表。滚动位置由下面的 watch 在列表重新挂载后放回去。 */
-function closeDetail(): void {
-  detail.value = null;
+function detailTabTitle(key: string): string {
+  return detailStates.value[key]?.label ?? key;
+}
+
+function createDetailState(item: KuraItem): DetailTabState {
+  return {
+    label: detailTabTitleFromItem(item),
+    item,
+    episodeView: null,
+    itemDirs: [],
+    seasonDraft: {},
+    revealDirs: null,
+    unbindConfirm: false,
+    scrapedNote: "",
+    rescraping: false,
+    loadSeq: 0,
+  };
+}
+
+/** 拉一次这个详情 tab 的最新条目 + 集列表；切回来/pin 改类型后也靠它避免旧数据。 */
+async function refreshDetailTab(key: string): Promise<void> {
+  const state = detailStates.value[key];
+  if (!state) return;
+  const seq = ++state.loadSeq;
+  try {
+    const fresh = await window.kura.item(key);
+    const current = detailStates.value[key];
+    if (!current || current.loadSeq !== seq) return;
+    if (!fresh) {
+      // 条目已经不在库里（被合并/解绑/删库）: 别留一个死 tab
+      closeDetailTab(key);
+      return;
+    }
+    current.item = fresh;
+    current.label = detailTabTitleFromItem(fresh);
+    await loadEpisodes(key, fresh.domain, seq);
+  } catch (err) {
+    if (detailStates.value[key] === state && state.loadSeq === seq) {
+      error.value = `读取条目失败: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+}
+
+async function openDetail(item: KuraItem): Promise<void> {
+  // 从列表进详情: 记下滚动位置 + 收起筛选抽屉 (抽屉是 v-if 渲染的, 留在后面一回来就盖住列表)
+  rememberListScroll();
+  if (filterDrawer.value) void toggleFilterDrawer(false);
+  const key = item.key;
+  if (!detailStates.value[key]) {
+    detailStates.value = { ...detailStates.value, [key]: createDetailState(item) };
+  }
+  if (!detailTabs.value.includes(key)) {
+    detailTabs.value = [...detailTabs.value, key];
+  }
+  tab.value = detailTabId(key);
+  // 焦点落到「返回条目」: 换 tab 后原来的列表已经卸载, 键盘焦点不能悬在不存在的元素上
+  await nextTick();
+  detailBackEl.value?.focus();
+  await refreshDetailTab(key);
+}
+
+/** 点 tab 条上已有的详情 tab: 只激活它，并重新拉一次最新数据（pin/改类型后的旧状态不残留）。 */
+function activateDetailTab(key: string): void {
+  if (!detailTabs.value.includes(key)) return;
+  const next = detailTabId(key);
+  if (tab.value === next) return;
+  tab.value = next;
+  void refreshDetailTab(key);
+}
+
+/**
+ * 关掉一个详情 tab。
+ *
+ * 状态随 tab 一起删，不会留下死数据；关的是当前 tab 时优先切到相邻详情 tab，
+ * 没有相邻的就回「条目」tab。
+ */
+function closeDetailTab(key: string): void {
+  const index = detailTabs.value.indexOf(key);
+  if (index === -1) return;
+  const wasActive = tab.value === detailTabId(key);
+  const nextTabs = detailTabs.value.filter((item) => item !== key);
+  detailTabs.value = nextTabs;
+  const nextStates = { ...detailStates.value };
+  delete nextStates[key];
+  detailStates.value = nextStates;
+  if (!wasActive) return;
+  const neighbor = nextTabs[index] ?? nextTabs[index - 1] ?? null;
+  if (neighbor) {
+    tab.value = detailTabId(neighbor);
+    void refreshDetailTab(neighbor);
+  } else {
+    tab.value = "items";
+  }
+}
+
+/** 切库/删库/换范围时关掉全部详情 tab（这些条目的身份/文件集合已经变了）。 */
+function closeAllDetailTabs(fallback: BaseTab = "items"): void {
+  const wasDetail = isDetailTab.value;
+  detailTabs.value = [];
+  detailStates.value = {};
+  if (wasDetail) tab.value = fallback;
+}
+
+/** 改绑会换 key: 把旧 key 的 tab 原位换成新 key 的 tab，不留指向旧身份的 tab。 */
+function replaceDetailTab(oldKey: string, newKey: string, item: KuraItem): void {
+  const wasActive = tab.value === detailTabId(oldKey);
+  const oldIndex = detailTabs.value.indexOf(oldKey);
+  const nextStates = { ...detailStates.value };
+  delete nextStates[oldKey];
+  nextStates[newKey] = createDetailState(item);
+  detailStates.value = nextStates;
+  if (oldKey === newKey) {
+    if (wasActive) tab.value = detailTabId(newKey);
+    return;
+  }
+  const rest = detailTabs.value.filter((key) => key !== oldKey && key !== newKey);
+  const insertAt = Math.min(Math.max(oldIndex, 0), rest.length);
+  const nextTabs = oldIndex >= 0 ? [...rest.slice(0, insertAt), newKey, ...rest.slice(insertAt)] : [...rest, newKey];
+  detailTabs.value = nextTabs;
+  if (wasActive) tab.value = detailTabId(newKey);
+}
+
+/** 「返回条目」/ Esc: 切回条目 tab（详情 tab 仍留在 tab 条上，可用 × 关闭）。 */
+function backToItems(): void {
+  tab.value = "items";
+}
+
+/** tab 右键菜单的目标: 固定 tab / 可关闭的未识别与整理预览 / 详情 tab。 */
+type TabMenuTarget =
+  | { kind: "fixed"; id: BaseTab }
+  | { kind: "view"; view: "unparsed" | "plan" }
+  | { kind: "detail"; key: string };
+type ClosableTab = Exclude<TabMenuTarget, { kind: "fixed" }>;
+
+interface TabMenuItem {
+  id: string;
+  label: string;
+  run: () => void;
+}
+
+const tabMenu = ref<{ x: number; y: number; target: TabMenuTarget } | null>(null);
+
+function closableTabKey(tabToKey: ClosableTab): string {
+  return tabToKey.kind === "view" ? `view:${tabToKey.view}` : `detail:${tabToKey.key}`;
+}
+
+function targetTabValue(target: TabMenuTarget): BaseTab | DetailTabId {
+  if (target.kind === "fixed") return target.id;
+  if (target.kind === "view") return target.view;
+  return detailTabId(target.key);
+}
+
+/** tab 条上所有可关闭 tab 的视觉顺序: 未识别/整理预览在前, 详情 tab 在后。 */
+function closableTabs(): ClosableTab[] {
+  return [
+    ...openViews.value.map((view): ClosableTab => ({ kind: "view", view })),
+    ...detailTabs.value.map((key): ClosableTab => ({ kind: "detail", key })),
+  ];
+}
+
+/** 这个 tab 右侧还有哪些可关闭 tab; 设置是固定 tab 且在最右端。 */
+function closableRightOf(target: TabMenuTarget): ClosableTab[] {
+  const all = closableTabs();
+  if (target.kind === "fixed") {
+    return target.id === "settings" ? [] : all;
+  }
+  const key = closableTabKey(target);
+  const index = all.findIndex((tabToCheck) => closableTabKey(tabToCheck) === key);
+  return index >= 0 ? all.slice(index + 1) : [];
+}
+
+function closableOthers(target: TabMenuTarget): ClosableTab[] {
+  const all = closableTabs();
+  if (target.kind === "fixed") return all;
+  const key = closableTabKey(target);
+  return all.filter((tabToCheck) => closableTabKey(tabToCheck) !== key);
+}
+
+/**
+ * 批量关掉一组可关闭 tab。
+ *
+ * - `activate` 给定时（「关闭其他」）保留并激活该 tab；
+ * - 否则当前激活 tab 被关掉时，优先切到相邻的可关闭 tab，没有就回「条目」；
+ * - 详情 tab 的状态表同步删除，避免残留死数据。
+ */
+function closeClosableTabs(toClose: ClosableTab[], activate?: TabMenuTarget | null): void {
+  if (toClose.length === 0) return;
+  const beforeOrder = closableTabs();
+  const closingKeys = new Set(toClose.map(closableTabKey));
+  const activeClosableKey = activeDetailKey.value
+    ? `detail:${activeDetailKey.value}`
+    : tab.value === "unparsed" || tab.value === "plan"
+      ? `view:${tab.value}`
+      : null;
+  const activeIndex = activeClosableKey
+    ? beforeOrder.findIndex((tabToCheck) => closableTabKey(tabToCheck) === activeClosableKey)
+    : -1;
+  const activeWasClosed = activeClosableKey !== null && closingKeys.has(activeClosableKey);
+
+  const closedViews = new Set(toClose.filter((tabToCheck) => tabToCheck.kind === "view").map((tabToCheck) => tabToCheck.view));
+  const closedDetails = new Set(
+    toClose.filter((tabToCheck) => tabToCheck.kind === "detail").map((tabToCheck) => tabToCheck.key),
+  );
+  if (closedViews.size > 0) openViews.value = openViews.value.filter((view) => !closedViews.has(view));
+  if (closedDetails.size > 0) {
+    detailTabs.value = detailTabs.value.filter((key) => !closedDetails.has(key));
+    const nextStates = { ...detailStates.value };
+    for (const key of closedDetails) delete nextStates[key];
+    detailStates.value = nextStates;
+  }
+
+  if (activate) {
+    const next = targetTabValue(activate);
+    const changed = tab.value !== next;
+    tab.value = next;
+    if (activate.kind === "detail" && changed) void refreshDetailTab(activate.key);
+    return;
+  }
+  if (!activeWasClosed) return;
+
+  const remaining = new Set(closableTabs().map(closableTabKey));
+  let nextTab: ClosableTab | null = null;
+  if (activeIndex >= 0) {
+    for (let index = activeIndex; index < beforeOrder.length; index++) {
+      const candidate = beforeOrder[index];
+      if (candidate && remaining.has(closableTabKey(candidate))) {
+        nextTab = candidate;
+        break;
+      }
+    }
+    if (!nextTab) {
+      for (let index = activeIndex - 1; index >= 0; index--) {
+        const candidate = beforeOrder[index];
+        if (candidate && remaining.has(closableTabKey(candidate))) {
+          nextTab = candidate;
+          break;
+        }
+      }
+    }
+  }
+  if (nextTab?.kind === "view") {
+    tab.value = nextTab.view;
+  } else if (nextTab?.kind === "detail") {
+    tab.value = detailTabId(nextTab.key);
+    void refreshDetailTab(nextTab.key);
+  } else {
+    tab.value = "items";
+  }
+}
+
+function tabMenuItemsFor(target: TabMenuTarget): TabMenuItem[] {
+  const items: TabMenuItem[] = [];
+  if (target.kind !== "fixed") {
+    items.push({ id: "close", label: "关闭", run: () => closeClosableTabs([target]) });
+  }
+  const others = closableOthers(target);
+  if (others.length > 0) {
+    items.push({ id: "close-others", label: "关闭其他", run: () => closeClosableTabs(others, target) });
+  }
+  const right = closableRightOf(target);
+  if (right.length > 0) {
+    items.push({ id: "close-right", label: "关闭右侧", run: () => closeClosableTabs(right) });
+  }
+  if (detailTabs.value.length > 0) {
+    items.push({
+      id: "close-details",
+      label: "关闭全部详情标签",
+      run: () => closeClosableTabs(detailTabs.value.map((key): ClosableTab => ({ kind: "detail", key }))),
+    });
+  }
+  return items;
+}
+
+const tabMenuItems = computed<TabMenuItem[]>(() => (tabMenu.value ? tabMenuItemsFor(tabMenu.value.target) : []));
+
+function openTabMenu(event: MouseEvent, target: TabMenuTarget): void {
+  event.preventDefault();
+  event.stopPropagation();
+  const items = tabMenuItemsFor(target);
+  if (items.length === 0) {
+    tabMenu.value = null;
+    return;
+  }
+  // 靠近窗口右/下边时收回来，菜单项不会跑到屏幕外点不到
+  const width = 210;
+  const height = items.length * 37 + 20;
+  tabMenu.value = {
+    x: Math.min(event.clientX, Math.max(8, window.innerWidth - width)),
+    y: Math.min(event.clientY, Math.max(8, window.innerHeight - height)),
+    target,
+  };
+}
+
+function openFixedTabMenu(event: MouseEvent, id: BaseTab): void {
+  openTabMenu(event, { kind: "fixed", id });
+}
+
+function openViewTabMenu(event: MouseEvent, view: "unparsed" | "plan"): void {
+  openTabMenu(event, { kind: "view", view });
+}
+
+function openDetailTabMenu(event: MouseEvent, key: string): void {
+  openTabMenu(event, { kind: "detail", key });
+}
+
+function runTabMenuItem(item: TabMenuItem): void {
+  tabMenu.value = null;
+  item.run();
+}
+
+function closeTabMenu(): void {
+  tabMenu.value = null;
+}
+
+/** 点击菜单外部（含右键到别的 tab）时收掉菜单；菜单内部点击保留给菜单项。 */
+function onWindowPointerDown(event: PointerEvent): void {
+  if (!tabMenu.value) return;
+  const target = event.target as HTMLElement | null;
+  if (target?.closest(".tab-menu")) return;
+  closeTabMenu();
 }
 
 /**
@@ -2472,29 +2967,23 @@ function closeDetail(): void {
  * 以前详情是侧栏, 筛完还能一边看条目一边看列表; 整页化之后不回去就看不到筛选结果。
  */
 async function filterFromDetail(key: FilterKey, value: string): Promise<void> {
-  closeDetail();
+  backToItems();
+  await nextTick();
   await applyFilter(key, value);
 }
-
-/**
- * 所有把 detail 置空的路径 (返回、合并、解绑、切库、刷新范围) 都走这里收尾:
- * 清掉详情自己的临时状态 (多目录菜单 / 解绑二次确认 / 刮削结果), 再等列表挂回来恢复滚动位置。
- */
-watch(detail, async (value, previous) => {
-  if (value) return;
-  if (!previous) return;
-  revealDirs.value = null;
-  unbindConfirm.value = false;
-  scrapedNote.value = "";
-  await nextTick();
-  if (listEl.value) listEl.value.scrollTop = listScrollTop;
-});
 
 /** 详情里就地补一张图, 省得为了一个条目去勾选列表。 */
 async function fetchOneImage(key: string): Promise<void> {
   const result = await run("下载图片", () => window.kura.fetchPoster(key));
   if (!result) return;
-  detail.value = await window.kura.item(key);
+  const fresh = await window.kura.item(key).catch(() => null);
+  if (fresh) {
+    const state = detailStates.value[key];
+    if (state) {
+      state.item = fresh;
+      state.label = detailTabTitleFromItem(fresh);
+    }
+  }
   const saved = result.saved?.length ?? 0;
   // 删掉的旧竖版缩略图要说出来 —— 用户看不见磁盘, 只看到「文件少了」。
   const removed = result.removed?.length ?? 0;
@@ -2507,6 +2996,8 @@ async function fetchOneImage(key: string): Promise<void> {
     : `${key} 没取到海报`;
   await refreshItems();
 }
+
+
 
 async function scrapePicked(): Promise<void> {
   if (picked.value.length === 0) return;
@@ -2555,7 +3046,10 @@ async function retypeOne(key: string, contentType: string): Promise<void> {
   const result = await run("改类型", () => window.kura.retypeItem(key, contentType));
   if (!result) return;
   // `retypeItem` 回的是 core 的条目 (没有 coverUrl/panoramaUrl): 合并而不是直接替掉, 否则整页详情的图会消失
-  if (result.item) detail.value = detail.value ? { ...detail.value, ...result.item } : result.item;
+  if (result.item) {
+    const state = detailStates.value[key];
+    if (state) state.item = state.item ? { ...state.item, ...result.item } : result.item;
+  }
   note.value = result.from === result.to ? `${key} 类型本来就是 ${TYPE_LABEL[result.to] ?? result.to}` : `${key} 类型改为 ${TYPE_LABEL[result.to] ?? result.to}`;
   await refreshItems();
 }
@@ -2671,16 +3165,20 @@ function nfoEntries(report: KuraNfoSyncReport): KuraNfoSyncEntry[] {
 }
 
 async function togglePin(field: string): Promise<void> {
-  if (!detail.value) return;
-  const pinned = detail.value.pinned.includes(field);
+  const key = activeDetailKey.value;
+  const state = activeDetailState.value;
+  const item = state?.item;
+  if (!key || !state || !item) return;
+  const pinned = item.pinned.includes(field);
   const updated = await run("更新锁定", () =>
-    window.kura.updateItem(pinned ? { key: detail.value!.key, unpin: [field] } : { key: detail.value!.key, pin: [field] }),
+    window.kura.updateItem(pinned ? { key, unpin: [field] } : { key, pin: [field] }),
   );
   if (updated) {
     // `updateItem` 也不带图片 URL: 保留当前详情的图, 只把锁定状态合并进来
-    detail.value = detail.value ? { ...detail.value, ...updated } : updated;
+    const current = detailStates.value[key];
+    if (current) current.item = current.item ? { ...current.item, ...updated } : updated;
     // 列表里的锁标记也要跟着变, 不然要等下次刷新才更新。
-    items.value = items.value.map((item) => (item.key === updated.key ? { ...item, pinned: updated.pinned } : item));
+    items.value = items.value.map((entry) => (entry.key === updated.key ? { ...entry, pinned: updated.pinned } : entry));
   }
 }
 
@@ -3095,22 +3593,81 @@ async function testDmm(): Promise<void> {
 
       <section class="main">
         <nav class="tabs">
-          <button type="button" :class="{ on: tab === 'todo' }" @click="tab = 'todo'">待办</button>
-          <button type="button" :class="{ on: tab === 'items' }" @click="tab = 'items'">条目</button>
-          <button type="button" :class="{ on: tab === 'tasks' }" @click="tab = 'tasks'">任务</button>
-          <!-- 从待办进去过的页面留在这里, 切到别处也能点回来 -->
-          <span v-for="view in openViews" :key="view" class="tab-pair">
-            <button type="button" :class="{ on: tab === view }" @click="tab = view">{{ viewLabel(view) }}</button>
+          <!--
+            左半区独立成横向滚动条: 详情 tab 可多开, 再多也只能滚 tab 条,
+            不能把右边的「搜索 / 动作」和设置齿轮挤出窗口。
+          -->
+          <div ref="tabStripEl" class="tab-strip">
             <button
               type="button"
-              class="tab-close"
-              :aria-label="`关闭 ${viewLabel(view)}`"
-              :title="`关闭「${viewLabel(view)}」`"
-              @click="closeView(view)"
+              :class="{ on: tab === 'todo' }"
+              @click="tab = 'todo'"
+              @contextmenu="openFixedTabMenu($event, 'todo')"
             >
-              ×
+              待办
             </button>
-          </span>
+            <button
+              type="button"
+              :class="{ on: tab === 'items' }"
+              @click="tab = 'items'"
+              @contextmenu="openFixedTabMenu($event, 'items')"
+            >
+              条目
+            </button>
+            <button
+              type="button"
+              :class="{ on: tab === 'tasks' }"
+              @click="tab = 'tasks'"
+              @contextmenu="openFixedTabMenu($event, 'tasks')"
+            >
+              任务
+            </button>
+            <!-- 从待办进去过的页面留在这里, 切到别处也能点回来 -->
+            <span
+              v-for="view in openViews"
+              :key="view"
+              class="tab-pair"
+              @contextmenu="openViewTabMenu($event, view)"
+              @mousedown.middle.prevent="closeView(view)"
+            >
+              <button type="button" :class="{ on: tab === view }" @click="tab = view">{{ viewLabel(view) }}</button>
+              <button
+                type="button"
+                class="tab-close"
+                :aria-label="`关闭 ${viewLabel(view)}`"
+                :title="`关闭「${viewLabel(view)}」`"
+                @click="closeView(view)"
+              >
+                ×
+              </button>
+            </span>
+            <!-- 打开的条目详情: 可多开, 每个自带 ×; 关掉才丢状态 -->
+            <span
+              v-for="key in detailTabs"
+              :key="key"
+              class="tab-pair detail-tab-pair"
+              @contextmenu="openDetailTabMenu($event, key)"
+              @mousedown.middle.prevent="closeDetailTab(key)"
+            >
+              <button
+                type="button"
+                :class="{ on: tab === detailTabId(key) }"
+                :title="detailTabTitle(key)"
+                @click="activateDetailTab(key)"
+              >
+                {{ detailTabTitle(key) }}
+              </button>
+              <button
+                type="button"
+                class="tab-close"
+                :aria-label="`关闭 ${detailTabTitle(key)}`"
+                :title="`关闭「${detailTabTitle(key)}」`"
+                @click="closeDetailTab(key)"
+              >
+                ×
+              </button>
+            </span>
+          </div>
           <span class="spacer" />
           <span v-if="progress" class="progress">
             {{ progress.index }}/{{ progress.total || "?" }} · {{ progress.key }}
@@ -3131,10 +3688,30 @@ async function testDmm(): Promise<void> {
             aria-label="设置"
             title="设置"
             @click="tab = 'settings'"
+            @contextmenu="openFixedTabMenu($event, 'settings')"
           >
             ⚙
           </button>
         </nav>
+
+        <!-- tab 右键菜单: 只做标签页管理, 跟随鼠标在窗口内弹出 -->
+        <div
+          v-if="tabMenu"
+          class="tab-menu"
+          role="menu"
+          :style="{ left: `${tabMenu.x}px`, top: `${tabMenu.y}px` }"
+          @contextmenu.prevent
+        >
+          <button
+            v-for="item in tabMenuItems"
+            :key="item.id"
+            type="button"
+            role="menuitem"
+            @click="runTabMenuItem(item)"
+          >
+            {{ item.label }}
+          </button>
+        </div>
 
         <p v-if="error" class="error">{{ error }}</p>
         <div v-if="errors.length" class="banner error">
@@ -3200,13 +3777,13 @@ async function testDmm(): Promise<void> {
           </p>
         </div>
 
-        <div v-else-if="tab === 'items'" class="pane items" :class="{ 'is-detail': detail }">
+        <div v-else-if="tab === 'items' || isDetailTab" class="pane" :class="isDetailTab ? 'detail-pane' : 'items'">
           <!--
-            整页详情: 进去之后替换列表/海报墙 + 工具栏, 不再是挤在右边的窄侧栏。
-            列表的 viewMode / 筛选 / 搜索词 / 页码 / 多选都是 ref, 不因为换渲染而丢;
-            滚动位置例外 —— `.list` 重新挂载后 scrollTop 会归零, 进详情前记、回来放 (见 openDetail / watch)。
+            详情是 tab 条上的独立 tab (可多开/关闭), 不替换条目列表:
+            切去详情再切回来, 筛选 / 搜索词 / 页码 / list|wall / 多选都还在 ref 里,
+            滚动位置由 rememberListScroll + watch(tab) 放回。
           -->
-          <article v-if="detail" class="detail-page" aria-label="条目详情">
+          <article v-if="isDetailTab && detail" class="detail-page" aria-label="条目详情">
             <!--
               详情头图 (banner): 占满详情页宽度的宽幅图。背景优先用完整展开图 (panoramaUrl),
               没有就退回竖版封面并模糊处理, 都没有就是纯色渐变头部 —— 不出现破图/空块。
@@ -3228,8 +3805,8 @@ async function testDmm(): Promise<void> {
                   ref="detailBackEl"
                   type="button"
                   class="detail-back"
-                  title="返回条目列表 (Esc)"
-                  @click="closeDetail()"
+                  title="返回条目 tab (Esc)"
+                  @click="backToItems()"
                 >
                   <span class="detail-back-arrow" aria-hidden="true">←</span>
                   <span>返回条目</span>
@@ -3496,6 +4073,8 @@ async function testDmm(): Promise<void> {
             </div>
           </article>
 
+          <p v-else-if="isDetailTab" class="muted detail-loading">正在读取条目…</p>
+
           <template v-else>
           <!-- 一条挤不下: 筛选一行, 翻页与批量动作一行, 免得文字被压成竖排 -->
           <div class="toolbar">
@@ -3652,7 +4231,7 @@ async function testDmm(): Promise<void> {
           </div>
 
           <div class="split">
-            <div class="list" ref="listEl">
+            <div class="list" ref="listEl" @scroll.passive="rememberListScroll">
               <!--
                 海报墙。图来自 coverUrl (kura-res:// 自己下载的 / kura-file:// 库里现成的),
                 两者都没有时才画占位 —— 占位不是「坏了」, 是「还没图」。
@@ -5566,8 +6145,43 @@ button:disabled {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   border-bottom: 1px solid var(--line);
   padding-bottom: 8px;
+}
+
+/* 左半区独立横向滚动: 详情 tab 再多也只滚动 tab 条, 不挤压右侧搜索与设置 */
+.tab-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+}
+
+.tabs > * {
+  flex-shrink: 0;
+}
+
+.tabs > .tab-strip {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.tabs > .spacer {
+  flex: 1 1 8px;
+  min-width: 8px;
+}
+
+.tab-strip > * {
+  flex: 0 0 auto;
+}
+
+.tab-strip button {
+  white-space: nowrap;
 }
 
 .tabs button {
@@ -6337,6 +6951,17 @@ td.suggest-cell {
   gap: 8px;
   /* 筛选抽屉相对它定位: 抽屉盖在列表上, 不把内容挤窄 */
   position: relative;
+}
+
+/* 详情 tab 的内容区: 让 .detail-page 自己滚动, 外面不再多一层滚动条 */
+.pane.detail-pane {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.detail-loading {
+  margin: 24px;
 }
 
 /* ---------- 筛选: 入口按钮 / 已选条件行 / 抽屉 ---------- */
@@ -8154,6 +8779,14 @@ td.pick {
   font-size: var(--fs-label);
 }
 
+/* 详情 tab 的标签可能很长: 截断而不是把整条 tab 条撑爆 */
+.detail-tab-pair > button:first-child {
+  max-width: min(200px, 26vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* 打开过的页面 + 它的 × : 视觉上是一组, 但 × 是独立的可点区域 */
 .tab-pair {
   display: inline-flex;
@@ -8184,6 +8817,32 @@ td.pick {
 
 .tab-close:hover {
   color: var(--text);
+}
+
+/* tab 右键菜单: 位置跟鼠标走, 视觉沿用现有下拉菜单 */
+.tab-menu {
+  position: fixed;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  min-width: 190px;
+  padding: 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  box-shadow: 0 2px 0 rgba(255, 255, 255, 0.04) inset, 0 16px 32px rgba(0, 0, 0, 0.32);
+}
+
+.tab-menu button {
+  justify-content: flex-start;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.tab-menu button:hover {
+  background: var(--panel-3);
 }
 
 .tab-icon {
