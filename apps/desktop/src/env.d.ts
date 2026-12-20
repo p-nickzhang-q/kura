@@ -216,6 +216,8 @@ interface KuraItem {
   key: string;
   /** 已缓存封面的本地 URL (kura-res://...); 没缓存为 null。 */
   coverUrl?: string | null;
+  /** 横版「完整展开图」的本地 URL (番号域 = 包装展开图原图, 影视域 = 横版 backdrop); 没缓存为 null。只用于详情页预览。 */
+  panoramaUrl?: string | null;
   content_type?: string;
   contentType: string;
   /** av / movie / tv。 */

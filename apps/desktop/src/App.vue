@@ -359,6 +359,24 @@ const onlyCracked = ref(false);
 const onlyFavorites = ref(false);
 const pageCount = computed(() => Math.max(1, Math.ceil(itemTotal.value / pageSize.value)));
 const detail = ref<KuraItem | null>(null);
+/**
+ * 整页详情把列表 (v-if) 换掉了, `.list` 会重新挂载 —— scrollTop 不会自己回来。
+ * 进详情前记一次, 回到列表后放回去; 其余状态 (viewMode/筛选/搜索/页码/多选) 都是 ref, 本来就还在。
+ */
+const listEl = ref<HTMLElement | null>(null);
+let listScrollTop = 0;
+/** 详情页的「返回条目」: 进入时把焦点移过来, 键盘用户不至于还留在被换掉的列表里。 */
+const detailBackEl = ref<HTMLButtonElement | null>(null);
+/**
+ * 详情页头图 (banner) 用哪张图: 有完整展开图 (番号域 = 包装展开图原图, 影视域 = TMDB 横版 backdrop)
+ * 就用它作背景; 没有就退回竖版封面 (CSS 里模糊 + 遮罩), 都没有就是纯色渐变头部。
+ *
+ * 只作界面展示/放大: 整理与 Emby 的 poster 位仍然用裁好的竖版封面, 不受这里影响。
+ */
+const detailHasPanorama = computed(() => Boolean(detail.value?.panoramaUrl));
+const detailBannerUrl = computed<string | null>(() => detail.value?.panoramaUrl ?? detail.value?.coverUrl ?? null);
+/** 列表里高亮那条正在详情页里的 (模板里 v-else 分支读 detail 会被收窄成 never, 所以单给一个 computed) */
+const detailKey = computed(() => detail.value?.key ?? null);
 const dimension = ref("");
 const unparsedFiles = ref<{ path: string; size: number; libraryId: number }[]>([]);
 /**
@@ -965,6 +983,13 @@ function onKeydown(event: KeyboardEvent): void {
     moreOpen.value = false;
     if (paletteOpen.value) {
       paletteOpen.value = false;
+      return;
+    }
+    // 大图 / 绑定 / 手动加入 / NFO 弹层自己处理 Esc: 不能顺手把整页详情也关了
+    if (zoom.value || bindDialog.value || localDialog.value || nfoDialog.value?.open) return;
+    if (tab.value === "items" && detail.value) {
+      event.preventDefault();
+      closeDetail();
       return;
     }
   }
@@ -2425,10 +2450,45 @@ async function retryTask(task: KuraTask, onlyFailed: boolean): Promise<void> {
 }
 
 async function openDetail(item: KuraItem): Promise<void> {
+  // 从列表进详情: 记下滚动位置 + 收起筛选抽屉 (抽屉是 v-if 渲染的, 留在后面一回来就盖住列表)
+  if (listEl.value) listScrollTop = listEl.value.scrollTop;
+  if (filterDrawer.value) void toggleFilterDrawer(false);
   const fresh = await run("读取条目", () => window.kura.item(item.key));
-  if (fresh) detail.value = fresh;
+  if (!fresh) return;
+  detail.value = fresh;
+  // 焦点落到「返回条目」: 整页换掉了原来的列表, 键盘焦点不能悬在一个已经不存在的元素上
+  await nextTick();
+  detailBackEl.value?.focus();
   await loadEpisodes(item.key, item.domain);
 }
+
+/** 退出整页详情, 回到条目列表。滚动位置由下面的 watch 在列表重新挂载后放回去。 */
+function closeDetail(): void {
+  detail.value = null;
+}
+
+/**
+ * 从详情里点可筛字段 / 标签 / 演员 / 片商: 先回列表再应用筛选。
+ * 以前详情是侧栏, 筛完还能一边看条目一边看列表; 整页化之后不回去就看不到筛选结果。
+ */
+async function filterFromDetail(key: FilterKey, value: string): Promise<void> {
+  closeDetail();
+  await applyFilter(key, value);
+}
+
+/**
+ * 所有把 detail 置空的路径 (返回、合并、解绑、切库、刷新范围) 都走这里收尾:
+ * 清掉详情自己的临时状态 (多目录菜单 / 解绑二次确认 / 刮削结果), 再等列表挂回来恢复滚动位置。
+ */
+watch(detail, async (value, previous) => {
+  if (value) return;
+  if (!previous) return;
+  revealDirs.value = null;
+  unbindConfirm.value = false;
+  scrapedNote.value = "";
+  await nextTick();
+  if (listEl.value) listEl.value.scrollTop = listScrollTop;
+});
 
 /** 详情里就地补一张图, 省得为了一个条目去勾选列表。 */
 async function fetchOneImage(key: string): Promise<void> {
@@ -2494,7 +2554,8 @@ async function postersPicked(): Promise<void> {
 async function retypeOne(key: string, contentType: string): Promise<void> {
   const result = await run("改类型", () => window.kura.retypeItem(key, contentType));
   if (!result) return;
-  if (result.item) detail.value = result.item;
+  // `retypeItem` 回的是 core 的条目 (没有 coverUrl/panoramaUrl): 合并而不是直接替掉, 否则整页详情的图会消失
+  if (result.item) detail.value = detail.value ? { ...detail.value, ...result.item } : result.item;
   note.value = result.from === result.to ? `${key} 类型本来就是 ${TYPE_LABEL[result.to] ?? result.to}` : `${key} 类型改为 ${TYPE_LABEL[result.to] ?? result.to}`;
   await refreshItems();
 }
@@ -2616,7 +2677,8 @@ async function togglePin(field: string): Promise<void> {
     window.kura.updateItem(pinned ? { key: detail.value!.key, unpin: [field] } : { key: detail.value!.key, pin: [field] }),
   );
   if (updated) {
-    detail.value = updated;
+    // `updateItem` 也不带图片 URL: 保留当前详情的图, 只把锁定状态合并进来
+    detail.value = detail.value ? { ...detail.value, ...updated } : updated;
     // 列表里的锁标记也要跟着变, 不然要等下次刷新才更新。
     items.value = items.value.map((item) => (item.key === updated.key ? { ...item, pinned: updated.pinned } : item));
   }
@@ -3138,7 +3200,303 @@ async function testDmm(): Promise<void> {
           </p>
         </div>
 
-        <div v-else-if="tab === 'items'" class="pane items">
+        <div v-else-if="tab === 'items'" class="pane items" :class="{ 'is-detail': detail }">
+          <!--
+            整页详情: 进去之后替换列表/海报墙 + 工具栏, 不再是挤在右边的窄侧栏。
+            列表的 viewMode / 筛选 / 搜索词 / 页码 / 多选都是 ref, 不因为换渲染而丢;
+            滚动位置例外 —— `.list` 重新挂载后 scrollTop 会归零, 进详情前记、回来放 (见 openDetail / watch)。
+          -->
+          <article v-if="detail" class="detail-page" aria-label="条目详情">
+            <!--
+              详情头图 (banner): 占满详情页宽度的宽幅图。背景优先用完整展开图 (panoramaUrl),
+              没有就退回竖版封面并模糊处理, 都没有就是纯色渐变头部 —— 不出现破图/空块。
+              底部渐隐到页面底色, 文字压在左侧暗部上, 保证对比度。
+            -->
+            <header
+              class="detail-banner"
+              :class="{
+                'is-cover-fallback': !detailHasPanorama && Boolean(detail.coverUrl),
+                'is-plain': !detailBannerUrl,
+              }"
+            >
+              <div class="detail-banner-art" aria-hidden="true">
+                <img v-if="detailBannerUrl" class="detail-banner-img" :src="detailBannerUrl" alt="" />
+                <span class="detail-banner-scrim" />
+              </div>
+              <div class="detail-banner-top">
+                <button
+                  ref="detailBackEl"
+                  type="button"
+                  class="detail-back"
+                  title="返回条目列表 (Esc)"
+                  @click="closeDetail()"
+                >
+                  <span class="detail-back-arrow" aria-hidden="true">←</span>
+                  <span>返回条目</span>
+                </button>
+                <span class="spacer" />
+                <div class="detail-actions">
+                  <div class="reveal-wrap">
+                    <button type="button" class="detail-action" title="在资源管理器里打开这个文件" @click="revealItem">
+                      打开位置
+                    </button>
+                    <!-- 多个目录时列出来让人自己选: 第一季和第二季在不同文件夹里 -->
+                    <div v-if="revealDirs" class="reveal-menu" role="menu">
+                      <p class="muted">这一部在 {{ revealDirs.length }} 个文件夹里:</p>
+                      <button v-for="entry in revealDirs" :key="entry.dir" type="button" role="menuitem" @click="revealDir(entry.dir)">
+                        <strong class="mono">{{ entry.dir }}</strong>
+                        <small class="muted">{{ entry.files }} 个文件</small>
+                      </button>
+                      <button type="button" class="ghost" @click="revealDirs = null">取消</button>
+                    </div>
+                  </div>
+                  <!-- 影视条目的动作都在头图上: 集列表里只管看季/集, 不再塞一排按钮 -->
+                  <template v-if="detail.domain && detail.domain !== 'av'">
+                    <button type="button" class="detail-action" :disabled="busy || rescraping" @click="rescrapeShow">
+                      {{ rescraping ? "刮削中…" : "重新刮削" }}
+                    </button>
+                    <button type="button" class="detail-action" :disabled="busy" @click="openRebindDialog">改绑</button>
+                    <button
+                      v-if="detail.domain === 'movie' && detail.key.startsWith('local:')"
+                      type="button"
+                      class="detail-action"
+                      :disabled="busy"
+                      title="同一部片被拆成两个条目(手动加的本地条目 + TMDB 条目)时, 把文件并过去; 只做电影"
+                      @click="mergeCurrent"
+                    >
+                      合并到…
+                    </button>
+                    <template v-if="!unbindConfirm">
+                      <button
+                        type="button"
+                        class="detail-action danger-ghost"
+                        :disabled="busy"
+                        title="把这个条目名下的文件退回未识别; 磁盘文件不动, 但刮削结果会跟着条目一起删"
+                        @click="unbindConfirm = true"
+                      >
+                        解绑
+                      </button>
+                    </template>
+                    <template v-else>
+                      <span class="warn unbind-warn">文件退回未识别, 刮削结果会删掉。确认?</span>
+                      <button type="button" class="detail-action danger" :disabled="busy" @click="unbindCurrent">确认解绑</button>
+                      <button type="button" class="detail-action" :disabled="busy" @click="unbindConfirm = false">取消</button>
+                    </template>
+                    <button
+                      type="button"
+                      class="detail-action"
+                      :disabled="busy || !episodeView || episodeView.stats.declared === 0"
+                      title="按播出顺序把文件摊到各季（合集包常见 001…165 这种跨季连续编号）"
+                      @click="spreadSeasons"
+                    >
+                      摊到各季
+                    </button>
+                  </template>
+                </div>
+              </div>
+              <div class="detail-banner-foot">
+                <div class="detail-ident">
+                  <h2 class="detail-number mono">{{ detail.number }}</h2>
+                  <span v-if="detail.contentType" class="badge accent">{{ TYPE_LABEL[detail.contentType] ?? detail.contentType }}</span>
+                  <span v-if="detail.cracked" class="badge cracked-badge" title="破解版: 原始文件名里带 无码/破解/U/UC/LTX 这类关键字">破解</span>
+                  <span v-if="detail.favoritedAt" class="badge">★ 收藏</span>
+                  <span
+                    v-if="detail.episodeStats"
+                    class="badge ep-badge"
+                    :class="{ warn: detail.episodeStats.declared > 0 && detail.episodeStats.bound < detail.episodeStats.declared }"
+                    :title="detail.episodeStats.declared > 0
+                      ? `盘上 ${detail.episodeStats.bound} 集 / 声明 ${detail.episodeStats.declared} 集`
+                      : `盘上 ${detail.episodeStats.bound} 集（来源没声明集数）`"
+                  >
+                    {{ detail.episodeStats.bound }}<template v-if="detail.episodeStats.declared > 0">/{{ detail.episodeStats.declared }}</template> 集
+                  </span>
+                </div>
+                <!-- 标题: 编号之外的第一眼信息; 字段表里仍留「标题」行 (锁定/来源仍在那边) -->
+                <p class="detail-banner-title" :class="{ muted: !detail.title }">{{ displayTitle(detail) }}</p>
+              </div>
+            </header>
+            <p v-if="scrapedNote" class="detail-note muted">{{ scrapedNote }}</p>
+
+            <div class="detail-body">
+              <!-- 左栏: 竖版封面小海报卡。banner 已经拿走了「大图」的位置, 这里保留能看的竖版封面 + 放大。 -->
+              <aside class="detail-visual" aria-label="封面">
+                <div v-if="detail.coverUrl" class="detail-cover detail-poster">
+                  <button
+                    type="button"
+                    class="cover-zoom"
+                    :aria-label="`放大 ${detail.number} 的封面`"
+                    title="查看大图"
+                    @click="zoom = detail.coverUrl!"
+                  >
+                    <img :src="detail.coverUrl" :alt="`${detail.number} 封面`" />
+                  </button>
+                </div>
+                <div v-else class="detail-cover detail-poster detail-cover-blank">
+                  <span class="cover-blank-initial" aria-hidden="true">{{ posterInitial(detail) }}</span>
+                  <span class="muted">还没有封面</span>
+                </div>
+                <!-- 完整展开图在 banner 里, 小图看不清细节: 给一个能放大看原图的入口 -->
+                <button
+                  v-if="detail.panoramaUrl"
+                  type="button"
+                  class="detail-mini-action"
+                  title="打开完整展开图大图 (只在这里看, 不改海报与整理结果)"
+                  @click="zoom = detail.panoramaUrl!"
+                >
+                  看完整展开图
+                </button>
+              </aside>
+
+              <!-- 右栏: 字段 -->
+              <div class="detail-info">
+                <!-- 本地条目: 没有来源, 字段全靠人填。不说清楚的话"重新刮削"会像个 bug -->
+                <div v-if="detail.contentType === 'ugc'" class="detail-local">
+                  <span class="badge accent">UGC（本地）</span>
+                  <span class="muted">手动加入的条目：没有任何来源可刮，整理也不会动它。标题/简介请自己填。</span>
+                </div>
+                <!-- 类型决定刮削路由与整理目录, 所以做成显式可改: 判错时人得能修。
+                     影视条目没有内容类型(域决定一切), 所以这一行对它们不显示 -->
+                <div v-if="!detail.domain || detail.domain === 'av'" class="detail-type">
+                  <span class="muted">类型</span>
+                  <select
+                    :value="detail.contentType"
+                    aria-label="内容类型"
+                    @change="retypeOne(detail!.key, ($event.target as HTMLSelectElement).value)"
+                  >
+                    <option v-for="(label, value) in AV_TYPE_LABEL" :key="value" :value="value">{{ label }}</option>
+                  </select>
+                  <span class="muted hint">改了会换刮削来源</span>
+                </div>
+
+                <ul class="detail-fields">
+                  <li
+                    v-for="field in FIELDS"
+                    :key="field"
+                    v-show="(IMAGE_FIELDS.includes(field) || fieldValue(detail, field)) && !LIST_FIELDS.includes(field)"
+                  >
+                    <span class="label">{{ FIELD_LABEL[field] }}</span>
+                    <template v-if="IMAGE_FIELDS.includes(field)">
+                      <span class="value" :title="fieldValue(detail, field)">
+                        <template v-if="detail.coverUrl">已缓存 ✓</template>
+                        <button
+                          v-else
+                          type="button"
+                          class="chip"
+                          :disabled="busy"
+                          title="从来源下载这一张图, 并复制到视频旁边"
+                          @click="fetchOneImage(detail!.key)"
+                        >
+                          未缓存 · 下载
+                        </button>
+                      </span>
+                    </template>
+                    <!-- 可筛字段用 button 而不是可点的 span: 键盘能 Tab 到、Enter 能触发 -->
+                    <button
+                      v-else-if="FILTERABLE_SINGLE.includes(field)"
+                      type="button"
+                      class="value link"
+                      :title="`只看 ${fieldValue(detail, field)}`"
+                      @click="filterFromDetail(field as FilterKey, fieldValue(detail, field))"
+                    >
+                      {{ fieldValue(detail, field) }}
+                    </button>
+                    <span v-else class="value">{{ fieldValue(detail, field) }}</span>
+                    <button
+                      class="pin"
+                      type="button"
+                      :class="{ on: detail.pinned.includes(field) }"
+                      :title="detail.pinned.includes(field) ? '已锁定: 重新刮削不覆盖' : '点击锁定'"
+                      :aria-label="detail.pinned.includes(field) ? `解锁${FIELD_LABEL[field]}` : `锁定${FIELD_LABEL[field]}`"
+                      :aria-pressed="detail.pinned.includes(field)"
+                      @click="togglePin(field)"
+                    >
+                      {{ detail.pinned.includes(field) ? "🔒" : "🔓" }}
+                    </button>
+                    <span class="from" :title="`字段来源: ${detail.fieldSources?.[field] ?? '未知'}`">
+                      {{ detail.fieldSources?.[field] ?? "" }}
+                    </span>
+                  </li>
+                </ul>
+
+                <div v-for="field in ['actors', 'directors', 'tags'] as const" :key="field" class="detail-chips">
+                  <span class="muted chip-label">{{ FIELD_LABEL[field] }}</span>
+                  <template v-if="detail[field]?.length">
+                    <button
+                      v-for="value in detail[field]"
+                      :key="value"
+                      type="button"
+                      class="chip"
+                      :title="`只看这个${FIELD_LABEL[field]}`"
+                      @click="filterFromDetail(field === 'actors' ? 'actor' : field === 'directors' ? 'director' : 'tag', value)"
+                    >
+                      {{ value }}
+                    </button>
+                  </template>
+                  <span v-else class="muted">—</span>
+                </div>
+                <p class="muted hint detail-hint">锁定后重新刮削不会覆盖该字段。点片商/厂牌/系列/演员/导演/标签可以筛出同类条目。</p>
+              </div>
+
+              <!-- 影视: 季/集。跨满两栏放列表, 长剧集也不会把右栏挤成面条 -->
+              <section v-if="detail.domain && detail.domain !== 'av'" class="detail-episodes">
+                <header class="episodes-head">
+                  <h3>季 / 集</h3>
+                  <span v-if="episodeView" class="muted">
+                    盘上 {{ episodeView.stats.bound }} / 声明 {{ episodeView.stats.declared }}
+                    <span v-if="episodeView.stats.declared > episodeView.stats.bound" class="warn">
+                      · 缺 {{ episodeView.stats.declared - episodeView.stats.bound }}
+                    </span>
+                  </span>
+                </header>
+                <!-- 同一部剧拆成多个目录时, 各目录可能是不同季 (仁医 / 仁医2) -->
+                <div v-if="itemDirs.length > 1" class="item-dirs">
+                  <p class="season-title">来源文件夹</p>
+                  <div v-for="dir in itemDirs" :key="dir.dir" class="item-dir">
+                    <span class="mono" :title="dir.dir">{{ dir.dir.split(/[\\/]/).pop() }}</span>
+                    <span class="muted">
+                      {{ dir.files }} 个文件
+                      <template v-if="dir.episodeFrom !== null"> · 第 {{ dir.episodeFrom }}–{{ dir.episodeTo }} 集</template>
+                      · 第 {{ dir.season ?? "?" }} 季
+                    </span>
+                    <input
+                      v-model="seasonDraft[dir.dir]"
+                      type="number"
+                      min="0"
+                      :placeholder="String(dir.season ?? 1)"
+                      :aria-label="`把 ${dir.dir} 改成第几季`"
+                    />
+                    <button type="button" :disabled="!seasonDraft[dir.dir]" @click="applyDirSeason(dir.dir)">改季</button>
+                    <button type="button" @click="reveal(dir.dir)">打开</button>
+                  </div>
+                  <p class="muted hint">
+                    两个文件夹都指向同一部剧时（例如第一季和第二季），把其中一个改成第 2 季，否则两季的集号会撞在第一季上。
+                  </p>
+                </div>
+
+                <p v-if="undeclaredCount > 0" class="warn">
+                  盘上有 {{ undeclaredCount }} 集不在来源的集列表里（集号可能对不上，点「摊到各季」按播出顺序重排）
+                </p>
+                <p v-if="!episodeView || episodeView.episodes.length === 0" class="muted">
+                  还没有集信息。点「重新刮削」从 TMDB 拉一次。
+                </p>
+                <div class="season-groups">
+                  <section v-for="group in seasonGroups" :key="group.season" class="season-group">
+                    <p class="season-title">第 {{ group.season }} 季 · {{ group.episodes.length }} 集</p>
+                    <ul>
+                      <li v-for="episode in group.episodes" :key="`${episode.season}-${episode.episode}`" :class="{ missing: !episode.hasFile }">
+                        <span class="ep mono">E{{ String(episode.episode).padStart(2, "0") }}</span>
+                        <span class="ep-title">{{ episode.title || "（无集名）" }}</span>
+                        <span v-if="episode.undeclared" class="warn" title="来源的集列表里没有这一集">集号对不上</span>
+                        <span v-else-if="!episode.hasFile" class="warn">盘上没有</span>
+                      </li>
+                    </ul>
+                  </section>
+                </div>
+              </section>
+            </div>
+          </article>
+
+          <template v-else>
           <!-- 一条挤不下: 筛选一行, 翻页与批量动作一行, 免得文字被压成竖排 -->
           <div class="toolbar">
             <div class="toolbar-row">
@@ -3294,7 +3652,7 @@ async function testDmm(): Promise<void> {
           </div>
 
           <div class="split">
-            <div class="list">
+            <div class="list" ref="listEl">
               <!--
                 海报墙。图来自 coverUrl (kura-res:// 自己下载的 / kura-file:// 库里现成的),
                 两者都没有时才画占位 —— 占位不是「坏了」, 是「还没图」。
@@ -3304,7 +3662,7 @@ async function testDmm(): Promise<void> {
                   v-for="item in items"
                   :key="item.key"
                   class="poster-card"
-                  :class="{ active: detail?.key === item.key, picked: picked.includes(item.key) }"
+                  :class="{ active: detailKey === item.key, picked: picked.includes(item.key) }"
                 >
                   <button type="button" class="poster-open" :title="displayTitle(item)" @click="openDetail(item)">
                     <img
@@ -3394,7 +3752,7 @@ async function testDmm(): Promise<void> {
                   <tr
                     v-for="item in items"
                     :key="item.key"
-                    :class="{ active: detail?.key === item.key }"
+                    :class="{ active: detailKey === item.key }"
                     @click="openDetail(item)"
                   >
                     <td class="pick" @click.stop>
@@ -3490,210 +3848,6 @@ async function testDmm(): Promise<void> {
                 </template>
               </div>
             </div>
-
-            <aside v-if="detail" class="detail">
-              <header>
-                <strong class="mono">{{ detail.number }}</strong>
-                <button type="button" class="chip" title="在资源管理器里打开这个文件" @click="revealItem">
-                  打开位置
-                </button>
-                <!-- 多个目录时列出来让人自己选: 第一季和第二季在不同的文件夹里 -->
-                <div v-if="revealDirs" class="reveal-menu" role="menu">
-                  <p class="muted">这一部在 {{ revealDirs.length }} 个文件夹里:</p>
-                  <button v-for="entry in revealDirs" :key="entry.dir" type="button" role="menuitem" @click="revealDir(entry.dir)">
-                    <strong class="mono">{{ entry.dir }}</strong>
-                    <small class="muted">{{ entry.files }} 个文件</small>
-                  </button>
-                  <button type="button" class="ghost" @click="revealDirs = null">取消</button>
-                </div>
-                <button class="ghost" type="button" aria-label="关闭详情" title="关闭详情" @click="detail = null">×</button>
-              </header>
-              <!-- 本地条目: 没有来源, 字段全靠人填。不说清楚的话"重新刮削"会像个 bug -->
-              <div v-if="detail.contentType === 'ugc'" class="detail-local">
-                <span class="badge accent">UGC（本地）</span>
-                <span class="muted">手动加入的条目：没有任何来源可刮，整理也不会动它。标题/简介请自己填。</span>
-              </div>
-              <!-- 类型决定刮削路由与整理目录, 所以做成显式可改: 判错时人得能修。
-                   影视条目没有内容类型(域决定一切), 所以这一行对它们不显示 -->
-              <div v-if="!detail.domain || detail.domain === 'av'" class="detail-type">
-                <span class="muted">类型</span>
-                <select
-                  :value="detail.contentType"
-                  aria-label="内容类型"
-                  @change="retypeOne(detail!.key, ($event.target as HTMLSelectElement).value)"
-                >
-                  <option v-for="(label, value) in AV_TYPE_LABEL" :key="value" :value="value">{{ label }}</option>
-                </select>
-                <span class="muted hint">改了会换刮削来源</span>
-              </div>
-
-              <ul>
-                <li
-                  v-for="field in FIELDS"
-                  :key="field"
-                  v-show="(IMAGE_FIELDS.includes(field) || fieldValue(detail, field)) && !LIST_FIELDS.includes(field)"
-                >
-                  <span class="label">{{ FIELD_LABEL[field] }}</span>
-                  <span
-                    v-if="IMAGE_FIELDS.includes(field)"
-                    class="value"
-                    :title="fieldValue(detail, field)"
-                  >
-                    <template v-if="detail.coverUrl">已缓存 ✓</template>
-                    <button
-                      v-else
-                      type="button"
-                      class="chip"
-                      :disabled="busy"
-                      title="从来源下载这一张图, 并复制到视频旁边"
-                      @click="fetchOneImage(detail!.key)"
-                    >
-                      未缓存 · 下载
-                    </button>
-                  </span>
-                  <span
-                    v-else
-                    class="value"
-                    :class="{ link: FILTERABLE_SINGLE.includes(field) }"
-                    :title="FILTERABLE_SINGLE.includes(field) ? '点一下只看这个' : ''"
-                    @click="FILTERABLE_SINGLE.includes(field) && applyFilter(field as FilterKey, fieldValue(detail, field))"
-                  >
-                    {{ fieldValue(detail, field) }}
-                  </span>
-                  <button
-                    class="pin"
-                    type="button"
-                    :class="{ on: detail.pinned.includes(field) }"
-                    :title="detail.pinned.includes(field) ? '已锁定: 重新刮削不覆盖' : '点击锁定'"
-                    :aria-label="detail.pinned.includes(field) ? `解锁${FIELD_LABEL[field]}` : `锁定${FIELD_LABEL[field]}`"
-                    :aria-pressed="detail.pinned.includes(field)"
-                    @click="togglePin(field)"
-                  >
-                    {{ detail.pinned.includes(field) ? "🔒" : "🔓" }}
-                  </button>
-                  <span class="from" :title="`字段来源: ${detail.fieldSources?.[field] ?? '未知'}`">
-                    {{ detail.fieldSources?.[field] ?? "" }}
-                  </span>
-                </li>
-              </ul>
-              <div v-for="field in ['actors', 'directors', 'tags'] as const" :key="field" class="detail-chips">
-                <span class="muted">{{ FIELD_LABEL[field] }}</span>
-                <template v-if="detail[field]?.length">
-                  <button
-                    v-for="value in detail[field]"
-                    :key="value"
-                    type="button"
-                    class="chip"
-                    :title="`只看这个${FIELD_LABEL[field]}`"
-                    @click="applyFilter(field === 'actors' ? 'actor' : field === 'directors' ? 'director' : 'tag', value)"
-                  >
-                    {{ value }}
-                  </button>
-                </template>
-                <span v-else class="muted">—</span>
-              </div>
-              <p class="muted hint">锁定后重新刮削不会覆盖该字段。点片商/厂牌/系列/演员/导演/标签可以筛出同类条目。</p>
-
-              <!-- 影视条目: 季/集展开 + 缺集。集是"内容单位", 与 av 的分集不是一回事 -->
-              <section v-if="detail.domain && detail.domain !== 'av'" class="detail-episodes">
-                <header class="episodes-head">
-                  <strong>集</strong>
-                  <span v-if="episodeView" class="muted">
-                    盘上 {{ episodeView.stats.bound }} / 声明 {{ episodeView.stats.declared }}
-                    <span v-if="episodeView.stats.declared > episodeView.stats.bound" class="warn">
-                      · 缺 {{ episodeView.stats.declared - episodeView.stats.bound }}
-                    </span>
-                  </span>
-                  <span class="spacer" />
-                  <button
-                    type="button"
-                    :disabled="busy || !episodeView || episodeView.stats.declared === 0"
-                    :title="`按播出顺序把文件摊到各季（合集包常见 001…165 这种跨季连续编号）`"
-                    @click="spreadSeasons"
-                  >
-                    摊到各季
-                  </button>
-                  <button type="button" :disabled="busy" @click="openRebindDialog">改绑</button>
-                  <button
-                    v-if="detail?.domain === 'movie' && detail?.key?.startsWith('local:')"
-                    type="button"
-                    :disabled="busy"
-                    title="同一部片被拆成两个条目(手动加的本地条目 + TMDB 条目)时, 把文件并过去; 只做电影"
-                    @click="mergeCurrent"
-                  >
-                    合并到…
-                  </button>
-                  <template v-if="!unbindConfirm">
-                    <button
-                      type="button"
-                      :disabled="busy"
-                      class="danger-ghost"
-                      title="把这个条目名下的文件退回未识别; 磁盘文件不动, 但刮削结果会跟着条目一起删"
-                      @click="unbindConfirm = true"
-                    >
-                      解绑
-                    </button>
-                  </template>
-                  <template v-else>
-                    <span class="warn">文件退回未识别, 刮削结果会删掉。确认?</span>
-                    <button type="button" class="danger" :disabled="busy" @click="unbindCurrent">确认解绑</button>
-                    <button type="button" :disabled="busy" @click="unbindConfirm = false">取消</button>
-                  </template>
-                  <button type="button" :disabled="busy || rescraping" @click="rescrapeShow">
-                    {{ rescraping ? "刮削中…" : "重新刮削" }}
-                  </button>
-                  <span v-if="scrapedNote" class="muted scraped-note">{{ scrapedNote }}</span>
-                </header>
-                <!-- 同一部剧拆成多个目录时, 各目录可能是不同季 (仁医 / 仁医2) -->
-                <div v-if="itemDirs.length > 1" class="item-dirs">
-                  <p class="season-title">来源文件夹</p>
-                  <div v-for="dir in itemDirs" :key="dir.dir" class="item-dir">
-                    <span class="mono" :title="dir.dir">{{ dir.dir.split(/[\\/]/).pop() }}</span>
-                    <span class="muted">
-                      {{ dir.files }} 个文件
-                      <template v-if="dir.episodeFrom !== null"> · 第 {{ dir.episodeFrom }}–{{ dir.episodeTo }} 集</template>
-                      · 第 {{ dir.season ?? "?" }} 季
-                    </span>
-                    <input
-                      v-model="seasonDraft[dir.dir]"
-                      type="number"
-                      min="0"
-                      :placeholder="String(dir.season ?? 1)"
-                      :aria-label="`把 ${dir.dir} 改成第几季`"
-                    />
-                    <button type="button" :disabled="!seasonDraft[dir.dir]" @click="applyDirSeason(dir.dir)">改季</button>
-                    <button type="button" @click="reveal(dir.dir)">打开</button>
-                  </div>
-                  <p class="muted hint">
-                    两个文件夹都指向同一部剧时（例如第一季和第二季），把其中一个改成第 2 季，否则两季的集号会撞在第一季上。
-                  </p>
-                </div>
-
-                <p v-if="undeclaredCount > 0" class="warn">
-                  盘上有 {{ undeclaredCount }} 集不在来源的集列表里（集号可能对不上，点「摊到各季」按播出顺序重排）
-                </p>
-                <p v-if="!episodeView || episodeView.episodes.length === 0" class="muted">
-                  还没有集信息。点「重新刮削」从 TMDB 拉一次。
-                </p>
-                <div v-for="group in seasonGroups" :key="group.season" class="season-group">
-                  <p class="season-title">第 {{ group.season }} 季 · {{ group.episodes.length }} 集</p>
-                  <ul>
-                    <li v-for="episode in group.episodes" :key="`${episode.season}-${episode.episode}`" :class="{ missing: !episode.hasFile }">
-                      <span class="ep mono">E{{ String(episode.episode).padStart(2, "0") }}</span>
-                      <span class="ep-title">{{ episode.title || "（无集名）" }}</span>
-                      <span v-if="episode.undeclared" class="warn" title="来源的集列表里没有这一集">集号对不上</span>
-                      <span v-else-if="!episode.hasFile" class="warn">盘上没有</span>
-                    </li>
-                  </ul>
-                </div>
-              </section>
-              <!-- 图放最后: 字段通常占不满整栏, 让图吃掉剩下的空白, 也就能显示得更大 -->
-              <div v-if="detail.coverUrl" class="detail-cover">
-                <button type="button" class="cover-zoom" :aria-label="`放大 ${detail.number} 的封面`" @click="zoom = detail.coverUrl!">
-                  <img :src="detail.coverUrl" :alt="detail.number" />
-                </button>
-              </div>
-            </aside>
           </div>
 
           <!--
@@ -3814,6 +3968,7 @@ async function testDmm(): Promise<void> {
               <button type="button" class="primary" @click="toggleFilterDrawer(false)">看这 {{ itemTotal }} 条</button>
             </footer>
           </aside>
+          </template>
         </div>
 
         <!-- 未识别 (影视库): 树。目录一层给"整目录"的动作, 文件一层给"就这一个"的动作 -->
@@ -4755,7 +4910,7 @@ async function testDmm(): Promise<void> {
   --radius-xs: 8px; /* 仅限缩略图这类小方块, 12px 会把小图吃掉 */
   --radius-sm: 12px; /* 按钮 / 输入 / 选择器 */
   --radius-md: 16px; /* 卡片 / 图片画框 */
-  --radius-lg: 20px; /* 详情、浮层面板 */
+  --radius-lg: 20px; /* 浮层面板 / 大图弹层 */
   --radius-pill: 999px;
   --ease: cubic-bezier(0.2, 0, 0, 1);
   /* ---- 字阶: 视觉上只有三层 —— 标题(18/16) / 正文(14) / 标签(12) ---- */
@@ -5147,19 +5302,28 @@ h1 {
   text-decoration: underline;
 }
 
+/* 详情里的标签/演员/导演: 可点的胶囊, 点是给列表加筛选条件 */
 .detail-chips {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
-  padding: 8px 12px;
-  border-top: 1px solid var(--line);
+  gap: 8px;
+  padding: 0 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.detail-chips .chip-label {
+  min-width: 88px;
+  font-size: var(--fs-label);
 }
 
 .detail-chips .chip {
+  min-height: 44px;
+  padding: 0 16px;
   cursor: pointer;
-  border-color: var(--line);
+  border-color: var(--line-strong);
   color: var(--text);
+  font-size: var(--fs-body);
 }
 
 /* 页码输入框: 和翻页按钮同高, 窄到只放几位数字 */
@@ -5606,38 +5770,62 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
-/* 详情里的集列表: 季分组, 缺集的那一行轻一点 */
+/* 影视条目的季/集: 跨满详情页两栏, 每季一张卡片, 集在卡片里排网格 */
 .detail-episodes {
-  margin-top: 12px;
+  grid-column: 1 / -1;
+  margin-top: 8px;
+  padding-top: 24px;
   border-top: 1px solid var(--line);
-  padding-top: 12px;
 }
 
 .episodes-head {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: var(--fs-label);
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.episodes-head h3 {
+  margin: 0;
+  font-size: var(--fs-section);
+  font-weight: 600;
 }
 
 .season-title {
-  margin: 12px 0 4px;
+  margin: 0 0 8px;
   color: var(--text-faint);
   font-size: var(--fs-label);
+}
+
+.season-groups {
+  display: grid;
+  gap: 16px;
+}
+
+.season-group {
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
 }
 
 .detail-episodes ul {
   margin: 0;
   padding: 0;
   list-style: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 4px 16px;
 }
 
 .detail-episodes li {
   display: flex;
   gap: 8px;
   align-items: baseline;
-  padding: 4px 0;
-  font-size: var(--fs-label);
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fs-body);
 }
 
 .detail-episodes li.missing .ep-title {
@@ -5777,15 +5965,15 @@ td.suggest-cell {
 
 .reveal-menu {
   position: absolute;
-  top: 44px;
-  right: 8px;
+  top: calc(100% + 4px);
+  right: 0;
   z-index: 30;
   display: grid;
   gap: 4px;
   max-width: 420px;
   padding: 8px;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   background: var(--panel-2);
   box-shadow: 0 12px 28px rgb(0 0 0 / 40%);
 }
@@ -5852,11 +6040,14 @@ td.suggest-cell {
 
 .detail-local {
   display: flex;
-  gap: 8px;
+  gap: 12px;
   align-items: center;
   flex-wrap: wrap;
-  font-size: var(--fs-label);
-  padding: 8px 0;
+  font-size: var(--fs-body);
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
 }
 
 .bind-season {
@@ -6995,21 +7186,49 @@ td.title-cell .title-text {
   line-height: 1.4;
 }
 
-/*
- * 详情底部的图: 做成有边界的"画框", 而不是让图片裸在空白里。
- * - 画框吃掉字段下方剩余高度 (flex:1), 但最小 160px, 窗口再矮也不会压没
- * - 图片不设宽高, 只用 max-*: 小图 (比如 147x200 的缩略图) 保持自然尺寸不被放大糊掉
- * - object-fit: contain 保证任何比例都不裁切
- */
 /* 封面按钮只为了让键盘也能打开大图, 视觉上就是那张图 */
 .cover-zoom {
   display: block;
   width: 100%;
-  height: 100%;
   padding: 0;
   border: none;
+  border-radius: var(--radius-sm);
   background: none;
   cursor: zoom-in;
+}
+
+/* 整页详情: 封面默认展示横版「完整展开图」, 切回竖版封面时同一画框里 contain */
+.cover-zoom img {
+  display: block;
+  margin: 0 auto;
+  width: auto;
+  max-width: 100%;
+  max-height: min(64vh, 620px);
+  object-fit: contain;
+  border-radius: var(--radius-sm);
+  /* 两层克制阴影: 让图从画框里"浮"起来一点, 不是贴纸 */
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.4),
+    0 12px 32px rgba(0, 0, 0, 0.35);
+  transition: transform 260ms var(--ease);
+}
+
+.detail-page .cover-zoom:hover:not(:disabled) {
+  border-color: transparent;
+  background: none;
+}
+
+.detail-page .cover-zoom:hover:not(:disabled) img {
+  transform: scale(1.01);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cover-zoom img {
+    transition: none;
+  }
+  .detail-page .cover-zoom:hover:not(:disabled) img {
+    transform: none;
+  }
 }
 
 .lightbox {
@@ -7058,27 +7277,45 @@ td.title-cell .title-text {
 }
 
 .detail-cover {
-  margin-top: 12px;
-  flex: 1 1 auto;
-  min-height: 160px;
-  padding: 8px;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: center;
+  gap: 8px;
+  padding: 8px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
-  background: var(--bg);
+  background: var(--panel);
 }
 
-.detail-cover img {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
+/* 小海报卡: 不跟 banner 抢大图, 竖版封面保持在看得清的高度 */
+.detail-poster .cover-zoom img {
+  max-height: min(40vh, 420px);
+}
+
+.detail-cover-blank {
+  justify-content: center;
+  min-height: clamp(200px, 28vh, 320px);
+  border-style: dashed;
+}
+
+.cover-blank-initial {
+  color: var(--line-strong);
+  font-size: clamp(40px, 6vw, 72px);
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* 小海报卡下面的次要入口 (放大看完整展开图) */
+.detail-mini-action {
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
-  /* 两层克制阴影: 让图从画框里"浮"起来一点, 不是贴纸 */
-  box-shadow:
-    0 1px 2px rgba(0, 0, 0, 0.4),
-    0 8px 24px rgba(0, 0, 0, 0.35);
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--fs-label);
+  cursor: pointer;
 }
 
 tbody tr {
@@ -7100,50 +7337,254 @@ td.pick {
   font-variant-numeric: tabular-nums;
 }
 
-.detail {
-  width: 320px;
-  flex: none;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--panel);
-  padding: 12px;
-  overflow: auto;
+/* ---------------------------------------------------------------- 整页详情 */
+/*
+ * 详情占满条目内容区 (替换列表/海报墙+工具栏), 不再是挤在右边的 320px 侧栏。
+ * 版式: 顶部一条宽幅头图 (banner) 托着返回/标题/动作, 下面两栏 (左小海报 / 右字段),
+ * 影视的季/集跨两栏。
+ */
+.detail-page {
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: auto;
+  animation: detail-in 220ms var(--ease);
 }
 
-/* 影视条目要装"季 → 集"两列信息, 320px 挤成面条 */
-.detail:has(.detail-episodes) {
-  width: 400px;
+@keyframes detail-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
-.detail header {
+@media (prefers-reduced-motion: reduce) {
+  .detail-page {
+    animation: none;
+  }
+}
+
+/*
+ * 详情头图 (banner): 占满详情页宽度的宽幅图, 高度随窗口 clamp。
+ * 背景优先用完整展开图 (panoramaUrl), 没有就退回竖版封面并模糊处理, 都没有就是纯色渐变。
+ */
+.detail-banner {
   position: relative;
   display: flex;
+  flex-direction: column;
   justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
+  gap: 16px;
+  min-height: clamp(220px, 26vw, 320px);
+  padding: 16px 24px 20px;
+  box-sizing: border-box;
+  overflow: hidden;
+  /* 没图时的底: 纯色渐变头部, 不出现空块 */
+  background: linear-gradient(135deg, var(--panel-2) 0%, var(--panel) 45%, var(--bg) 100%);
+  isolation: isolate;
 }
 
-.detail ul {
-  list-style: none;
+.detail-banner-art {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+}
+
+.detail-banner-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  /* 包装展开图的右半才是正面封面: 焦点偏右, 别把脸裁掉 */
+  object-fit: cover;
+  object-position: 72% 40%;
+}
+
+/* 没有横版展开图: 竖版封面放大模糊当底, 避开 2:3 图直接 cover 裁成一条缝 */
+.detail-banner.is-cover-fallback .detail-banner-img {
+  object-position: 50% 28%;
+  filter: blur(22px) saturate(0.85);
+  transform: scale(1.18);
+}
+
+/* 遮罩: 左侧暗 (压文字) + 底部渐隐到页面底色 (和下面内容自然接上) */
+.detail-banner-scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(90deg, rgb(15 17 21 / 0.86) 0%, rgb(15 17 21 / 0.5) 46%, rgb(15 17 21 / 0.16) 100%),
+    linear-gradient(to top, var(--bg) 0%, rgb(15 17 21 / 0.86) 16%, rgb(15 17 21 / 0.32) 48%, rgb(15 17 21 / 0.5) 100%);
+}
+
+.detail-banner-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.detail-banner-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* 返回入口: 图标 + 文案, 44px 触达 (Esc 同样能回去) */
+.detail-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  /* 头图上的按钮要压得住图: 半透明底 + 毛玻璃 */
+  background: color-mix(in srgb, var(--panel) 82%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--text);
+  font-size: var(--fs-body);
+  cursor: pointer;
+  transition:
+    background 200ms var(--ease),
+    border-color 200ms var(--ease),
+    color 200ms var(--ease);
+}
+
+.detail-page .detail-back:hover:not(:disabled) {
+  background: var(--panel-2);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.detail-back-arrow {
+  font-size: 16px;
+  line-height: 1;
+}
+
+.detail-ident {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.detail-page .detail-number {
   margin: 0;
-  padding: 0;
+  font-size: clamp(16px, 1.4vw, 20px);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+/* banner 上的标题: 这一页的第一眼信息 */
+.detail-banner-title {
+  margin: 0;
+  max-width: 70ch;
+  font-size: clamp(22px, 2.6vw, 34px);
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+  text-shadow: 0 2px 12px rgb(0 0 0 / 0.45);
+}
+
+.detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.reveal-wrap {
+  position: relative;
+}
+
+.detail-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  /* 头图上的按钮要压得住图: 半透明底 + 毛玻璃 */
+  background: color-mix(in srgb, var(--panel) 82%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--text);
+  font-size: var(--fs-body);
+  white-space: nowrap;
+}
+
+.detail-action.danger {
+  border-color: var(--danger-line);
+  background: var(--danger-line);
+  color: var(--text);
+}
+
+.detail-page .detail-action.danger-ghost:hover:not(:disabled) {
+  border-color: var(--danger-line);
+  color: var(--danger);
+}
+
+.unbind-warn {
+  color: var(--warn);
+  font-size: var(--fs-label);
+  white-space: nowrap;
+  text-shadow: 0 1px 2px rgb(0 0 0 / 0.6);
+}
+
+.detail-note {
+  margin: 12px 24px 0;
+  font-size: var(--fs-label);
+}
+
+.detail-body {
+  display: grid;
+  /* 小海报卡只要站住竖版封面的位置 (180–280px), 剩下的宽度都给字段 */
+  grid-template-columns: clamp(180px, 22%, 280px) minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+  width: 100%;
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 24px 24px 48px;
+  box-sizing: border-box;
+}
+
+.detail-visual {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.detail-info {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
 }
 
 .detail-type {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--line);
-  font-size: var(--fs-label);
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  font-size: var(--fs-body);
 }
 
 .detail-type select {
-  padding: 4px 8px;
-  border: 1px solid var(--line);
+  min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
   border-radius: var(--radius-sm);
   background: var(--panel-2);
   color: var(--text);
@@ -7154,67 +7595,132 @@ td.pick {
   font-size: var(--fs-label);
 }
 
-.detail li {
+/* 字段表: 标签 / 值 / 锁定 / 来源 四列。行高 44px 让锁定按钮可点。 */
+.detail-fields {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.detail-fields li {
   display: grid;
-  grid-template-columns: 76px 1fr 20px 42px;
-  gap: 8px;
-  align-items: baseline;
-  padding: 4px 0;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+  grid-template-columns: 88px minmax(0, 1fr) 44px 76px;
+  gap: 12px;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fs-body);
+}
+
+.detail-fields li:last-child {
+  border-bottom: none;
+}
+
+.detail-fields .label {
+  color: var(--muted);
   font-size: var(--fs-label);
 }
 
-.detail .label {
-  color: var(--muted);
-}
-
-.detail .value {
+.detail-fields .value {
   /* 详情是"看全"的地方, 长标题/长简介允许折行, 不要再截断 */
   white-space: normal;
   overflow-wrap: anywhere;
-  line-height: 1.45;
+  line-height: 1.5;
+}
+
+/* 标题已经在 banner 上了; 字段表里的标题行只负责锁定/来源, 用正常字号 */
+/* 可筛字段整格可点: 撑满行高, 点击目标是 44px 而不是一行小字 */
+.detail-fields .value.link {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+}
+
+/* 可筛字段是个 button: 清掉按钮外观, 只留链接色 + 整行热区 */
+.detail-fields button.value.link {
+  justify-content: flex-start;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.detail-page .detail-fields button.value.link:hover:not(:disabled) {
+  border-color: transparent;
+  background: none;
 }
 
 /* 未锁的字段常态不显示锁图标: 每行一个 🔓 是纯噪音 */
-.detail .pin {
+.detail-fields .pin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
   padding: 0;
-  border: none;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
   background: transparent;
-  font-size: var(--fs-label);
+  font-size: var(--fs-body);
   opacity: 0;
-  transition: opacity 150ms var(--ease);
+  transition:
+    opacity 200ms var(--ease),
+    background 200ms var(--ease);
 }
 
-.detail li:hover .pin,
-.detail li:focus-within .pin {
+.detail-fields li:hover .pin,
+.detail-fields li:focus-within .pin {
   opacity: 0.6;
 }
 
+.detail-fields .pin:hover:not(:disabled) {
+  opacity: 1;
+  border-color: var(--line-strong);
+  background: var(--panel-2);
+}
+
 /* 锁住的必须一直看得见 —— 它解释"为什么这个字段重刮也不变" */
-.detail .pin.on {
+.detail-fields li .pin.on {
   opacity: 1;
 }
 
-/* 来源在每行都重复同一个值, 常态显示只是噪音: 悬停该行才亮出来 */
-.detail li .from {
-  opacity: 0;
-  transition: opacity 150ms var(--ease);
-}
-
-.detail li:hover .from,
-.detail li:focus-within .from {
-  opacity: 1;
-}
-
-.detail .from {
+/* 来源: 全页有空间, 常态就标出来 (以前窄侧栏里只能靠悬停) */
+.detail-fields .from {
   color: var(--text-faint);
   font-family: ui-monospace, monospace;
   font-size: var(--fs-label);
   text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.8;
+  transition: opacity 200ms var(--ease);
 }
 
-.detail .hint {
-  margin: 12px 0 0;
+.detail-fields li:hover .from,
+.detail-fields li:focus-within .from {
+  opacity: 1;
+}
+
+.detail-hint {
+  margin: 0;
+  font-size: var(--fs-label);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .detail-back,
+  .detail-fields .pin,
+  .detail-fields .from {
+    transition: none;
+  }
+  .detail-page .detail-back:hover:not(:disabled) {
+    transform: none;
+  }
 }
 
 .check {

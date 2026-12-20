@@ -49,6 +49,8 @@ import {
   findLibrary,
   findResources,
   findSidecarImagesAsync,
+  cachedPanorama,
+  cachedWideThumb,
   resourceDir,
   getItem,
   listItems,
@@ -1792,9 +1794,19 @@ function registerIpc(): void {
   handle("item:get", async (_event, number: string) => {
     const rt = mustRuntime();
     const item = getItem(rt, number);
-    // 详情面板要显示图, 与列表用同一套解析 (缓存 → 视频旁现成图)
+    // 详情页要显示图, 与列表用同一套解析 (缓存 → 视频旁现成图)
     if (!item) return null;
-    return { ...item, coverUrl: (await coverUrlsFor(rt, [item], await reachableLibraryIds(rt))).get(item.key) ?? null };
+    const coverUrl = (await coverUrlsFor(rt, [item], await reachableLibraryIds(rt))).get(item.key) ?? null;
+    //
+    // 详情页另外要一张横版「完整展开图」: 番号域是包装展开图原图, 影视域是 TMDB 横版 backdrop。
+    // 只在这一个条目的详情请求里算 (列表页不需要, 100 条都去读盘解析图片尺寸会把主线程堵住)。
+    // 仅作界面预览/放大用 —— 整理与 Emby 的 poster 位仍然读 cachedPoster, 不读这张。
+    const wide = item.domain && item.domain !== "av" ? cachedWideThumb(rt, item) : cachedPanorama(rt, item);
+    return {
+      ...item,
+      coverUrl,
+      panoramaUrl: wide ? versioned("kura-res", wide.path, wide.mtime) : null,
+    };
   });
 
   handle("item:update", (_event, input: { key: string; pin?: string[]; unpin?: string[] }) =>
