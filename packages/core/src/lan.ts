@@ -752,6 +752,53 @@ export function relativeSeekInBuffered(
   return null;
 }
 
+/** 转码 MSE 预读目标 (秒): 领先播放点约 2 分钟, 让连续 ±10 秒跳/拖动大多落在缓冲内秒跳。
+ * 代价是 1080p H.264 缓存在内存里约几十 MB; 同时转码会话数仍由服务端并发上限约束。 */
+export const TRANSCODE_BUFFER_AHEAD_SEC = 120;
+/** QuotaExceededError 回收旧数据时保留在播放点之后的回看余量 (秒)。 */
+export const TRANSCODE_KEEP_BACK_SEC = 10;
+/** 配额不足时会话预读目标的降级下限 (秒): 再低就失去缓冲内秒跳的意义。 */
+export const TRANSCODE_MIN_BUFFER_AHEAD_SEC = 20;
+/** 回收旧数据的最小可删跨度 (秒): 太小就不做无效 remove。 */
+const QUOTA_EVICT_MIN_SPAN_SEC = 1;
+
+/**
+ * QuotaExceededError 时规划回收播放点之前旧数据的 remove 终点 (秒)。
+ * 保留 keepBackSec 秒回看余量; 没有足够旧数据可删 (如刚起播 / 已回收过) 时返回 null,
+ * 由调用方改走会话预读目标降级 + 等待播放消化。
+ */
+export function planQuotaEviction(
+  bufferedStart: number,
+  currentTime: number,
+  keepBackSec: number = TRANSCODE_KEEP_BACK_SEC,
+): number | null {
+  if (!Number.isFinite(bufferedStart) || !Number.isFinite(currentTime)) return null;
+  const keepBack = Number.isFinite(keepBackSec) && keepBackSec >= 0 ? keepBackSec : TRANSCODE_KEEP_BACK_SEC;
+  const end = currentTime - keepBack;
+  if (end <= 0) return null;
+  if (end - bufferedStart < QUOTA_EVICT_MIN_SPAN_SEC) return null;
+  return end;
+}
+
+/**
+ * 配额仍不足时下调会话预读目标: 每次至少砍 10 秒, 且不高于「当前缓冲领先 - 10 秒」,
+ * 不低于 minAheadSec, 避免原地打转或把缓冲目标降到失去秒跳意义。
+ */
+export function degradeBufferAhead(
+  targetAheadSec: number,
+  currentAheadSec: number,
+  minAheadSec: number = TRANSCODE_MIN_BUFFER_AHEAD_SEC,
+): number {
+  const target = Number.isFinite(targetAheadSec) && targetAheadSec > 0 ? targetAheadSec : TRANSCODE_BUFFER_AHEAD_SEC;
+  const floor = Number.isFinite(minAheadSec) && minAheadSec > 0
+    ? Math.min(minAheadSec, target)
+    : Math.min(TRANSCODE_MIN_BUFFER_AHEAD_SEC, target);
+  const ahead = Number.isFinite(currentAheadSec) ? currentAheadSec : 0;
+  let next = Math.min(target - 10, ahead - 10);
+  if (!Number.isFinite(next)) next = target - 10;
+  return Math.max(floor, Math.floor(next));
+}
+
 export interface TranscodeArgsInput {
   inputPath: string;
   startSec: number;
@@ -3626,7 +3673,13 @@ svg { display: block; flex: none; }
   // MSE 转码播放 (ADR 0013): H.264 High 4.2 + AAC-LC, 与服务端 ffmpeg 参数对应。
   var MSE_MIME = 'video/mp4; codecs="avc1.64002A, mp4a.40.2"';
   // 预读上限 (秒): 缓冲区已经跑在播放点前面这么多时就暂停读网络, 防 OOM。
-  var TRANSCODE_BUFFER_AHEAD = 30;
+  // 120s 让连续 ±10s 跳/拖动基本都在缓冲内秒跳; 1080p H.264 约几十 MB,
+  // 会话数由服务端并发上限约束。配额不足时会按会话降级 session.bufferAhead。
+  var TRANSCODE_BUFFER_AHEAD = 120;
+  var TRANSCODE_KEEP_BACK = 10;
+  var TRANSCODE_MIN_BUFFER_AHEAD = 20;
+  var TRANSCODE_QUOTA_RETRY_MS = 400;
+  var TRANSCODE_QUOTA_STALL_MS = 8000;
   var capabilitiesState = { loaded: false, promise: null, transcode: false, ffmpeg: false, ffprobe: false };
   var playerState = {
     lastFile: null,
@@ -3910,6 +3963,7 @@ svg { display: block; flex: none; }
     if (!session) return;
     session.aborted = true;
     if (session.roomTimer) { clearTimeout(session.roomTimer); session.roomTimer = null; }
+    if (session.appendTimer) { clearTimeout(session.appendTimer); session.appendTimer = null; }
     if (session.roomResolve) { try { session.roomResolve(); } catch (err) {} }
     if (session.resolveAppend) { try { session.resolveAppend(); } catch (err) {} }
     try { session.controller.abort(); } catch (err) {}
@@ -4048,7 +4102,28 @@ svg { display: block; flex: none; }
     }
     return 0;
   }
-  /** 缓冲区已经领先播放点足够多 (或会话已结束) 时才放行下一次读网络。 */
+  /** 规划 QuotaExceeded 时回收旧数据的 remove 终点 (秒), 无可回收返回 null; 与 core 导出的 planQuotaEviction 同规则。 */
+  function planQuotaEviction(bufferedStart, currentTime, keepBack) {
+    if (!isFinite(bufferedStart) || !isFinite(currentTime)) return null;
+    var kb = keepBack === undefined ? TRANSCODE_KEEP_BACK : keepBack;
+    if (!isFinite(kb) || kb < 0) kb = TRANSCODE_KEEP_BACK;
+    var end = currentTime - kb;
+    if (end <= 0) return null;
+    if (end - bufferedStart < 1) return null;
+    return end;
+  }
+  /** 下调本次会话预读目标: 至少砍 10s, 不高于当前领先 - 10s, 下限 20s; 与 core 导出的 degradeBufferAhead 同规则。 */
+  function degradeBufferAhead(targetAhead, currentAhead, minAhead) {
+    var target = isFinite(targetAhead) && targetAhead > 0 ? targetAhead : TRANSCODE_BUFFER_AHEAD;
+    var floor = isFinite(minAhead) && minAhead > 0
+      ? Math.min(minAhead, target)
+      : Math.min(TRANSCODE_MIN_BUFFER_AHEAD, target);
+    var ahead = isFinite(currentAhead) ? currentAhead : 0;
+    var next = Math.min(target - 10, ahead - 10);
+    if (!isFinite(next)) next = target - 10;
+    return Math.max(floor, Math.floor(next));
+  }
+  /** 缓冲区已经领先播放点足够多 (达到会话目标, 或会话已结束) 时才放行下一次读网络。 */
   function waitForBufferRoom(session) {
     return new Promise(function (resolve) {
       var settle = function () {
@@ -4059,7 +4134,8 @@ svg { display: block; flex: none; }
       session.roomResolve = settle;
       var check = function () {
         if (!isCurrentSession(session)) { settle(); return; }
-        if (bufferAheadSec() >= TRANSCODE_BUFFER_AHEAD) {
+        var target = isFinite(session.bufferAhead) && session.bufferAhead > 0 ? session.bufferAhead : TRANSCODE_BUFFER_AHEAD;
+        if (bufferAheadSec() >= target) {
           session.roomTimer = setTimeout(check, 400);
           return;
         }
@@ -4068,35 +4144,116 @@ svg { display: block; flex: none; }
       check();
     });
   }
-  /** 把一块 fMP4 数据 append 进 SourceBuffer: 等 updateend, 处理 updating/QuotaExceeded。 */
+  /**
+   * 把一块 fMP4 数据 append 进 SourceBuffer: 等 updateend, 处理 updating/QuotaExceeded。
+   * 配额不足时先回收播放点之前 keepBack 之外的旧数据, 等 updateend 重试 append;
+   * 若仍写不进 (如刚起播没有旧数据可删), 降级本次会话 bufferAhead 并轮询等播放消化后再写同一块,
+   * 期间暂停读网络 (自然背压), 不直接让会话失败; 只有播放停住仍持续写不进才报错。
+   */
   function appendTranscodeChunk(session, chunk) {
     return new Promise(function (resolve) {
       if (!isCurrentSession(session) || !session.sourceBuffer) { resolve(); return; }
       var sb = session.sourceBuffer;
       var settled = false;
+      var retryTimer = null;
+      var quotaStalledSince = 0;
+      var lastQuotaCurrent = -1;
       var finish = function () {
         if (settled) return;
         settled = true;
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          if (session.appendTimer === retryTimer) session.appendTimer = null;
+          retryTimer = null;
+        }
         if (session.resolveAppend === finish) session.resolveAppend = null;
         resolve();
       };
       session.resolveAppend = finish;
-      var write = function () {
+      var scheduleRetry = function (fn) {
+        if (settled) return;
+        if (retryTimer) clearTimeout(retryTimer);
+        var timer = setTimeout(function () {
+          if (session.appendTimer === timer) session.appendTimer = null;
+          retryTimer = null;
+          fn();
+        }, TRANSCODE_QUOTA_RETRY_MS);
+        retryTimer = timer;
+        session.appendTimer = timer;
+      };
+      var write;
+      var waitForQuotaRoom = function () {
         if (!isCurrentSession(session) || !session.sourceBuffer) { finish(); return; }
+        var target = isFinite(session.bufferAhead) && session.bufferAhead > 0 ? session.bufferAhead : TRANSCODE_BUFFER_AHEAD;
+        var next = degradeBufferAhead(target, bufferAheadSec());
+        if (next < target) session.bufferAhead = next;
+        if (player.ended) {
+          failSession(session, "浏览器播放缓冲已满，无法继续转码播放。");
+          finish();
+          return;
+        }
+        var ct = isFinite(player.currentTime) ? player.currentTime : 0;
+        if (!player.paused) {
+          if (lastQuotaCurrent < 0 || Math.abs(ct - lastQuotaCurrent) > 0.05) {
+            lastQuotaCurrent = ct;
+            quotaStalledSince = Date.now();
+          } else if (quotaStalledSince && Date.now() - quotaStalledSince > TRANSCODE_QUOTA_STALL_MS) {
+            failSession(session, "浏览器播放缓冲已满，无法继续转码播放。");
+            finish();
+            return;
+          }
+        } else {
+          lastQuotaCurrent = -1;
+          quotaStalledSince = 0;
+        }
+        scheduleRetry(function () {
+          if (!isCurrentSession(session) || !session.sourceBuffer) { finish(); return; }
+          var buffered = session.sourceBuffer.buffered;
+          var start = buffered && buffered.length ? buffered.start(0) : Number.NaN;
+          var end = planQuotaEviction(start, isFinite(player.currentTime) ? player.currentTime : 0);
+          if (end !== null) {
+            try {
+              if (session.sourceBuffer.updating) {
+                session.sourceBuffer.addEventListener("updateend", function () {
+                  scheduleRetry(function () { if (write) write(); });
+                }, { once: true });
+                return;
+              }
+              session.sourceBuffer.remove(0, end);
+              session.sourceBuffer.addEventListener("updateend", function () {
+                scheduleRetry(function () { if (write) write(); });
+              }, { once: true });
+              return;
+            } catch (err) {}
+          }
+          if (write) write();
+        });
+      };
+      write = function () {
+        if (!isCurrentSession(session) || !session.sourceBuffer) { finish(); return; }
+        if (sb.updating) {
+          sb.addEventListener("updateend", write, { once: true });
+          return;
+        }
         try {
           sb.appendBuffer(chunk);
         } catch (err) {
           if (err && err.name === "QuotaExceededError") {
-            var ct = isFinite(player.currentTime) ? player.currentTime : 0;
-            if (ct > 30) {
+            var buffered = sb.buffered;
+            var start = buffered && buffered.length ? buffered.start(0) : Number.NaN;
+            var removeEnd = planQuotaEviction(start, isFinite(player.currentTime) ? player.currentTime : 0);
+            if (removeEnd !== null) {
               try {
-                sb.remove(0, ct - 10);
+                if (sb.updating) {
+                  sb.addEventListener("updateend", write, { once: true });
+                  return;
+                }
+                sb.remove(0, removeEnd);
                 sb.addEventListener("updateend", write, { once: true });
                 return;
               } catch (err2) {}
             }
-            failSession(session, "浏览器播放缓冲已满，无法继续转码播放。");
-            finish();
+            waitForQuotaRoom();
             return;
           }
           failSession(session, "转码数据写入失败：" + ((err && err.message) || "未知错误"));
@@ -4113,7 +4270,7 @@ svg { display: block; flex: none; }
       }
     });
   }
-  /** 逐 chunk 读转码流并追加: 每块等 append 完成 + 预读够 30s 才读下一块 (自然背压)。 */
+  /** 逐 chunk 读转码流并追加: 每块等 append 完成 + 预读够会话目标 (默认 120s) 才读下一块 (自然背压)。 */
   function pumpTranscode(session) {
     if (!isCurrentSession(session) || !session.reader) return Promise.resolve();
     return session.reader.read().then(function (result) {
@@ -4242,7 +4399,9 @@ svg { display: block; flex: none; }
       aborted: false,
       roomTimer: null,
       roomResolve: null,
-      resolveAppend: null
+      resolveAppend: null,
+      appendTimer: null,
+      bufferAhead: TRANSCODE_BUFFER_AHEAD
     };
     transcode.session = session;
     if (playbackState.file === file) {

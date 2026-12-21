@@ -16,6 +16,8 @@ import {
   classifyDirectPlay,
   classifyLanRoute,
   contentTypeForPath,
+  degradeBufferAhead,
+  planQuotaEviction,
   generateLanToken,
   ifRangeMatches,
   isNotModified,
@@ -38,6 +40,9 @@ import {
   relativeSeekInBuffered,
   siblingProbeBinary,
   startLanServer,
+  TRANSCODE_BUFFER_AHEAD_SEC,
+  TRANSCODE_KEEP_BACK_SEC,
+  TRANSCODE_MIN_BUFFER_AHEAD_SEC,
   type MediaProbeInfo,
 } from "../src/lan";
 import {
@@ -852,6 +857,52 @@ describe("转码播放: 缓冲内秒跳", () => {
     expect(relativeSeekInBuffered(ranges, 100, 115)).toBeNull();
     expect(relativeSeekInBuffered(ranges, 100, 145)).toBeNull();
     expect(relativeSeekInBuffered(ranges, 100, 95)).toBeNull();
+  });
+
+  test("planQuotaEviction: 保留回看余量回收旧数据, 无足够旧数据返回 null", () => {
+    // 默认保留 10s 回看: 播放到 60s、缓冲从 0 开始时删到 50s
+    expect(planQuotaEviction(0, 60)).toBe(50);
+    expect(planQuotaEviction(0, 60, TRANSCODE_KEEP_BACK_SEC)).toBe(50);
+    // 自定义余量
+    expect(planQuotaEviction(0, 60, 5)).toBe(55);
+    expect(planQuotaEviction(10, 60, 10)).toBe(50);
+    // 刚起播 / 播放点离起点不足 keepBack: 没有可回收旧数据
+    expect(planQuotaEviction(0, 10)).toBeNull();
+    expect(planQuotaEviction(0, 5)).toBeNull();
+    expect(planQuotaEviction(0, 0)).toBeNull();
+    // 已经回收过, 缓冲起点贴着 remove 终点 (跨度不足 1s): 不做无效 remove
+    expect(planQuotaEviction(49.5, 60)).toBeNull();
+    expect(planQuotaEviction(50, 60)).toBeNull();
+    expect(planQuotaEviction(50.5, 60)).toBeNull();
+    expect(planQuotaEviction(48.5, 60)).toBe(50);
+    // 非法/缺失输入
+    expect(planQuotaEviction(Number.NaN, 60)).toBeNull();
+    expect(planQuotaEviction(0, Number.NaN)).toBeNull();
+    expect(planQuotaEviction(0, 60, -1)).toBe(50);
+    expect(planQuotaEviction(0, 60, Number.NaN)).toBe(50);
+  });
+
+  test("degradeBufferAhead: 每次至少砍 10s, 不高于当前领先-10s, 下限 20s", () => {
+    expect(TRANSCODE_BUFFER_AHEAD_SEC).toBe(120);
+    expect(TRANSCODE_MIN_BUFFER_AHEAD_SEC).toBe(20);
+    // 120s 目标遇到配额不足 (当前领先 80s): 降到 70s
+    expect(degradeBufferAhead(120, 80)).toBe(70);
+    expect(degradeBufferAhead(120, 78)).toBe(68);
+    // 当前领先很高时也要至少砍 10s
+    expect(degradeBufferAhead(120, 118)).toBe(108);
+    expect(degradeBufferAhead(120, 119)).toBe(109);
+    // 当前领先很低也保底 20s
+    expect(degradeBufferAhead(120, 5)).toBe(20);
+    expect(degradeBufferAhead(120, 0)).toBe(20);
+    // 逐次降级直到下限, 不会低于 20s
+    expect(degradeBufferAhead(70, 69)).toBe(59);
+    expect(degradeBufferAhead(21, 20)).toBe(20);
+    expect(degradeBufferAhead(20, 19)).toBe(20);
+    // 非法输入回退到安全值
+    expect(degradeBufferAhead(Number.NaN, 80)).toBe(70);
+    expect(degradeBufferAhead(120, Number.NaN)).toBe(20);
+    expect(degradeBufferAhead(120, 80, 50)).toBe(70);
+    expect(degradeBufferAhead(120, 30, 50)).toBe(50);
   });
 
   test("clampPlaybackTarget: [0, duration-0.1], 非法回 0", () => {
