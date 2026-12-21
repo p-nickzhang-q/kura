@@ -869,184 +869,997 @@ const LAN_PLAYER_PAGE = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0f1115">
-<title>Kura 手机播放</title>
+<meta name="theme-color" content="#090B0F">
+<link rel="icon" href="data:,">
+<title>Kura 远程播放</title>
 <style>
-:root { color-scheme: dark; --bg:#0f1115; --panel:#171b23; --panel2:#1e232d; --line:#262b35; --text:#e6e8ee; --muted:#8b93a7; --accent:#5b8cff; --danger:#ff7b72; }
+:root {
+  color-scheme: dark;
+  --bg: #090B0F;
+  --surface: #11151C;
+  --surface-2: #171C26;
+  --text: #F4F6FA;
+  --muted: #A2ADBF;
+  --faint: #778296;
+  --accent: #7C96FF;
+  --ink: #0A0D14;
+  --ok: #58D39B;
+  --warm: #E6B56B;
+  --violet: #8E7CF0;
+  --rose: #C77D9A;
+  --teal: #4FB0C6;
+  --sand: #D9C7A3;
+  --danger: #FF7B72;
+  --line: rgba(244, 246, 250, 0.08);
+  --line-strong: rgba(244, 246, 250, 0.14);
+  --glass: rgba(17, 21, 28, 0.72);
+  --radius-sm: 10px;
+  --radius: 16px;
+  --radius-lg: 24px;
+  --pill: 999px;
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.32), 0 8px 24px rgba(0, 0, 0, 0.24);
+  --shadow-2: 0 2px 4px rgba(0, 0, 0, 0.36), 0 20px 56px rgba(0, 0, 0, 0.42);
+  --font-display: "Space Grotesk", "Inter", "Noto Sans SC", system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-body: "Inter", "Noto Sans SC", system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
 * { box-sizing: border-box; }
-/* hidden 属性是布尔语义: 作者样式里的 .filter-panel{display:flex} / .badge{display:inline-flex}
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  min-height: 100vh;
+}
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(720px 420px at 18% -8%, rgba(124, 150, 255, 0.12), transparent 65%),
+    radial-gradient(560px 360px at 92% 8%, rgba(199, 125, 154, 0.07), transparent 64%);
+}
+body.modal-open { overflow: hidden; }
+button, input { font: inherit; }
+button { cursor: pointer; }
+a { color: inherit; text-decoration: none; }
+::selection { background: rgba(124, 150, 255, 0.32); color: var(--text); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
+svg { display: block; flex: none; }
+/* hidden 属性是布尔语义: 作者样式里的 .sheet{display:flex} / .badge{display:inline-flex}
    会覆盖 UA 的 [hidden]{display:none}, 所以这里必须强制隐藏所有带 hidden 的元素。 */
 [hidden] { display: none !important; }
-html, body { margin:0; padding:0; background:var(--bg); color:var(--text); font-family:ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif; }
-body.modal-open { overflow:hidden; }
-button, input { font:inherit; }
-button { cursor:pointer; border:1px solid var(--line); background:var(--panel2); color:var(--text); border-radius:10px; padding:10px 14px; min-height:42px; }
-button:active { transform:translateY(1px); }
-button.primary { background:var(--accent); color:#0f1115; border-color:var(--accent); font-weight:600; }
-button.ghost { background:transparent; }
-input[type=search] { width:100%; min-width:0; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:10px; padding:11px 12px; outline:none; }
-input[type=search]:focus { border-color:var(--accent); }
-#app { max-width:960px; margin:0 auto; padding:14px 14px calc(24px + env(safe-area-inset-bottom)); }
-.top { display:flex; align-items:center; gap:10px; justify-content:space-between; margin:4px 0 12px; }
-.top h1 { margin:0; font-size:21px; letter-spacing:.5px; }
-.sub { margin:2px 0 0; color:var(--muted); font-size:12px; }
-.crumb { color:var(--muted); font-size:13px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.search-row { display:flex; gap:8px; margin-bottom:12px; }
-.search { display:flex; gap:8px; flex:1; min-width:0; }
-.search input { flex:1; }
-.filter-open { position:relative; min-width:64px; white-space:nowrap; }
-.badge { display:inline-flex; align-items:center; justify-content:center; min-width:18px; height:18px; padding:0 5px; margin-left:5px; border-radius:999px; background:var(--accent); color:#0f1115; font-size:11px; font-weight:700; line-height:1; vertical-align:middle; }
-.banner { margin:0 0 12px; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--panel); color:var(--muted); font-size:13px; line-height:1.5; }
-.banner.warn { color:#e5b567; border-color:#4a3f2a; }
-.status { color:var(--muted); font-size:13px; margin:8px 0; min-height:18px; }
-.status.warn { color:#e5b567; }
-.active-filters { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 12px; }
-.chip { display:inline-flex; align-items:center; min-height:40px; padding:7px 11px; border-radius:999px; background:var(--panel2); border:1px solid var(--line); color:var(--text); font-size:12px; line-height:1.2; }
-.chip-clear { border-color:var(--danger); color:var(--danger); }
-.cards { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:12px; }
-.card { display:flex; flex-direction:column; padding:0; overflow:hidden; text-align:left; border-radius:14px; background:var(--panel); border:1px solid var(--line); }
-.thumb { display:flex; width:100%; aspect-ratio:2/3; align-items:center; justify-content:center; background:var(--panel2); overflow:hidden; }
-.thumb img { width:100%; height:100%; object-fit:cover; display:block; }
-.ph { display:flex; align-items:center; justify-content:center; width:100%; height:100%; color:var(--muted); font-size:12px; }
-.card-info { display:block; padding:9px 10px 11px; min-width:0; }
-.card-title { display:block; font-size:13px; line-height:1.35; overflow:hidden; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
-.card-meta { display:block; margin-top:5px; color:var(--muted); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.more { width:100%; margin-top:14px; }
-.player { position:sticky; top:0; z-index:2; background:var(--bg); padding:8px 0 10px; border-bottom:1px solid var(--line); margin-bottom:10px; }
-.player video { width:100%; max-height:56vh; background:#000; border-radius:10px; display:block; }
-.player-buffer { position:absolute; top:18px; right:10px; z-index:1; padding:4px 9px; border-radius:999px; background:rgba(0,0,0,.65); color:#fff; font-size:12px; line-height:1.3; pointer-events:none; }
-.player-bar { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:8px; }
-.player-name { color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
-.detail { padding-top:4px; }
-.hero { width:100%; max-height:320px; object-fit:contain; background:var(--panel); border-radius:12px; display:block; }
-.hero-ph { display:flex; width:100%; height:180px; align-items:center; justify-content:center; color:var(--muted); background:var(--panel); border-radius:12px; font-size:13px; }
-.detail h2 { margin:14px 0 6px; font-size:19px; line-height:1.4; }
-.meta { color:var(--muted); font-size:13px; line-height:1.6; word-break:break-word; }
-.kv { margin-top:10px; font-size:13px; line-height:1.7; color:var(--text); }
-.kv b { color:var(--muted); font-weight:500; margin-right:6px; }
-.plot { margin-top:12px; color:var(--text); font-size:14px; line-height:1.7; white-space:pre-wrap; }
-.section-title { margin:20px 0 8px; font-size:14px; color:var(--muted); font-weight:600; }
-.files { display:flex; flex-direction:column; gap:10px; }
-.file { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:12px; }
-.file-name { font-size:13px; line-height:1.45; word-break:break-all; }
-.file-meta { color:var(--muted); font-size:12px; margin-top:4px; }
-.file-actions { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }
-.file-actions button { flex:1; min-width:120px; }
-.empty { padding:28px 16px; text-align:center; color:var(--muted); font-size:14px; line-height:1.7; border:1px dashed var(--line); border-radius:12px; }
-.scrim { position:fixed; inset:0; z-index:20; background:rgba(0,0,0,.58); }
-.filter-panel { position:fixed; left:0; right:0; bottom:0; z-index:21; display:flex; flex-direction:column; max-height:90vh; background:var(--panel); border-top:1px solid var(--line); border-radius:16px 16px 0 0; }
-.filter-head { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 14px; border-bottom:1px solid var(--line); }
-.filter-head h2 { margin:0; font-size:16px; }
-.filter-head button { min-width:42px; padding:8px 12px; }
-.filter-body { flex:1; overflow-y:auto; padding:10px 14px 16px; -webkit-overflow-scrolling:touch; }
-.filter-foot { display:flex; gap:10px; padding:10px 14px calc(12px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); background:var(--panel); }
-.filter-foot button { flex:1; min-height:44px; }
-.fgroup { margin:0 0 16px; }
-.fgroup h3 { margin:0 0 8px; font-size:13px; color:var(--muted); font-weight:600; }
-.fgroup .hint { color:var(--muted); font-weight:400; font-size:11px; margin-left:6px; }
-.fsearch { margin-bottom:2px; }
-.chips { display:flex; flex-wrap:wrap; gap:8px; }
-.opt { min-height:40px; padding:8px 12px; border-radius:999px; background:var(--panel2); border:1px solid var(--line); color:var(--text); font-size:13px; line-height:1.25; }
-.opt.on { border-color:var(--accent); background:rgba(91,140,255,.18); color:#cfe0ff; }
-.opt .n { color:var(--muted); margin-left:5px; font-size:11px; }
-.fempty { color:var(--muted); font-size:12px; padding:4px 0; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+
+/* ---------- buttons & controls ---------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  transition: transform 180ms ease, background-color 180ms ease, border-color 180ms ease, color 180ms ease;
+}
+.btn:active { transform: scale(0.97); }
+.btn:disabled { opacity: 0.55; cursor: default; }
+.btn-primary { background: var(--accent); color: var(--ink); }
+.btn-primary:hover { background: rgba(124, 150, 255, 0.88); }
+.btn-ghost { background: rgba(244, 246, 250, 0.05); border-color: var(--line); color: var(--text); }
+.btn-ghost:hover { background: rgba(244, 246, 250, 0.1); border-color: var(--line-strong); }
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(244, 246, 250, 0.04);
+  color: var(--muted);
+  flex: none;
+  transition: transform 180ms ease, background-color 180ms ease, color 180ms ease;
+}
+.icon-btn:hover { background: rgba(244, 246, 250, 0.09); color: var(--text); }
+.icon-btn:active { transform: scale(0.96); }
+.badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: var(--pill);
+  background: var(--accent);
+  color: var(--ink);
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 0 12px;
+  border-radius: var(--pill);
+  border: 1px solid var(--line);
+  background: rgba(10, 13, 20, 0.55);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  backdrop-filter: blur(8px);
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: var(--pill);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease, transform 180ms ease;
+}
+.chip:hover { color: var(--text); border-color: var(--line-strong); }
+.chip:active { transform: scale(0.97); }
+.chip.on { color: var(--text); border-color: rgba(124, 150, 255, 0.55); background: rgba(124, 150, 255, 0.14); }
+.chip .n { color: var(--faint); font-size: 12px; font-weight: 500; }
+.chip-x { color: var(--faint); font-size: 14px; margin-left: 2px; }
+.chip-clear { border-color: transparent; background: transparent; color: var(--accent); padding: 0 8px; }
+.chip-clear:hover { color: var(--text); background: rgba(244, 246, 250, 0.06); }
+
+/* ---------- layout ---------- */
+.shell {
+  position: relative;
+  display: grid;
+  grid-template-columns: 248px minmax(0, 1fr);
+  min-height: 100vh;
+}
+.rail {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  padding: 28px 20px 20px;
+  border-right: 1px solid var(--line);
+  background: linear-gradient(180deg, rgba(17, 21, 28, 0.86), rgba(9, 11, 15, 0.9));
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+.brand { display: flex; align-items: center; gap: 12px; padding: 0 4px; }
+.brand-mark {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent);
+  color: var(--ink);
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 700;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 20px rgba(124, 150, 255, 0.25);
+  flex: none;
+}
+.brand-title { font-family: var(--font-display); font-size: 20px; font-weight: 700; letter-spacing: 0.02em; line-height: 1.2; }
+.brand-sub { color: var(--faint); font-size: 12px; margin-top: 2px; }
+.rail-nav { display: flex; flex-direction: column; gap: 4px; flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; }
+.rail-label { color: var(--faint); font-size: 12px; font-weight: 600; letter-spacing: 0.08em; padding: 20px 12px 8px; }
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 500;
+  text-align: left;
+  transition: background-color 180ms ease, color 180ms ease;
+}
+.nav-item:hover { background: rgba(244, 246, 250, 0.06); color: var(--text); }
+.nav-item.on { background: rgba(124, 150, 255, 0.14); color: var(--text); }
+.nav-item .nav-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-item .nav-n { margin-left: auto; color: var(--faint); font-family: var(--font-display); font-size: 12px; }
+.nav-item.on .nav-n { color: var(--accent); }
+.rail-foot { border-top: 1px solid var(--line); padding-top: 16px; display: flex; flex-direction: column; gap: 8px; }
+.conn { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13px; font-weight: 500; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 4px rgba(88, 211, 155, 0.14); flex: none; }
+.rail-note { color: var(--faint); font-size: 12px; line-height: 1.5; padding-left: 16px; }
+
+.content { min-width: 0; padding: 24px 40px 56px; }
+.topbar { display: flex; align-items: center; gap: 12px; margin-bottom: 32px; }
+.m-brand { display: none; }
+.search {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  max-width: 560px;
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: rgba(17, 21, 28, 0.78);
+  color: var(--faint);
+  transition: border-color 180ms ease, background-color 180ms ease;
+}
+.search:focus-within { border-color: rgba(124, 150, 255, 0.55); background: var(--surface); }
+.search input {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+}
+.search input::placeholder { color: var(--faint); }
+.search kbd {
+  font-family: var(--font-body);
+  font-size: 12px;
+  color: var(--faint);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px 8px;
+  background: rgba(244, 246, 250, 0.04);
+}
+.top-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.lib-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+.eyebrow { color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: 0.08em; margin: 0 0 8px; }
+.lib-head h1 { font-family: var(--font-display); font-size: clamp(28px, 3vw, 36px); font-weight: 600; letter-spacing: -0.01em; line-height: 1.1; margin: 0; }
+.lib-count { color: var(--faint); font-size: 13px; white-space: nowrap; margin: 0; }
+.lib-count strong { color: var(--text); font-family: var(--font-display); font-size: 15px; }
+.active-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 24px; }
+.active-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 12px 0 16px;
+  border-radius: var(--pill);
+  border: 1px solid rgba(124, 150, 255, 0.32);
+  background: rgba(124, 150, 255, 0.1);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 180ms ease, border-color 180ms ease, transform 180ms ease;
+}
+.active-chip:hover { border-color: rgba(124, 150, 255, 0.55); }
+.active-chip:active { transform: scale(0.97); }
+.active-chip .chip-x { color: var(--muted); }
+
+/* ---------- poster cards ---------- */
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(212px, 1fr)); gap: 28px 24px; }
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  border-radius: var(--radius);
+  outline: none;
+}
+.card:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: var(--radius); }
+.poster {
+  position: relative;
+  display: block;
+  aspect-ratio: 2 / 3;
+  overflow: hidden;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  box-shadow: var(--shadow-1);
+  transition: transform 220ms cubic-bezier(0.34, 1.3, 0.64, 1), box-shadow 220ms ease, border-color 220ms ease;
+}
+.card:hover .poster { transform: translateY(-4px); border-color: var(--line-strong); box-shadow: var(--shadow-2); }
+.poster::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background:
+    radial-gradient(62% 46% at 74% 26%, var(--art-glow), transparent 70%),
+    radial-gradient(48% 36% at 20% 78%, rgba(244, 246, 250, 0.08), transparent 70%),
+    linear-gradient(168deg, var(--surface-2) 0%, var(--bg) 92%);
+}
+.poster::after {
+  content: "";
+  position: absolute;
+  width: 70%;
+  aspect-ratio: 1;
+  right: -24%;
+  top: 14%;
+  border-radius: 50%;
+  border: 1px solid rgba(244, 246, 250, 0.12);
+  box-shadow: 0 0 0 24px rgba(244, 246, 250, 0.025), 0 0 0 56px rgba(244, 246, 250, 0.018);
+  z-index: 0;
+}
+.art-a { --art-glow: rgba(124, 150, 255, 0.5); }
+.art-b { --art-glow: rgba(199, 125, 154, 0.5); }
+.art-c { --art-glow: rgba(88, 211, 155, 0.4); }
+.art-d { --art-glow: rgba(230, 181, 107, 0.48); }
+.art-e { --art-glow: rgba(142, 124, 240, 0.5); }
+.art-f { --art-glow: rgba(79, 176, 198, 0.46); }
+.art-g { --art-glow: rgba(217, 199, 163, 0.4); }
+.art-h { --art-glow: rgba(162, 173, 191, 0.4); }
+.poster-top { position: absolute; inset: 12px 12px auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; z-index: 3; }
+.poster-year { color: rgba(244, 246, 250, 0.7); font-family: var(--font-display); font-size: 12px; font-weight: 600; }
+.poster-num {
+  position: absolute;
+  right: 12px;
+  top: 40%;
+  z-index: 1;
+  font-family: var(--font-display);
+  font-size: clamp(56px, 6vw, 76px);
+  font-weight: 700;
+  line-height: 0.9;
+  letter-spacing: -0.04em;
+  color: rgba(244, 246, 250, 0.08);
+  user-select: none;
+}
+.poster-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; z-index: 2; }
+.poster-foot {
+  position: absolute;
+  inset: auto 0 0;
+  padding: 56px 16px 16px;
+  background: linear-gradient(180deg, transparent, rgba(9, 11, 15, 0.88) 62%);
+  z-index: 3;
+}
+.poster-code { color: rgba(244, 246, 250, 0.72); font-family: var(--font-display); font-size: 12px; font-weight: 600; letter-spacing: 0.08em; margin-bottom: 4px; }
+.poster-title {
+  font-family: var(--font-display);
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.24;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.play-hint {
+  position: absolute;
+  left: 50%;
+  top: 46%;
+  width: 56px;
+  height: 56px;
+  margin: -28px 0 0 -28px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(244, 246, 250, 0.92);
+  color: var(--ink);
+  z-index: 4;
+  opacity: 0;
+  transform: scale(0.86);
+  transition: opacity 180ms ease, transform 200ms cubic-bezier(0.34, 1.4, 0.64, 1);
+}
+.card:hover .play-hint, .card:focus-visible .play-hint { opacity: 1; transform: scale(1); }
+.card-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 0 4px; }
+.card-title { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.4; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-sub { margin: 0; color: var(--faint); font-size: 12px; line-height: 1.5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- states ---------- */
+@keyframes pulse { 0%, 100% { opacity: 0.45; } 50% { opacity: 0.9; } }
+@keyframes spin { to { transform: rotate(360deg); } }
+.skeleton { pointer-events: none; }
+.skeleton .poster { background: var(--surface-2); border: 0; box-shadow: none; animation: pulse 1.4s ease-in-out infinite; }
+.skeleton .poster::before, .skeleton .poster::after { display: none; }
+.skeleton .card-title, .skeleton .card-sub { display: block; color: transparent; border-radius: 6px; background: var(--surface-2); animation: pulse 1.4s ease-in-out infinite; width: 78%; min-height: 18px; }
+.skeleton .card-sub { width: 46%; min-height: 14px; margin-top: 4px; }
+.empty {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 40px 20px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.7;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius);
+  background: rgba(17, 21, 28, 0.5);
+}
+.empty h3 { margin: 0; font-family: var(--font-display); font-size: 16px; font-weight: 600; color: var(--text); }
+.empty p { margin: 0; max-width: 420px; }
+.empty .btn { margin-top: 8px; }
+.banner { margin: 0 0 16px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--muted); font-size: 13px; line-height: 1.5; }
+.banner.warn { color: var(--warm); border-color: rgba(230, 181, 107, 0.34); background: rgba(230, 181, 107, 0.06); }
+.status { color: var(--faint); font-size: 12px; margin: 10px 0 0; text-align: center; }
+.status:empty { display: none; }
+.status.warn { color: var(--warm); }
+.more { width: 100%; margin-top: 20px; }
+
+/* ---------- mobile header ---------- */
+.m-chips { display: none; }
+
+/* ---------- filter sheet ---------- */
+.scrim { position: fixed; inset: 0; z-index: 40; background: rgba(9, 11, 15, 0.72); backdrop-filter: blur(4px); }
+.sheet {
+  position: fixed;
+  z-index: 50;
+  left: 50%;
+  bottom: 0;
+  transform: translateX(-50%);
+  width: 100%;
+  max-width: 560px;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-bottom: 0;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  box-shadow: var(--shadow-2);
+}
+.sheet-head { display: flex; align-items: center; justify-content: space-between; padding: 16px 20px 12px; border-bottom: 1px solid var(--line); }
+.sheet-head h2 { margin: 0; font-family: var(--font-display); font-size: 20px; font-weight: 600; }
+.sheet-body { overflow-y: auto; padding: 16px 20px 8px; display: flex; flex-direction: column; gap: 24px; -webkit-overflow-scrolling: touch; }
+.sheet-body::-webkit-scrollbar { width: 6px; }
+.sheet-body::-webkit-scrollbar-thumb { background: rgba(244, 246, 250, 0.12); border-radius: var(--pill); }
+.fgroup { margin: 0; }
+.fgroup h3 { margin: 0 0 12px; font-size: 13px; font-weight: 600; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+.fgroup h3 small { color: var(--faint); font-size: 12px; font-weight: 400; }
+.chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.fsearch { width: 100%; min-height: 44px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); color: var(--text); padding: 0 12px; outline: none; }
+.fsearch:focus { border-color: rgba(124, 150, 255, 0.55); }
+.fsearch::placeholder { color: var(--faint); }
+.fempty { color: var(--faint); font-size: 12px; padding: 4px 0; }
+.filter-status { text-align: left; margin: 0; }
+.sheet-foot { display: flex; gap: 12px; padding: 12px 20px calc(20px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); background: var(--surface); }
+.sheet-foot .btn { flex: 1; }
+
+/* ---------- watch / detail ---------- */
+.watch { position: relative; padding: 16px 0 56px; }
+.watch-wrap { max-width: 1080px; margin: 0 auto; }
+.watch-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+.crumb { color: var(--faint); font-family: var(--font-display); font-size: 13px; letter-spacing: 0.04em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stage {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-2);
+}
+.stage.has-src { background: #000; }
+.stage.has-src .stage-art { visibility: hidden; }
+.stage-art {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background:
+    radial-gradient(52% 70% at 76% 28%, rgba(230, 181, 107, 0.42), transparent 68%),
+    radial-gradient(46% 60% at 18% 74%, rgba(124, 150, 255, 0.36), transparent 70%),
+    linear-gradient(160deg, var(--surface-2) 0%, var(--bg) 88%);
+}
+.stage-bg { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 1; opacity: 0.9; }
+.stage-art::before {
+  content: "";
+  position: absolute;
+  right: 8%;
+  top: -18%;
+  width: 46%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  border: 1px solid rgba(244, 246, 250, 0.14);
+  box-shadow: 0 0 0 40px rgba(244, 246, 250, 0.03), 0 0 0 96px rgba(244, 246, 250, 0.02);
+  z-index: 0;
+}
+.stage-art::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: linear-gradient(180deg, rgba(9, 11, 15, 0.36) 0%, transparent 28%, transparent 54%, rgba(9, 11, 15, 0.86) 100%);
+}
+.stage-num {
+  position: absolute;
+  left: 6%;
+  top: 38%;
+  z-index: 1;
+  font-family: var(--font-display);
+  font-size: clamp(96px, 15vw, 190px);
+  font-weight: 700;
+  line-height: 0.8;
+  letter-spacing: -0.05em;
+  color: rgba(244, 246, 250, 0.08);
+  user-select: none;
+}
+.stage-title {
+  position: absolute;
+  left: 6%;
+  top: 32%;
+  z-index: 3;
+  max-width: 54%;
+  font-family: var(--font-display);
+  font-size: clamp(24px, 4.2vw, 52px);
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  text-wrap: balance;
+}
+.stage video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; background: transparent; z-index: 1; }
+.stage-top { position: absolute; inset: 16px 16px auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; z-index: 3; pointer-events: none; }
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: var(--pill);
+  background: var(--glass);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 600;
+  backdrop-filter: blur(10px);
+}
+.pulse { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 4px rgba(88, 211, 155, 0.18); flex: none; }
+.quality {
+  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 12px;
+  border-radius: var(--pill);
+  background: var(--glass);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  backdrop-filter: blur(10px);
+  white-space: nowrap;
+}
+.player-buffer {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: var(--pill);
+  background: rgba(9, 11, 15, 0.8);
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+.spinner { width: 12px; height: 12px; border-radius: 50%; border: 2px solid rgba(244, 246, 250, 0.25); border-top-color: var(--text); animation: spin 800ms linear infinite; flex: none; }
+.player-error {
+  position: absolute;
+  left: 50%;
+  top: 56px;
+  transform: translateX(-50%);
+  z-index: 5;
+  max-width: 82%;
+  padding: 10px 16px;
+  border-radius: 12px;
+  background: rgba(9, 11, 15, 0.84);
+  border: 1px solid rgba(230, 181, 107, 0.42);
+  color: var(--warm);
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: center;
+  pointer-events: none;
+}
+.center-play {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 64px;
+  height: 64px;
+  margin: -32px 0 0 -32px;
+  border-radius: 50%;
+  border: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(244, 246, 250, 0.94);
+  color: var(--ink);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.3), 0 16px 40px rgba(0, 0, 0, 0.4);
+  z-index: 4;
+  transition: transform 180ms ease, background-color 180ms ease;
+}
+.center-play:hover { transform: scale(1.05); background: var(--text); }
+.center-play:active { transform: scale(0.97); }
+.controls { position: absolute; inset: auto 0 0; z-index: 3; padding: 0 20px 16px; display: flex; flex-direction: column; gap: 8px; }
+.controls::before { content: ""; position: absolute; left: 0; right: 0; top: -48px; bottom: 0; z-index: -1; pointer-events: none; opacity: 0; background: linear-gradient(180deg, transparent, rgba(9, 11, 15, 0.74)); transition: opacity 180ms ease; }
+.stage.has-src .controls::before { opacity: 1; }
+.timeline { position: relative; height: 20px; display: flex; align-items: center; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; }
+.track { position: relative; width: 100%; height: 4px; border-radius: var(--pill); background: rgba(244, 246, 250, 0.18); }
+.timeline .buffered { position: absolute; left: 0; top: 0; bottom: 0; width: 0%; border-radius: var(--pill); background: rgba(244, 246, 250, 0.32); }
+.timeline .played { position: absolute; left: 0; top: 0; bottom: 0; width: 0%; border-radius: var(--pill); background: var(--accent); }
+.timeline .knob {
+  position: absolute;
+  left: 0%;
+  top: 50%;
+  width: 16px;
+  height: 16px;
+  margin: -8px 0 0 -8px;
+  border-radius: 50%;
+  background: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+.ctrl-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.ctrl-group { display: flex; align-items: center; gap: 4px; }
+.ctrl {
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text);
+  transition: background-color 180ms ease, transform 180ms ease;
+}
+.ctrl:hover { background: rgba(244, 246, 250, 0.1); }
+.ctrl:active { transform: scale(0.95); }
+.time { font-family: var(--font-display); font-size: 13px; font-weight: 500; margin-left: 8px; white-space: nowrap; color: var(--text); }
+.time #time-total { color: var(--muted); }
+.speed {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  height: 44px;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 600;
+}
+.speed:hover { background: rgba(244, 246, 250, 0.1); color: var(--text); }
+.watch-info { display: grid; grid-template-columns: 188px minmax(0, 1fr); gap: 32px; align-items: start; margin-top: 28px; }
+.watch-poster .poster { box-shadow: var(--shadow-1); }
+.watch-main { min-width: 0; }
+.watch-main .eyebrow { margin-bottom: 8px; color: var(--warm); }
+.watch-main h1 { font-family: var(--font-display); font-size: clamp(26px, 3.2vw, 36px); font-weight: 600; line-height: 1.15; letter-spacing: -0.015em; margin: 0 0 8px; word-break: break-word; }
+.watch-code { color: var(--muted); font-family: var(--font-display); font-size: 14px; margin: 0 0 16px; word-break: break-word; }
+.plot { color: var(--muted); font-size: 15px; line-height: 1.75; margin: 0 0 20px; max-width: 660px; white-space: pre-wrap; word-break: break-word; }
+.watch-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 28px; }
+.meta-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 24px; margin: 0 0 28px; padding: 20px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.meta-grid dt { color: var(--faint); font-size: 12px; margin-bottom: 4px; }
+.meta-grid dd { margin: 0; color: var(--text); font-size: 14px; line-height: 1.5; word-break: break-word; }
+.files-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 12px; }
+.files-title h3 { margin: 0; font-family: var(--font-display); font-size: 16px; font-weight: 600; }
+.files-title span { color: var(--faint); font-size: 12px; white-space: nowrap; }
+.files { display: flex; flex-direction: column; gap: 10px; }
+.file-row { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--surface); }
+.file-ico { width: 40px; height: 40px; border-radius: 10px; background: rgba(124, 150, 255, 0.14); color: var(--accent); display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.file-info { flex: 1; min-width: 0; }
+.file-name { font-size: 14px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-meta { color: var(--faint); font-size: 12px; margin-top: 2px; }
+.file-actions { display: flex; align-items: center; gap: 8px; }
+.file-actions .btn { min-height: 44px; }
+#detail-body > .empty { grid-column: 1 / -1; }
+
+.stage:fullscreen { width: 100vw; height: 100vh; aspect-ratio: auto; border-radius: 0; border: 0; margin: 0; }
+.stage:-webkit-full-screen { width: 100vw; height: 100vh; aspect-ratio: auto; border-radius: 0; border: 0; margin: 0; }
+
+/* ---------- responsive ---------- */
+@media (min-width: 901px) {
+  .sheet {
+    bottom: auto;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: min(640px, calc(100vw - 48px));
+    max-width: none;
+    max-height: 84vh;
+    border-bottom: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+  }
+}
+@media (max-width: 1120px) {
+  .shell { grid-template-columns: 220px minmax(0, 1fr); }
+  .content { padding: 24px 28px 48px; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(184px, 1fr)); gap: 24px 20px; }
+}
+@media (max-width: 900px) {
+  .only-desktop { display: none; }
+  .shell { display: block; }
+  .rail { display: none; }
+  .content { padding: 0 16px calc(40px + env(safe-area-inset-bottom)); }
+  .topbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "brand reload" "search filter";
+    gap: 12px 8px;
+    align-items: center;
+    margin-bottom: 16px;
+  }
+  .m-brand { display: flex; align-items: center; gap: 12px; grid-area: brand; min-width: 0; }
+  .m-brand .brand-mark { width: 36px; height: 36px; border-radius: 10px; font-size: 19px; }
+  .m-brand-title { font-family: var(--font-display); font-size: 20px; font-weight: 700; line-height: 1.1; }
+  .m-status { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .m-status .dot { width: 6px; height: 6px; box-shadow: none; }
+  .topbar .search { grid-area: search; max-width: none; padding: 0 12px; gap: 8px; border-radius: 12px; background: var(--surface); }
+  .topbar .search kbd { display: none; }
+  .top-actions { display: contents; }
+  #reload { grid-area: reload; }
+  #filter-open { grid-area: filter; background: var(--surface); font-weight: 500; padding: 0 12px; }
+  .m-chips { display: flex; gap: 8px; overflow-x: auto; margin: 0 -16px 16px; padding: 0 16px; scrollbar-width: none; }
+  .m-chips::-webkit-scrollbar { display: none; }
+  .m-chips .chip { flex: 0 0 auto; min-height: 40px; }
+  .lib-head { margin-bottom: 16px; }
+  .lib-head h1 { font-size: 24px; }
+  .lib-count { font-size: 12px; }
+  .active-bar { flex-wrap: nowrap; overflow-x: auto; margin: 0 -16px 16px; padding: 0 16px; scrollbar-width: none; }
+  .active-bar::-webkit-scrollbar { display: none; }
+  .active-bar .active-chip { flex: 0 0 auto; min-height: 40px; font-size: 12px; padding: 0 12px; }
+  .active-bar .chip-clear { flex: 0 0 auto; min-height: 40px; }
+  .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 12px; }
+  .grid .card:hover .poster { transform: none; border-color: var(--line); box-shadow: var(--shadow-1); }
+  .grid .poster { border-radius: 14px; }
+  .grid .poster-title { font-size: 16px; }
+  .grid .poster-foot { padding: 44px 12px 12px; }
+  .grid .poster-top { inset: 12px 12px auto; }
+  .grid .poster-num { font-size: 56px; right: 8px; }
+  .grid .card-info { padding: 0 2px; }
+  .grid .card-title { font-size: 13px; }
+
+  .sheet { max-width: none; border-left: 0; border-right: 0; border-radius: var(--radius-lg) var(--radius-lg) 0 0; }
+
+  .watch { padding: 12px 0 calc(40px + env(safe-area-inset-bottom)); }
+  .watch-wrap { max-width: none; padding: 0 16px; }
+  .watch-bar { padding: 4px 0 12px; margin-bottom: 0; }
+  .crumb { font-size: 12px; }
+  .stage { border-radius: 0; border-left: 0; border-right: 0; border-top: 0; margin: 0 -16px; border-bottom: 1px solid var(--line); box-shadow: none; }
+  .stage-top { inset: 12px 12px auto; }
+  .stage-title { top: 30%; font-size: 21px; max-width: 50%; line-height: 1.15; }
+  .stage-num { font-size: 96px; top: 42%; }
+  .center-play { width: 56px; height: 56px; margin: -28px 0 0 -28px; }
+  .controls { padding: 0 12px 8px; gap: 4px; }
+  .timeline { height: 24px; }
+  .time { font-size: 12px; margin-left: 4px; }
+  .ctrl-row { gap: 4px; }
+  .ctrl { width: 44px; }
+  .speed { min-width: 44px; padding: 0 8px; }
+  .player-buffer { top: 12px; }
+  .player-error { top: 52px; }
+  .watch-info { grid-template-columns: minmax(0, 1fr); gap: 0; margin-top: 20px; }
+  .watch-poster { display: none; }
+  .watch-main h1 { font-size: 24px; }
+  .plot { font-size: 14px; }
+  .watch-actions { margin-bottom: 24px; flex-direction: column; align-items: stretch; }
+  .watch-actions .btn { width: 100%; flex: none; }
+  .meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; padding: 16px 0; margin-bottom: 24px; }
+  .file-row { padding: 12px; flex-wrap: wrap; }
+  .file-info { flex: 1 1 calc(100% - 56px); }
+  .file-actions { flex: 1 1 100%; }
+  .file-actions .btn { flex: 1; min-width: 0; padding: 0 10px; font-size: 13px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+}
 </style>
 </head>
 <body>
-<main id="app">
-  <section id="list-view">
-    <header class="top">
-      <div>
-        <h1>Kura</h1>
-        <p class="sub" id="list-sub">局域网手机播放</p>
-      </div>
-      <button id="reload" class="ghost" type="button">刷新</button>
-    </header>
-    <div class="search-row">
-      <form id="search-form" class="search">
-        <input id="search-input" type="search" placeholder="搜番号 / 标题 / 演员 / 标签" autocomplete="off" aria-label="搜索影片">
-        <button type="submit">搜索</button>
-      </form>
-      <button id="filter-open" class="filter-open" type="button" aria-label="筛选">筛选<span id="filter-count" class="badge" hidden></span></button>
-    </div>
-    <div id="active-filters" class="active-filters" hidden></div>
-    <div id="banner" class="banner" hidden></div>
-    <div id="list-status" class="status"></div>
-    <div id="cards" class="cards"></div>
-    <button id="more" class="more" type="button" hidden>加载更多</button>
-  </section>
 
-  <section id="detail-view" hidden>
-    <header class="top">
-      <button id="back" class="ghost" type="button">← 返回</button>
-      <span id="detail-crumb" class="crumb"></span>
-    </header>
-    <div id="player-box" class="player" hidden>
-      <video id="player" controls playsinline preload="auto"></video>
-      <div id="player-buffer" class="player-buffer" hidden>缓冲中…</div>
-      <div class="player-bar">
-        <span id="player-name" class="player-name"></span>
-        <button id="close-player" class="ghost" type="button">收起</button>
+<div class="shell" id="list-view">
+  <aside class="rail">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">K</span>
+      <div>
+        <div class="brand-title">Kura</div>
+        <div class="brand-sub">远程播放</div>
       </div>
     </div>
-    <article id="detail-body" class="detail"></article>
-  </section>
-</main>
+    <nav class="rail-nav" id="rail-nav" aria-label="媒体库"></nav>
+    <div class="rail-foot">
+      <div class="conn"><span class="dot" aria-hidden="true"></span> 局域网已连接</div>
+      <div class="rail-note">只读访问电脑端 Kura 媒体库，退出电脑端即断开。</div>
+    </div>
+  </aside>
+
+  <main class="content">
+    <header class="topbar">
+      <div class="m-brand">
+        <span class="brand-mark" aria-hidden="true">K</span>
+        <div>
+          <div class="m-brand-title">Kura</div>
+          <div class="m-status"><span class="dot" aria-hidden="true"></span> 局域网已连接</div>
+        </div>
+      </div>
+      <form id="search-form" class="search" role="search">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="search-input" type="search" placeholder="搜番号 / 标题 / 演员 / 标签" autocomplete="off" aria-label="搜索影片">
+        <kbd>/</kbd>
+        <button type="submit" class="sr-only">搜索</button>
+      </form>
+      <div class="top-actions">
+        <button id="filter-open" class="btn btn-ghost" type="button" aria-label="筛选">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
+          <span class="btn-label">筛选</span>
+          <span id="filter-count" class="badge" hidden></span>
+        </button>
+        <button id="reload" class="icon-btn" type="button" aria-label="刷新">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 11a8 8 0 10-2.3 5.7"/><path d="M20 4v7h-7"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="quick-chips" class="m-chips" aria-label="快捷筛选"></div>
+
+    <section class="lib-head">
+      <div>
+        <p class="eyebrow only-desktop">局域网媒体库</p>
+        <h1 id="lib-title">全部影片</h1>
+      </div>
+      <p class="lib-count" id="lib-count"></p>
+    </section>
+
+    <div id="active-filters" class="active-bar" hidden aria-label="已选筛选"></div>
+    <div id="banner" class="banner" hidden></div>
+    <div id="cards" class="grid"></div>
+    <div id="list-status" class="status" aria-live="polite"></div>
+    <button id="more" class="btn btn-ghost more" type="button" hidden>加载更多</button>
+  </main>
+</div>
+
+<section class="watch" id="detail-view" hidden>
+  <div class="watch-wrap">
+    <div class="watch-bar">
+      <button id="back" class="btn btn-ghost" type="button">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+        <span class="btn-label">返回媒体库</span>
+      </button>
+      <span id="detail-crumb" class="crumb"></span>
+    </div>
+
+    <div id="player-box" class="stage" role="group" aria-label="播放器">
+      <div class="stage-art" aria-hidden="true">
+        <img id="stage-bg" class="stage-bg" alt="" hidden>
+        <span id="stage-num" class="stage-num"></span>
+        <span id="stage-title" class="stage-title"></span>
+      </div>
+      <video id="player" playsinline webkit-playsinline preload="auto"></video>
+      <div class="stage-top">
+        <span class="live-pill"><span class="pulse" aria-hidden="true"></span><span id="player-state-text">已暂停</span></span>
+        <span class="quality">原文件直连</span>
+      </div>
+      <div id="player-buffer" class="player-buffer" hidden><span class="spinner" aria-hidden="true"></span>缓冲中…</div>
+      <div id="player-error" class="player-error" hidden></div>
+      <button id="center-play" class="center-play" type="button" aria-label="播放">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
+      </button>
+      <div class="controls">
+        <div id="timeline" class="timeline" role="slider" aria-label="播放进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+          <div class="track">
+            <span id="tl-buffered" class="buffered"></span>
+            <span id="tl-played" class="played"></span>
+            <span id="tl-knob" class="knob"></span>
+          </div>
+        </div>
+        <div class="ctrl-row">
+          <div class="ctrl-group">
+            <button id="play-toggle" class="ctrl" type="button" aria-label="播放">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
+            </button>
+            <button id="back-10" class="ctrl" type="button" aria-label="后退 10 秒">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 10a8 8 0 1114.5 4.7"/><path d="M4 4v6h6"/></svg>
+            </button>
+            <span class="time"><span id="time-current">00:00</span> <span id="time-total">/ --:--</span></span>
+          </div>
+          <div class="ctrl-group">
+            <button id="speed-btn" class="speed" type="button" aria-label="播放速度">1×</button>
+            <button id="pip-btn" class="ctrl" type="button" aria-label="画中画">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="6" height="4" rx="1"/></svg>
+            </button>
+            <button id="fs-btn" class="ctrl" type="button" aria-label="全屏">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="detail-body" class="watch-info"></div>
+  </div>
+</section>
 
 <div id="filter-scrim" class="scrim" hidden></div>
-<aside id="filter-panel" class="filter-panel" hidden aria-label="筛选面板">
-  <header class="filter-head">
+<aside id="filter-panel" class="sheet" role="dialog" aria-modal="true" aria-label="筛选" hidden>
+  <header class="sheet-head">
     <h2>筛选</h2>
-    <button id="filter-close" class="ghost" type="button" aria-label="关闭筛选">✕</button>
+    <button id="filter-close" class="icon-btn" type="button" aria-label="关闭筛选">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
   </header>
-  <div id="filter-body" class="filter-body">
-    <div id="filter-status" class="status"></div>
+  <div id="filter-body" class="sheet-body">
+    <div id="filter-status" class="status filter-status" hidden></div>
     <section class="fgroup">
       <h3>快捷</h3>
-      <div id="f-quick" class="chips"></div>
+      <div id="f-quick" class="chip-row"></div>
     </section>
     <section class="fgroup">
-      <h3>状态<span class="hint">单选</span></h3>
-      <div id="f-state" class="chips"></div>
+      <h3>状态 <small>单选</small></h3>
+      <div id="f-state" class="chip-row"></div>
     </section>
     <section class="fgroup">
-      <h3>类型<span class="hint">单选</span></h3>
-      <div id="f-type" class="chips"></div>
+      <h3>类型 <small>单选</small></h3>
+      <div id="f-type" class="chip-row"></div>
     </section>
     <section class="fgroup">
       <h3>搜候选</h3>
       <input id="filter-search" class="fsearch" type="search" placeholder="搜片商 / 厂牌 / 系列 / 导演 / 标签 / 演员" autocomplete="off" aria-label="搜片商厂牌系列导演标签演员">
     </section>
     <section class="fgroup">
-      <h3>片商<span class="hint">单选</span></h3>
-      <div id="f-studio" class="chips"></div>
+      <h3>片商 <small>单选</small></h3>
+      <div id="f-studio" class="chip-row"></div>
     </section>
     <section class="fgroup">
-      <h3>厂牌<span class="hint">单选</span></h3>
-      <div id="f-label" class="chips"></div>
+      <h3>厂牌 <small>单选</small></h3>
+      <div id="f-label" class="chip-row"></div>
     </section>
     <section class="fgroup">
-      <h3>系列<span class="hint">单选</span></h3>
-      <div id="f-series" class="chips"></div>
+      <h3>系列 <small>单选</small></h3>
+      <div id="f-series" class="chip-row"></div>
     </section>
     <section class="fgroup">
-      <h3>导演<span class="hint">单选</span></h3>
-      <div id="f-director" class="chips"></div>
+      <h3>导演 <small>单选</small></h3>
+      <div id="f-director" class="chip-row"></div>
     </section>
     <section class="fgroup">
-      <h3>标签<span class="hint">多选 · 同时包含</span></h3>
-      <div id="f-tags" class="chips"></div>
+      <h3>标签 <small>多选 · 同时包含</small></h3>
+      <div id="f-tags" class="chip-row"></div>
     </section>
     <section class="fgroup">
-      <h3>演员<span class="hint">多选 · 任一</span></h3>
-      <div id="f-actors" class="chips"></div>
+      <h3>演员 <small>多选 · 任一</small></h3>
+      <div id="f-actors" class="chip-row"></div>
     </section>
   </div>
-  <footer class="filter-foot">
-    <button id="filter-clear" type="button">清空全部</button>
-    <button id="filter-apply" type="button" class="primary">完成</button>
+  <footer class="sheet-foot">
+    <button id="filter-clear" class="btn btn-ghost" type="button">清空全部</button>
+    <button id="filter-apply" class="btn btn-primary" type="button">完成</button>
   </footer>
 </aside>
+
 <script>
 (function () {
   "use strict";
@@ -1061,8 +1874,22 @@ input[type=search]:focus { border-color:var(--accent); }
     anime: "动漫",
     ugc: "UGC（本地）"
   };
+  var TYPE_ART = { censored: "a", uncensored: "c", fc2: "f", chinese: "b", amateur: "d", western: "e", anime: "g", ugc: "h" };
   var STATE_LABEL = { unscraped: "未刮削", scraped: "已刮削", exhausted: "抓取失败" };
   var MULTI_LIMIT = 30;
+  var RATES = [1, 1.25, 1.5, 2];
+
+  // 静态图标常量: 只用 SVG 片段, 不拼接任何条目字段。
+  var ICONS = {
+    play: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>',
+    pause: '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>',
+    grid: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
+    star: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3.6l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 9.8l5.9-.8z"/></svg>',
+    bolt: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M13 3l-8 11h6l-1 7 9-12h-6z"/></svg>',
+    image: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5-9 9"/></svg>',
+    link: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M10 14a5 5 0 007.1 0l2.1-2.1a5 5 0 00-7.1-7.1L11 5.9"/><path d="M14 10a5 5 0 00-7.1 0L4.8 12.1a5 5 0 007.1 7.1L13 18.1"/></svg>',
+    film: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9l5 3-5 3z" fill="currentColor" stroke="none"/></svg>'
+  };
 
   function emptyFilters() {
     return { type: "", state: "", studio: "", label: "", series: "", director: "", tags: [], actors: [], favorite: false, cracked: false, missing: false };
@@ -1083,12 +1910,17 @@ input[type=search]:focus { border-color:var(--accent); }
       missing: f.missing === true
     };
   }
+  function isAllFilters(f) {
+    return !f.type && !f.state && !f.studio && !f.label && !f.series && !f.director &&
+      f.tags.length === 0 && f.actors.length === 0 && !f.favorite && !f.cracked && !f.missing;
+  }
 
   var state = {
     offset: 0,
     limit: 24,
     q: "",
     total: 0,
+    libraryTotal: null,
     loading: false,
     loadSeq: 0,
     listLoaded: false,
@@ -1116,12 +1948,33 @@ input[type=search]:focus { border-color:var(--accent); }
   var filterBody = document.getElementById("filter-body");
   var filterStatusEl = document.getElementById("filter-status");
   var filterSearch = document.getElementById("filter-search");
+  var railNav = document.getElementById("rail-nav");
+  var quickChipsEl = document.getElementById("quick-chips");
+  var libTitleEl = document.getElementById("lib-title");
+  var libCountEl = document.getElementById("lib-count");
   var detailBody = document.getElementById("detail-body");
   var detailCrumb = document.getElementById("detail-crumb");
+
   var playerBox = document.getElementById("player-box");
   var player = document.getElementById("player");
+  var stageBg = document.getElementById("stage-bg");
+  var stageNum = document.getElementById("stage-num");
+  var stageTitle = document.getElementById("stage-title");
+  var playerStateText = document.getElementById("player-state-text");
   var playerBuffer = document.getElementById("player-buffer");
-  var playerName = document.getElementById("player-name");
+  var playerError = document.getElementById("player-error");
+  var centerPlayBtn = document.getElementById("center-play");
+  var playToggleBtn = document.getElementById("play-toggle");
+  var back10Btn = document.getElementById("back-10");
+  var timeline = document.getElementById("timeline");
+  var tlPlayed = document.getElementById("tl-played");
+  var tlBuffered = document.getElementById("tl-buffered");
+  var tlKnob = document.getElementById("tl-knob");
+  var timeCurrent = document.getElementById("time-current");
+  var timeTotal = document.getElementById("time-total");
+  var speedBtn = document.getElementById("speed-btn");
+  var pipBtn = document.getElementById("pip-btn");
+  var fsBtn = document.getElementById("fs-btn");
 
   function authUrl(path) {
     return path + (path.indexOf("?") >= 0 ? "&" : "?") + "token=" + encodeURIComponent(token);
@@ -1143,14 +1996,21 @@ input[type=search]:focus { border-color:var(--accent); }
   function clear(node) {
     while (node.firstChild) node.removeChild(node.firstChild);
   }
-
   function el(tag, className, text) {
     var node = document.createElement(tag);
     if (className) node.className = className;
     if (text !== undefined && text !== null) node.textContent = String(text);
     return node;
   }
-
+  function svgIcon(name) {
+    var holder = document.createElement("span");
+    holder.innerHTML = ICONS[name] || "";
+    return holder.firstChild || document.createElement("span");
+  }
+  function pad2(value) {
+    var n = Math.floor(Number(value) || 0);
+    return n < 10 ? "0" + n : String(n);
+  }
   function formatSize(bytes) {
     var n = Number(bytes) || 0;
     if (n >= 1073741824) return (n / 1073741824).toFixed(2) + " GB";
@@ -1158,48 +2018,154 @@ input[type=search]:focus { border-color:var(--accent); }
     if (n >= 1024) return (n / 1024).toFixed(0) + " KB";
     return n + " B";
   }
+  function formatTime(value) {
+    if (value === null || value === undefined || value === "") return "--:--";
+    var sec = Number(value);
+    if (!isFinite(sec) || sec < 0) return "--:--";
+    sec = Math.floor(sec);
+    var h = Math.floor(sec / 3600);
+    var m = Math.floor((sec % 3600) / 60);
+    var s = sec % 60;
+    if (h > 0) return pad2(h) + ":" + pad2(m) + ":" + pad2(s);
+    return pad2(m) + ":" + pad2(s);
+  }
+  function parseDateYear(value) {
+    var text = String(value || "");
+    return text.length >= 4 ? text.slice(0, 4) : "";
+  }
+  function typeLabel(value) {
+    return TYPE_LABEL[value] || value || "";
+  }
+  function artClass(item) {
+    return "art-" + (TYPE_ART[item.contentType] || "a");
+  }
+  function lastDigits(text) {
+    var s = String(text || "");
+    var best = "";
+    var cur = "";
+    for (var i = 0; i < s.length; i++) {
+      var ch = s.charAt(i);
+      if (ch >= "0" && ch <= "9") {
+        cur += ch;
+      } else {
+        if (cur) best = cur;
+        cur = "";
+      }
+    }
+    if (cur) best = cur;
+    if (!best) return "";
+    if (best.length > 3) best = best.slice(best.length - 3);
+    while (best.length < 3) best = "0" + best;
+    return best;
+  }
+  function posterNumText(item) {
+    var digits = lastDigits(item.number || item.key || "");
+    if (digits) return digits;
+    return String(item.number || item.key || "").slice(0, 3).toUpperCase();
+  }
+  function posterTitle(item) {
+    return item.title || item.number || item.key || "";
+  }
+  function posterCode(item) {
+    return item.number || item.key || "";
+  }
+  function cardMeta(item) {
+    var parts = [];
+    var year = parseDateYear(item.release_date);
+    if (year) parts.push(year);
+    if (item.studio) parts.push(item.studio);
+    if (parts.length === 0 && item.contentTypeLabel) parts.push(item.contentTypeLabel);
+    return parts.join(" · ");
+  }
+  function fileExtension(name) {
+    var s = String(name || "");
+    var idx = s.lastIndexOf(".");
+    if (idx <= 0 || idx === s.length - 1) return "";
+    return s.slice(idx + 1, idx + 6);
+  }
 
   function showBanner(message, warn) {
-    if (!message) { bannerEl.hidden = true; bannerEl.textContent = ""; bannerEl.className = "banner"; return; }
+    if (!message) {
+      bannerEl.hidden = true;
+      bannerEl.textContent = "";
+      bannerEl.className = "banner";
+      return;
+    }
     bannerEl.hidden = false;
     bannerEl.textContent = message;
     bannerEl.className = warn ? "banner warn" : "banner";
   }
 
-  function makeCover(url, altText) {
-    var wrap = el("span", "thumb");
-    if (!url) {
-      wrap.appendChild(el("span", "ph", "无封面"));
-      return wrap;
+  function buildPoster(item) {
+    var poster = el("span", "poster " + artClass(item));
+    var top = el("span", "poster-top");
+    top.appendChild(el("span", "pill", item.contentTypeLabel || typeLabel(item.contentType)));
+    var year = parseDateYear(item.release_date);
+    if (year) top.appendChild(el("span", "poster-year", year));
+    poster.appendChild(top);
+    poster.appendChild(el("span", "poster-num", posterNumText(item)));
+    var foot = el("span", "poster-foot");
+    foot.appendChild(el("span", "poster-code", posterCode(item)));
+    foot.appendChild(el("span", "poster-title", posterTitle(item)));
+    poster.appendChild(foot);
+    if (item.cover) {
+      var img = document.createElement("img");
+      img.className = "poster-img";
+      img.loading = "lazy";
+      img.alt = "";
+      img.src = authUrl(item.cover);
+      img.addEventListener("error", function () {
+        if (img.parentNode) img.parentNode.removeChild(img);
+      });
+      poster.appendChild(img);
     }
-    var img = document.createElement("img");
-    img.loading = "lazy";
-    img.alt = altText || "";
-    img.src = authUrl(url);
-    var ph = el("span", "ph", "无封面");
-    ph.style.display = "none";
-    img.onerror = function () { img.style.display = "none"; ph.style.display = "flex"; };
-    wrap.appendChild(img);
-    wrap.appendChild(ph);
-    return wrap;
+    return poster;
   }
 
   function renderCard(item) {
     var card = document.createElement("button");
     card.type = "button";
     card.className = "card";
-    card.appendChild(makeCover(item.cover, item.title || item.number));
+    card.appendChild(buildPoster(item));
     var info = el("span", "card-info");
-    info.appendChild(el("span", "card-title", item.title || item.number));
-    var meta = [item.number];
-    if (item.release_date) meta.push(String(item.release_date).slice(0, 4));
-    if (item.contentTypeLabel) meta.push(item.contentTypeLabel);
-    info.appendChild(el("span", "card-meta", meta.join(" · ")));
+    info.appendChild(el("span", "card-title", posterTitle(item)));
+    info.appendChild(el("span", "card-sub", cardMeta(item)));
     card.appendChild(info);
     card.addEventListener("click", function () {
       location.hash = "item=" + encodeURIComponent(item.key);
     });
     return card;
+  }
+
+  function renderSkeletons() {
+    clear(cardsEl);
+    for (var i = 0; i < 8; i++) {
+      var card = el("div", "card skeleton");
+      card.appendChild(el("span", "poster"));
+      var info = el("span", "card-info");
+      info.appendChild(el("span", "card-title"));
+      info.appendChild(el("span", "card-sub"));
+      card.appendChild(info);
+      cardsEl.appendChild(card);
+    }
+  }
+
+  function renderEmpty(filtered) {
+    var box = el("div", "empty");
+    if (filtered) {
+      box.appendChild(el("h3", "", "没有符合条件的影片"));
+      box.appendChild(el("p", "", "试试移除筛选或换个关键词。"));
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-ghost";
+      btn.textContent = "清空筛选";
+      btn.addEventListener("click", function () { resetAll(); });
+      box.appendChild(btn);
+    } else {
+      box.appendChild(el("h3", "", "库里还没有影片"));
+      box.appendChild(el("p", "", "请先在电脑端的 Kura 里扫描、刮削，再回来刷新。"));
+    }
+    cardsEl.appendChild(box);
   }
 
   function activeFiltersCount() {
@@ -1217,7 +2183,6 @@ input[type=search]:focus { border-color:var(--accent); }
     if (f.missing) n++;
     return n;
   }
-
   function updateFilterButton() {
     var n = activeFiltersCount();
     if (n > 0) {
@@ -1231,6 +2196,66 @@ input[type=search]:focus { border-color:var(--accent); }
     }
   }
 
+  function facetList(key) {
+    var facets = state.facets;
+    var list = facets && Array.isArray(facets[key]) ? facets[key] : [];
+    return list.filter(function (item) { return item && item.value !== undefined && item.value !== null; });
+  }
+  function typeCounts() {
+    var map = {};
+    facetList("type").forEach(function (item) { map[String(item.value)] = Number(item.count) || 0; });
+    return map;
+  }
+  function visibleTypes() {
+    var counts = typeCounts();
+    var out = [];
+    var seen = {};
+    Object.keys(TYPE_LABEL).forEach(function (value) {
+      seen[value] = true;
+      var count = Object.prototype.hasOwnProperty.call(counts, value) ? counts[value] : null;
+      if (state.facets && !(count > 0) && state.filters.type !== value) return;
+      out.push({ value: value, count: count });
+    });
+    Object.keys(counts).forEach(function (value) {
+      if (seen[value]) return;
+      if (!(counts[value] > 0) && state.filters.type !== value) return;
+      out.push({ value: value, count: counts[value] });
+    });
+    return out;
+  }
+  function libraryTotal() {
+    if (state.facets) {
+      var sum = 0;
+      facetList("type").forEach(function (item) { sum += Number(item.count) || 0; });
+      if (sum > 0) return sum;
+    }
+    return state.libraryTotal !== null ? state.libraryTotal : null;
+  }
+
+  function updateHeader() {
+    var f = state.filters;
+    var title = "全部影片";
+    if (f.favorite) title = "收藏";
+    else if (f.cracked) title = "破解版";
+    else if (f.missing) title = "缺封面";
+    else if (f.type) title = typeLabel(f.type);
+    else if (f.state) title = STATE_LABEL[f.state] || f.state;
+    else if (f.tags.length === 1) title = "标签: " + f.tags[0];
+    else if (f.actors.length === 1) title = "演员: " + f.actors[0];
+    else if (f.studio) title = f.studio;
+    else if (f.series) title = f.series;
+    else if (f.label) title = f.label;
+    else if (f.director) title = f.director;
+    libTitleEl.textContent = title;
+    clear(libCountEl);
+    libCountEl.appendChild(document.createTextNode("共 "));
+    var strong = document.createElement("strong");
+    strong.textContent = String(state.total || 0);
+    libCountEl.appendChild(strong);
+    libCountEl.appendChild(document.createTextNode(" 部"));
+    libCountEl.appendChild(el("span", "only-desktop", " · 仅显示当前筛选"));
+  }
+
   function renderActiveFilters() {
     clear(activeFiltersEl);
     var f = state.filters;
@@ -1238,7 +2263,7 @@ input[type=search]:focus { border-color:var(--accent); }
     if (state.q) {
       chips.push({ label: "搜索: " + state.q, remove: function () { state.q = ""; searchInput.value = ""; } });
     }
-    if (f.type) chips.push({ label: "类型: " + (TYPE_LABEL[f.type] || f.type), remove: function () { f.type = ""; } });
+    if (f.type) chips.push({ label: "类型: " + typeLabel(f.type), remove: function () { f.type = ""; } });
     if (f.state) chips.push({ label: "状态: " + (STATE_LABEL[f.state] || f.state), remove: function () { f.state = ""; } });
     if (f.studio) chips.push({ label: "片商: " + f.studio, remove: function () { f.studio = ""; } });
     if (f.label) chips.push({ label: "厂牌: " + f.label, remove: function () { f.label = ""; } });
@@ -1260,28 +2285,110 @@ input[type=search]:focus { border-color:var(--accent); }
     }
     activeFiltersEl.hidden = false;
     chips.forEach(function (chip) {
-      var button = el("button", "chip", chip.label + " ×");
+      var button = document.createElement("button");
       button.type = "button";
+      button.className = "active-chip";
+      button.appendChild(document.createTextNode(chip.label));
+      button.appendChild(el("span", "chip-x", "×"));
       button.addEventListener("click", function () {
         chip.remove();
-        renderActiveFilters();
-        loadItems(true);
+        finishFilterChange(true);
       });
       activeFiltersEl.appendChild(button);
     });
     var clearBtn = el("button", "chip chip-clear", "清空筛选");
     clearBtn.type = "button";
-    clearBtn.addEventListener("click", function () {
-      state.filters = emptyFilters();
-      state.q = "";
-      searchInput.value = "";
-      state.filterQuery = "";
-      filterSearch.value = "";
-      renderActiveFilters();
-      loadItems(true);
-    });
+    clearBtn.addEventListener("click", function () { resetAll(); });
     activeFiltersEl.appendChild(clearBtn);
     updateFilterButton();
+  }
+
+  function renderNav() {
+    var f = state.filters;
+    var scrollTop = railNav.scrollTop;
+    clear(railNav);
+    function addItem(label, count, active, iconName, onClick) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "nav-item" + (active ? " on" : "");
+      if (iconName) btn.appendChild(svgIcon(iconName));
+      btn.appendChild(el("span", "nav-text", label));
+      if (count !== null && count !== undefined) btn.appendChild(el("span", "nav-n", String(count)));
+      if (active) btn.setAttribute("aria-current", "page");
+      btn.addEventListener("click", onClick);
+      railNav.appendChild(btn);
+    }
+    addItem("全部影片", libraryTotal(), isAllFilters(f), "grid", function () { resetAll(); });
+    addItem("收藏", state.facets ? state.facets.favorites : null, f.favorite === true, "star", function () { navFlag("favorite"); });
+    addItem("破解版", state.facets ? state.facets.cracked : null, f.cracked === true, "bolt", function () { navFlag("cracked"); });
+    addItem("缺封面", state.facets ? state.facets.missingPoster : null, f.missing === true, "image", function () { navFlag("missing"); });
+    railNav.appendChild(el("div", "rail-label", "类型"));
+    visibleTypes().forEach(function (t) {
+      addItem(typeLabel(t.value), t.count, f.type === t.value, null, function () {
+        if (state.filters.type === t.value) state.filters.type = "";
+        else state.filters.type = t.value;
+        finishFilterChange(true);
+      });
+    });
+    railNav.scrollTop = scrollTop;
+  }
+
+  function renderQuickChips() {
+    var scrollLeft = quickChipsEl.scrollLeft;
+    clear(quickChipsEl);
+    var f = state.filters;
+    function addChip(label, active, onClick) {
+      var c = document.createElement("button");
+      c.type = "button";
+      c.className = "chip" + (active ? " on" : "");
+      c.textContent = label;
+      c.setAttribute("aria-pressed", active ? "true" : "false");
+      c.addEventListener("click", onClick);
+      quickChipsEl.appendChild(c);
+    }
+    addChip("全部", isAllFilters(f), function () { resetAll(); });
+    addChip("收藏", f.favorite === true, function () { navFlag("favorite"); });
+    addChip("破解", f.cracked === true, function () { navFlag("cracked"); });
+    addChip("缺封面", f.missing === true, function () { navFlag("missing"); });
+    visibleTypes().forEach(function (t) {
+      addChip(typeLabel(t.value), f.type === t.value, function () {
+        if (state.filters.type === t.value) state.filters.type = "";
+        else state.filters.type = t.value;
+        finishFilterChange(true);
+      });
+    });
+    quickChipsEl.scrollLeft = scrollLeft;
+  }
+
+  function resetAll() {
+    state.filters = emptyFilters();
+    state.q = "";
+    searchInput.value = "";
+    state.filterQuery = "";
+    filterSearch.value = "";
+    state.draft = emptyFilters();
+    finishFilterChange(true);
+  }
+
+  function navFlag(key) {
+    var f = state.filters;
+    var otherQuick = key === "favorite" ? (f.cracked || f.missing) : key === "cracked" ? (f.favorite || f.missing) : (f.favorite || f.cracked);
+    var otherFilters = f.type || f.state || f.studio || f.label || f.series || f.director || f.tags.length > 0 || f.actors.length > 0;
+    var onlyThis = f[key] === true && !otherQuick && !otherFilters;
+    var next = emptyFilters();
+    if (!onlyThis) next[key] = true;
+    state.filters = next;
+    finishFilterChange(true);
+  }
+
+  function finishFilterChange(scrollToTop) {
+    renderActiveFilters();
+    renderNav();
+    renderQuickChips();
+    updateFilterButton();
+    updateHeader();
+    if (scrollToTop) window.scrollTo(0, 0);
+    loadItems(true);
   }
 
   function buildItemsPath(offset) {
@@ -1312,56 +2419,61 @@ input[type=search]:focus { border-color:var(--accent); }
       state.offset = 0;
       state.total = 0;
       state.listLoaded = false;
-      clear(cardsEl);
       moreBtn.hidden = true;
-      renderActiveFilters();
+      moreBtn.disabled = false;
+      moreBtn.textContent = "加载更多";
+      showBanner("", false);
+      renderSkeletons();
+      updateHeader();
     }
     var seq = ++state.loadSeq;
     state.loading = true;
     statusEl.textContent = "加载中…";
+    if (!reset) {
+      moreBtn.disabled = true;
+      moreBtn.textContent = "加载中…";
+    }
     fetchApi(buildItemsPath(state.offset)).then(function (data) {
       if (seq !== state.loadSeq) return;
+      var items = data.items || [];
+      if (reset) clear(cardsEl);
       state.total = data.total || 0;
-      (data.items || []).forEach(function (item) { cardsEl.appendChild(renderCard(item)); });
-      state.offset += (data.items || []).length;
+      if (!state.q && activeFiltersCount() === 0) state.libraryTotal = state.total;
+      items.forEach(function (item) { cardsEl.appendChild(renderCard(item)); });
+      state.offset += items.length;
       state.listLoaded = true;
+      statusEl.textContent = "";
       if (state.total === 0) {
-        statusEl.textContent = "";
-        var filtered = state.q || activeFiltersCount() > 0;
-        cardsEl.appendChild(el("div", "empty", filtered
-          ? "没有符合条件的影片，试试移除筛选或换关键词。"
-          : "库里还没有影片。请先在电脑端的 Kura 里扫描、刮削，再回来刷新。"));
-        showBanner("", false);
-      } else {
-        statusEl.textContent = "已显示 " + state.offset + " / 共 " + state.total + " 条";
-        showBanner("", false);
+        renderEmpty(Boolean(state.q) || activeFiltersCount() > 0);
       }
-      moreBtn.hidden = state.offset >= state.total;
+      moreBtn.disabled = false;
       moreBtn.textContent = "加载更多";
+      moreBtn.hidden = state.offset >= state.total || items.length === 0;
+      updateHeader();
+      renderNav();
+      renderQuickChips();
     }).catch(function (err) {
       if (seq !== state.loadSeq) return;
       statusEl.textContent = "";
+      moreBtn.disabled = false;
+      moreBtn.textContent = "加载更多";
+      moreBtn.hidden = state.offset >= state.total;
+      if (reset) clear(cardsEl);
       showBanner("加载失败：" + (err && err.message ? err.message : String(err)) + "。请确认电脑端 Kura 还开着、手机和电脑在同一 Wi-Fi。", true);
     }).then(function () {
       if (seq === state.loadSeq) state.loading = false;
     });
   }
 
-  function optionChip(text, active, onClick) {
-    var button = el("button", "opt" + (active ? " on" : ""), text);
+  function optionChip(label, count, active, onClick) {
+    var button = document.createElement("button");
     button.type = "button";
+    button.className = "chip" + (active ? " on" : "");
+    button.setAttribute("aria-pressed", active ? "true" : "false");
+    button.appendChild(document.createTextNode(label));
+    if (count !== undefined && count !== null) button.appendChild(el("span", "n", String(count)));
     button.addEventListener("click", onClick);
     return button;
-  }
-
-  function facetText(value, count) {
-    return value + (count !== undefined && count !== null ? " (" + count + ")" : "");
-  }
-
-  function facetList(key) {
-    var facets = state.facets;
-    var list = facets && Array.isArray(facets[key]) ? facets[key] : [];
-    return list.filter(function (item) { return item && item.value !== undefined && item.value !== null; });
   }
 
   function filterMatches(value) {
@@ -1386,7 +2498,7 @@ input[type=search]:focus { border-color:var(--accent); }
     merged.forEach(function (item) {
       if (!filterMatches(item.value) && item.value !== selected) return;
       shown++;
-      box.appendChild(optionChip(facetText(item.value, item.count), item.value === selected, function () {
+      box.appendChild(optionChip(item.value, item.count, item.value === selected, function () {
         onPick(item.value === selected ? "" : item.value);
         renderFilterPanel();
       }));
@@ -1416,7 +2528,7 @@ input[type=search]:focus { border-color:var(--accent); }
       var active = selected.indexOf(item.value) >= 0;
       if (!filterMatches(item.value) && !active) return;
       shown++;
-      box.appendChild(optionChip(facetText(item.value, item.count), active, function () {
+      box.appendChild(optionChip(item.value, item.count, active, function () {
         onToggle(item.value);
         renderFilterPanel();
       }));
@@ -1441,15 +2553,15 @@ input[type=search]:focus { border-color:var(--accent); }
 
     if (state.facetsLoading) {
       filterStatusEl.hidden = false;
-      filterStatusEl.className = "status";
+      filterStatusEl.className = "status filter-status";
       filterStatusEl.textContent = "候选加载中…";
     } else if (state.facetsError) {
       filterStatusEl.hidden = false;
-      filterStatusEl.className = "status warn";
+      filterStatusEl.className = "status filter-status warn";
       filterStatusEl.textContent = "候选加载失败：" + state.facetsError + "（仍可按快捷 / 状态 / 类型筛选）";
     } else {
       filterStatusEl.hidden = true;
-      filterStatusEl.className = "status";
+      filterStatusEl.className = "status filter-status";
       filterStatusEl.textContent = "";
     }
 
@@ -1460,7 +2572,7 @@ input[type=search]:focus { border-color:var(--accent); }
       { key: "cracked", label: "破解", count: facets ? facets.cracked : null },
       { key: "missing", label: "缺封面", count: facets ? facets.missingPoster : null }
     ].forEach(function (def) {
-      quickBox.appendChild(optionChip(facetText(def.label, def.count), f[def.key] === true, function () {
+      quickBox.appendChild(optionChip(def.label, def.count, f[def.key] === true, function () {
         f[def.key] = !f[def.key];
         renderFilterPanel();
       }));
@@ -1474,7 +2586,7 @@ input[type=search]:focus { border-color:var(--accent); }
       { value: "scraped", label: "已刮削", count: facets ? facets.scraped : null },
       { value: "exhausted", label: "抓取失败", count: facets ? facets.exhausted : null }
     ].forEach(function (def) {
-      stateBox.appendChild(optionChip(facetText(def.label, def.count), f.state === def.value, function () {
+      stateBox.appendChild(optionChip(def.label, def.count, f.state === def.value, function () {
         f.state = def.value;
         renderFilterPanel();
       }));
@@ -1482,25 +2594,21 @@ input[type=search]:focus { border-color:var(--accent); }
 
     var typeBox = document.getElementById("f-type");
     clear(typeBox);
-    var typeCounts = {};
-    facetList("type").forEach(function (item) { typeCounts[String(item.value)] = item.count; });
+    var counts = typeCounts();
     var typeOrder = Object.keys(TYPE_LABEL);
-    Object.keys(typeCounts).forEach(function (value) {
+    Object.keys(counts).forEach(function (value) {
       if (typeOrder.indexOf(value) < 0) typeOrder.push(value);
     });
-    typeBox.appendChild(optionChip("全部", f.type === "", function () {
+    typeBox.appendChild(optionChip("全部", null, f.type === "", function () {
       f.type = "";
       renderFilterPanel();
     }));
     typeOrder.forEach(function (value) {
-      typeBox.appendChild(optionChip(
-        facetText(TYPE_LABEL[value] || value, typeCounts[value]),
-        f.type === value,
-        function () {
-          f.type = f.type === value ? "" : value;
-          renderFilterPanel();
-        }
-      ));
+      var count = Object.prototype.hasOwnProperty.call(counts, value) ? counts[value] : null;
+      typeBox.appendChild(optionChip(typeLabel(value), count, f.type === value, function () {
+        f.type = f.type === value ? "" : value;
+        renderFilterPanel();
+      }));
     });
 
     renderSingle("f-studio", facetList("studios"), f.studio, function (value) { f.studio = value; });
@@ -1513,6 +2621,7 @@ input[type=search]:focus { border-color:var(--accent); }
   }
 
   function loadFacets() {
+    if (state.facetsLoading) return;
     state.facetsLoading = true;
     state.facetsError = "";
     if (!filterPanel.hidden) renderFilterPanel();
@@ -1522,6 +2631,8 @@ input[type=search]:focus { border-color:var(--accent); }
       state.facetsError = err && err.message ? err.message : String(err);
     }).then(function () {
       state.facetsLoading = false;
+      renderNav();
+      renderQuickChips();
       if (!filterPanel.hidden) renderFilterPanel();
     });
   }
@@ -1537,22 +2648,321 @@ input[type=search]:focus { border-color:var(--accent); }
     renderFilterPanel();
     if (!state.facets && !state.facetsLoading) loadFacets();
   }
-
   function closeFilterPanel() {
     filterPanel.hidden = true;
     filterScrim.hidden = true;
     document.body.classList.remove("modal-open");
   }
 
-  function metaLine(parts) {
-    return parts.filter(function (part) { return part !== "" && part !== null && part !== undefined; }).join(" · ");
+  /* ---------- 播放器 ---------- */
+  var playerState = {
+    lastFile: null,
+    duration: 0,
+    rate: 1,
+    hasSrc: false,
+    dragging: false,
+    lastSeekTarget: null,
+    lastSeekAt: 0
+  };
+  var stageBgSrc = "";
+  var detailSeq = 0;
+
+  function setBuffering(visible) {
+    playerBuffer.hidden = !visible;
+  }
+  function setError(message) {
+    if (!message) {
+      playerError.hidden = true;
+      playerError.textContent = "";
+      return;
+    }
+    playerError.hidden = false;
+    playerError.textContent = message;
+  }
+  function formatRate(rate) {
+    return (rate === 1 ? "1" : String(rate)) + "×";
+  }
+  function updatePlayUi() {
+    var playing = playerState.hasSrc && !player.paused && !player.ended;
+    playerStateText.textContent = playing ? "正在播放" : "已暂停";
+    var canPlay = Boolean(playerState.lastFile) || playerState.hasSrc;
+    centerPlayBtn.hidden = playing || !canPlay;
+    centerPlayBtn.setAttribute("aria-label", playing ? "暂停" : "播放");
+    playToggleBtn.setAttribute("aria-label", playing ? "暂停" : "播放");
+    clear(playToggleBtn);
+    playToggleBtn.appendChild(svgIcon(playing ? "pause" : "play"));
+  }
+  function setTimeline(current, duration, buffered) {
+    var ratio = duration > 0 ? Math.min(1, Math.max(0, current / duration)) : 0;
+    var pct = (ratio * 100).toFixed(2) + "%";
+    tlPlayed.style.width = pct;
+    tlKnob.style.left = pct;
+    tlBuffered.style.width = ((buffered || 0) * 100).toFixed(2) + "%";
+    timeline.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
+    timeline.setAttribute("aria-valuetext", formatTime(current) + " / " + (duration > 0 ? formatTime(duration) : "--:--"));
+  }
+  function computeBuffered() {
+    var duration = playerState.duration;
+    if (!duration || !isFinite(duration) || duration <= 0) return 0;
+    var ranges = player.buffered;
+    if (!ranges || !ranges.length) return 0;
+    var current = player.currentTime || 0;
+    var best = 0;
+    for (var i = 0; i < ranges.length; i++) {
+      var start = ranges.start(i);
+      var end = ranges.end(i);
+      if (current >= start - 0.5 && current <= end + 0.5) best = Math.max(best, end);
+    }
+    if (!best) {
+      for (var j = 0; j < ranges.length; j++) {
+        if (ranges.start(j) >= current) { best = ranges.end(j); break; }
+      }
+    }
+    return Math.min(1, best / duration);
+  }
+  function syncTimeUi() {
+    var duration = playerState.duration;
+    var current = isFinite(player.currentTime) ? player.currentTime : 0;
+    timeCurrent.textContent = formatTime(current);
+    timeTotal.textContent = "/ " + (duration > 0 ? formatTime(duration) : "--:--");
+    if (!playerState.dragging) setTimeline(current, duration, computeBuffered());
+  }
+  function cleanupPlayer() {
+    playerState.hasSrc = false;
+    playerState.dragging = false;
+    playerState.lastSeekTarget = null;
+    playerState.duration = 0;
+    try { player.pause(); } catch (err) {}
+    player.removeAttribute("src");
+    try { player.load(); } catch (err) {}
+    playerBox.classList.remove("has-src");
+    setBuffering(false);
+    setError("");
+    timeCurrent.textContent = "00:00";
+    timeTotal.textContent = "/ --:--";
+    setTimeline(0, 0, 0);
+    updatePlayUi();
+  }
+  function playFile(file) {
+    if (!file) return;
+    playerState.lastFile = file;
+    playerState.hasSrc = true;
+    playerState.dragging = false;
+    playerState.lastSeekTarget = null;
+    playerState.duration = 0;
+    setError("");
+    try { player.pause(); } catch (err) {}
+    player.removeAttribute("src");
+    try { player.load(); } catch (err) {}
+    playerBox.classList.add("has-src");
+    setBuffering(true);
+    timeCurrent.textContent = "00:00";
+    timeTotal.textContent = "/ --:--";
+    setTimeline(0, 0, 0);
+    player.src = authUrl(file.url);
+    try { player.currentTime = 0; } catch (err) {}
+    player.playbackRate = playerState.rate;
+    try { player.load(); } catch (err) {}
+    var attempt = player.play();
+    if (attempt && attempt.catch) attempt.catch(function () {});
+    updatePlayUi();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+  function togglePlay() {
+    if (!playerState.hasSrc) {
+      if (playerState.lastFile) playFile(playerState.lastFile);
+      return;
+    }
+    if (player.paused || player.ended) {
+      var attempt = player.play();
+      if (attempt && attempt.catch) attempt.catch(function () {});
+    } else {
+      player.pause();
+    }
+  }
+  function setCurrentTime(target) {
+    if (!playerState.duration || playerState.duration <= 0) return;
+    var clamped = Math.min(playerState.duration, Math.max(0, target));
+    try { player.currentTime = clamped; } catch (err) {}
+    syncTimeUi();
+  }
+  function timelineRatio(clientX) {
+    var rect = timeline.getBoundingClientRect();
+    if (!rect.width) return 0;
+    var ratio = (clientX - rect.left) / rect.width;
+    return Math.min(1, Math.max(0, ratio));
+  }
+  function previewSeek(ratio) {
+    var duration = playerState.duration;
+    if (!duration || duration <= 0) return;
+    var target = ratio * duration;
+    playerState.lastSeekTarget = target;
+    timeCurrent.textContent = formatTime(target);
+    setTimeline(target, duration, computeBuffered());
+  }
+  function endTimelineDrag(event) {
+    if (!playerState.dragging) return;
+    playerState.dragging = false;
+    var target = playerState.lastSeekTarget;
+    playerState.lastSeekTarget = null;
+    if (target !== null && playerState.duration > 0) {
+      try { player.currentTime = target; } catch (err) {}
+    }
+    try { timeline.releasePointerCapture(event.pointerId); } catch (err) {}
+    syncTimeUi();
+  }
+
+  player.addEventListener("click", togglePlay);
+  centerPlayBtn.addEventListener("click", togglePlay);
+  playToggleBtn.addEventListener("click", togglePlay);
+  back10Btn.addEventListener("click", function () {
+    if (!playerState.hasSrc) return;
+    setCurrentTime((player.currentTime || 0) - 10);
+  });
+  speedBtn.addEventListener("click", function () {
+    var idx = RATES.indexOf(playerState.rate);
+    playerState.rate = RATES[(idx + 1) % RATES.length];
+    player.playbackRate = playerState.rate;
+    speedBtn.textContent = formatRate(playerState.rate);
+  });
+
+  timeline.addEventListener("pointerdown", function (event) {
+    if (event.button !== undefined && event.button !== 0) return;
+    if (!playerState.duration || playerState.duration <= 0) return;
+    event.preventDefault();
+    playerState.dragging = true;
+    try { timeline.setPointerCapture(event.pointerId); } catch (err) {}
+    previewSeek(timelineRatio(event.clientX));
+  });
+  timeline.addEventListener("pointermove", function (event) {
+    if (!playerState.dragging) return;
+    event.preventDefault();
+    previewSeek(timelineRatio(event.clientX));
+    var now = Date.now();
+    if (now - playerState.lastSeekAt > 80 && playerState.lastSeekTarget !== null) {
+      playerState.lastSeekAt = now;
+      try { player.currentTime = playerState.lastSeekTarget; } catch (err) {}
+    }
+  });
+  timeline.addEventListener("pointerup", endTimelineDrag);
+  timeline.addEventListener("pointercancel", endTimelineDrag);
+  timeline.addEventListener("keydown", function (event) {
+    if (!playerState.duration || playerState.duration <= 0) return;
+    if (event.key === "ArrowLeft") { event.preventDefault(); setCurrentTime((player.currentTime || 0) - 5); }
+    else if (event.key === "ArrowRight") { event.preventDefault(); setCurrentTime((player.currentTime || 0) + 5); }
+    else if (event.key === "Home") { event.preventDefault(); setCurrentTime(0); }
+    else if (event.key === "End") { event.preventDefault(); setCurrentTime(playerState.duration - 0.1); }
+  });
+
+  ["loadstart", "waiting", "seeking"].forEach(function (name) {
+    player.addEventListener(name, function () {
+      if (name === "seeking" && playerState.dragging) return;
+      if (name === "loadstart") setError("");
+      setBuffering(true);
+    });
+  });
+  ["playing", "canplay", "seeked", "pause", "emptied"].forEach(function (name) {
+    player.addEventListener(name, function () {
+      if (name === "playing") updatePlayUi();
+      setBuffering(false);
+    });
+  });
+  player.addEventListener("error", function () {
+    setBuffering(false);
+    if (!playerState.hasSrc) return;
+    setError("无法播放这个文件，可能文件损坏或浏览器不支持该格式。");
+    updatePlayUi();
+  });
+  player.addEventListener("loadedmetadata", onDuration);
+  player.addEventListener("durationchange", onDuration);
+  player.addEventListener("timeupdate", function () {
+    if (playerState.dragging) return;
+    syncTimeUi();
+  });
+  player.addEventListener("progress", function () {
+    if (playerState.dragging) return;
+    if (!playerState.duration) return;
+    setTimeline(player.currentTime || 0, playerState.duration, computeBuffered());
+  });
+  player.addEventListener("play", updatePlayUi);
+  player.addEventListener("pause", updatePlayUi);
+  player.addEventListener("playing", updatePlayUi);
+  player.addEventListener("ended", function () {
+    setBuffering(false);
+    cleanupPlayer();
+  });
+  function onDuration() {
+    var d = player.duration;
+    playerState.duration = isFinite(d) && d > 0 ? d : 0;
+    syncTimeUi();
+  }
+
+  if (!document.pictureInPictureEnabled || typeof player.requestPictureInPicture !== "function") {
+    pipBtn.hidden = true;
+  } else {
+    pipBtn.addEventListener("click", function () {
+      if (document.pictureInPictureElement) {
+        if (document.exitPictureInPicture) {
+          var exitAttempt = document.exitPictureInPicture();
+          if (exitAttempt && exitAttempt.catch) exitAttempt.catch(function () {});
+        }
+      } else if (playerState.hasSrc) {
+        var pipAttempt = player.requestPictureInPicture();
+        if (pipAttempt && pipAttempt.catch) pipAttempt.catch(function () {});
+      }
+    });
+  }
+  fsBtn.addEventListener("click", function () {
+    var active = document.fullscreenElement || document.webkitFullscreenElement;
+    if (active) {
+      if (document.exitFullscreen) {
+        var exitAttempt = document.exitFullscreen();
+        if (exitAttempt && exitAttempt.catch) exitAttempt.catch(function () {});
+      } else if (document.webkitExitFullscreen) {
+        document.webkitExitFullscreen();
+      }
+      return;
+    }
+    var request = playerBox.requestFullscreen || playerBox.webkitRequestFullscreen;
+    if (request) {
+      var fsAttempt = request.call(playerBox);
+      if (fsAttempt && fsAttempt.catch) fsAttempt.catch(function () {});
+      return;
+    }
+    if (player.webkitEnterFullscreen) {
+      try { player.webkitEnterFullscreen(); } catch (err) {}
+    }
+  });
+
+  /* ---------- 详情 ---------- */
+  function setStageBg(url) {
+    if (!url) {
+      stageBg.hidden = true;
+      stageBg.removeAttribute("src");
+      stageBgSrc = "";
+      return;
+    }
+    var full = authUrl(url);
+    if (stageBgSrc === full) return;
+    stageBgSrc = full;
+    stageBg.hidden = true;
+    stageBg.onload = function () { stageBg.hidden = false; };
+    stageBg.onerror = function () { stageBg.hidden = true; };
+    stageBg.src = full;
   }
 
   function copyText(text, button) {
+    var labelNode = button.querySelector ? button.querySelector(".btn-label") : null;
     var done = function () {
-      var old = button.textContent;
-      button.textContent = "已复制";
-      setTimeout(function () { button.textContent = old; }, 1500);
+      if (!labelNode) {
+        var old = button.textContent;
+        button.textContent = "已复制";
+        setTimeout(function () { button.textContent = old; }, 1500);
+        return;
+      }
+      var original = labelNode.textContent;
+      labelNode.textContent = "已复制";
+      setTimeout(function () { labelNode.textContent = original; }, 1500);
     };
     var fallback = function () {
       var area = document.createElement("textarea");
@@ -1574,101 +2984,154 @@ input[type=search]:focus { border-color:var(--accent); }
     }
   }
 
-  function setBuffering(visible) {
-    playerBuffer.hidden = !visible;
-  }
+  function renderFileRow(file) {
+    var row = el("div", "file-row");
+    var ico = el("span", "file-ico");
+    ico.setAttribute("aria-hidden", "true");
+    ico.appendChild(svgIcon("film"));
+    row.appendChild(ico);
+    var info = el("div", "file-info");
+    info.appendChild(el("div", "file-name", file.name));
+    var bits = [];
+    var ext = fileExtension(file.name);
+    if (ext) bits.push(ext.toUpperCase());
+    bits.push(formatSize(file.size));
+    if (file.season !== null && file.season !== undefined) bits.push("S" + pad2(file.season));
+    if (file.episode !== null && file.episode !== undefined) bits.push("E" + pad2(file.episode));
+    bits.push("直连播放");
+    info.appendChild(el("div", "file-meta", bits.join(" · ")));
+    row.appendChild(info);
 
-  function playFile(file) {
-    playerBox.hidden = false;
-    playerName.textContent = file.name;
-    setBuffering(true);
-    player.src = authUrl(file.url);
-    player.load();
-    var attempt = player.play();
-    if (attempt && attempt.catch) attempt.catch(function () {});
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-
-  function detailRow(label, value) {
-    var row = el("div", "kv");
-    row.appendChild(el("b", "", label));
-    row.appendChild(document.createTextNode(value));
+    var actions = el("div", "file-actions");
+    var playBtn = el("button", "btn btn-primary");
+    playBtn.type = "button";
+    playBtn.appendChild(svgIcon("play"));
+    playBtn.appendChild(el("span", "btn-label", "播放"));
+    playBtn.addEventListener("click", function () { playFile(file); });
+    var copyBtn = el("button", "btn btn-ghost");
+    copyBtn.type = "button";
+    copyBtn.appendChild(svgIcon("link"));
+    copyBtn.appendChild(el("span", "btn-label", "复制直链"));
+    copyBtn.addEventListener("click", function () {
+      copyText(location.origin + authUrl(file.url), copyBtn);
+    });
+    actions.appendChild(playBtn);
+    actions.appendChild(copyBtn);
+    row.appendChild(actions);
     return row;
   }
 
+  function renderDetail(item, files) {
+    clear(detailBody);
+    var posterWrap = el("div", "watch-poster");
+    posterWrap.appendChild(buildPoster(item));
+    var main = el("div", "watch-main");
+
+    var eyebrowBits = [];
+    if (item.contentTypeLabel || item.contentType) eyebrowBits.push(item.contentTypeLabel || typeLabel(item.contentType));
+    var year = parseDateYear(item.release_date);
+    if (year) eyebrowBits.push(year);
+    if (item.duration_min) eyebrowBits.push(item.duration_min + " 分钟");
+    if (eyebrowBits.length) main.appendChild(el("p", "eyebrow", eyebrowBits.join(" · ")));
+
+    main.appendChild(el("h1", "", item.title || item.number || item.key));
+
+    var codeBits = [];
+    if (item.number) codeBits.push(item.number);
+    if (item.studio) codeBits.push(item.studio);
+    if (codeBits.length) main.appendChild(el("p", "watch-code", codeBits.join(" · ")));
+
+    if (item.plot) main.appendChild(el("p", "plot", item.plot));
+
+    if (files.length > 0) {
+      var actions = el("div", "watch-actions");
+      var playAllBtn = el("button", "btn btn-primary");
+      playAllBtn.type = "button";
+      playAllBtn.appendChild(svgIcon("play"));
+      playAllBtn.appendChild(el("span", "btn-label", "从头播放"));
+      playAllBtn.addEventListener("click", function () { playFile(files[0]); });
+      var copyAllBtn = el("button", "btn btn-ghost");
+      copyAllBtn.type = "button";
+      copyAllBtn.appendChild(svgIcon("link"));
+      copyAllBtn.appendChild(el("span", "btn-label", "复制直链给 VLC / MX"));
+      copyAllBtn.addEventListener("click", function () {
+        copyText(location.origin + authUrl(files[0].url), copyAllBtn);
+      });
+      actions.appendChild(playAllBtn);
+      actions.appendChild(copyAllBtn);
+      main.appendChild(actions);
+    }
+
+    var metaRows = [];
+    if (item.studio) metaRows.push(["片商", item.studio]);
+    if (item.label) metaRows.push(["厂牌", item.label]);
+    if (item.series) metaRows.push(["系列", item.series]);
+    if (item.directors && item.directors.length) metaRows.push(["导演", item.directors.join(" / ")]);
+    if (item.actors && item.actors.length) metaRows.push(["演员", item.actors.join(" / ")]);
+    if (item.tags && item.tags.length) metaRows.push(["标签", item.tags.join(" / ")]);
+    if (item.release_date) metaRows.push(["发行日期", item.release_date]);
+    if (item.duration_min) metaRows.push(["时长", item.duration_min + " 分钟"]);
+    if (item.titleOriginal && item.titleOriginal !== (item.title || "")) metaRows.push(["原名", item.titleOriginal]);
+    if (metaRows.length) {
+      var dl = document.createElement("dl");
+      dl.className = "meta-grid";
+      metaRows.forEach(function (pair) {
+        var cell = document.createElement("div");
+        cell.appendChild(el("dt", "", pair[0]));
+        cell.appendChild(el("dd", "", pair[1]));
+        dl.appendChild(cell);
+      });
+      main.appendChild(dl);
+    }
+
+    var filesTitle = el("div", "files-title");
+    filesTitle.appendChild(el("h3", "", "文件"));
+    var totalSize = 0;
+    files.forEach(function (file) { totalSize += Number(file.size) || 0; });
+    var filesSummary = files.length + " 个文件" + (totalSize > 0 ? " · 共 " + formatSize(totalSize) : "");
+    filesTitle.appendChild(el("span", "", filesSummary));
+    main.appendChild(filesTitle);
+
+    if (files.length === 0) {
+      main.appendChild(el("div", "empty", "这个条目还没有登记视频文件。可能盘没插，或还没扫描到。"));
+    } else {
+      var list = el("div", "files");
+      files.forEach(function (file) { list.appendChild(renderFileRow(file)); });
+      main.appendChild(list);
+    }
+
+    detailBody.appendChild(posterWrap);
+    detailBody.appendChild(main);
+  }
+
   function openDetail(key) {
+    var seq = ++detailSeq;
+    cleanupPlayer();
+    playerState.lastFile = null;
+    updatePlayUi();
     detailCrumb.textContent = key;
+    stageNum.textContent = lastDigits(key);
+    stageTitle.textContent = key;
+    setStageBg(null);
     clear(detailBody);
     detailBody.appendChild(el("div", "empty", "加载中…"));
     fetchApi("/api/item?key=" + encodeURIComponent(key)).then(function (item) {
-      clear(detailBody);
-      detailCrumb.textContent = item.title || item.number;
-      var heroUrl = item.panorama || item.cover;
-      if (heroUrl) {
-        var hero = document.createElement("img");
-        hero.className = "hero";
-        hero.alt = item.title || item.number;
-        hero.src = authUrl(heroUrl);
-        hero.onerror = function () { hero.style.display = "none"; };
-        detailBody.appendChild(hero);
-      } else {
-        detailBody.appendChild(el("div", "hero-ph", "无封面"));
-      }
-      detailBody.appendChild(el("h2", "", item.title || item.number));
-      detailBody.appendChild(el("div", "meta", metaLine([
-        item.number,
-        item.contentTypeLabel,
-        item.domainLabel,
-        item.release_date ? String(item.release_date).slice(0, 4) : "",
-        item.duration_min ? item.duration_min + " 分钟" : ""
-      ])));
-      if (item.studio) detailBody.appendChild(detailRow("片商", item.studio));
-      if (item.label) detailBody.appendChild(detailRow("厂牌", item.label));
-      if (item.series) detailBody.appendChild(detailRow("系列", item.series));
-      if (item.directors && item.directors.length) detailBody.appendChild(detailRow("导演", item.directors.join(" / ")));
-      if (item.actors && item.actors.length) detailBody.appendChild(detailRow("演员", item.actors.join(" / ")));
-      if (item.tags && item.tags.length) detailBody.appendChild(detailRow("标签", item.tags.join(" / ")));
-      if (item.plot) {
-        var plot = el("div", "plot", item.plot);
-        detailBody.appendChild(plot);
-      }
-
-      detailBody.appendChild(el("div", "section-title", "文件（" + (item.files || []).length + "）"));
-      if (!item.files || item.files.length === 0) {
-        detailBody.appendChild(el("div", "empty", "这个条目还没有登记视频文件。可能盘没插，或还没扫描到。"));
-        return;
-      }
-      var list = el("div", "files");
-      item.files.forEach(function (file) {
-        var box = el("div", "file");
-        box.appendChild(el("div", "file-name", file.name));
-        var bits = [formatSize(file.size)];
-        if (file.season !== null && file.season !== undefined) {
-          bits.push("S" + String(file.season).padStart(2, "0"));
-        }
-        if (file.episode !== null && file.episode !== undefined) {
-          bits.push("E" + String(file.episode).padStart(2, "0"));
-        }
-        box.appendChild(el("div", "file-meta", bits.join(" · ")));
-        var actions = el("div", "file-actions");
-        var playBtn = el("button", "primary", "播放");
-        playBtn.type = "button";
-        playBtn.addEventListener("click", function () { playFile(file); });
-        var copyBtn = el("button", "", "复制直链（VLC / MX）");
-        copyBtn.type = "button";
-        copyBtn.addEventListener("click", function () {
-          var full = location.origin + authUrl(file.url);
-          copyText(full, copyBtn);
-        });
-        actions.appendChild(playBtn);
-        actions.appendChild(copyBtn);
-        box.appendChild(actions);
-        list.appendChild(box);
-      });
-      detailBody.appendChild(list);
+      if (seq !== detailSeq) return;
+      detailCrumb.textContent = item.number || key;
+      stageNum.textContent = posterNumText(item);
+      stageTitle.textContent = posterTitle(item);
+      setStageBg(item.panorama || item.cover);
+      var files = item.files || [];
+      playerState.lastFile = files.length > 0 ? files[0] : null;
+      updatePlayUi();
+      renderDetail(item, files);
     }).catch(function (err) {
+      if (seq !== detailSeq) return;
       clear(detailBody);
-      detailBody.appendChild(el("div", "empty", "加载失败：" + (err && err.message ? err.message : String(err)) + "。检查电脑端 Kura 是否还开着。"));
+      var box = el("div", "empty");
+      box.appendChild(el("h3", "", "加载失败"));
+      box.appendChild(el("p", "", (err && err.message ? err.message : String(err)) + "。检查电脑端 Kura 是否还开着。"));
+      detailBody.appendChild(box);
     });
   }
 
@@ -1685,18 +3148,23 @@ input[type=search]:focus { border-color:var(--accent); }
       listView.hidden = true;
       detailView.hidden = false;
       openDetail(key);
+      window.scrollTo(0, 0);
     } else {
+      if (!detailView.hidden) {
+        detailSeq++;
+        cleanupPlayer();
+        playerState.lastFile = null;
+        updatePlayUi();
+      }
       detailView.hidden = true;
       listView.hidden = false;
-      player.pause();
-      player.removeAttribute("src");
-      player.load();
-      setBuffering(false);
-      playerBox.hidden = true;
       if (!state.listLoaded) {
         loadItems(true);
       } else {
         renderActiveFilters();
+        renderNav();
+        renderQuickChips();
+        updateHeader();
         window.scrollTo(0, state.listScrollY || 0);
       }
     }
@@ -1705,30 +3173,19 @@ input[type=search]:focus { border-color:var(--accent); }
   document.getElementById("search-form").addEventListener("submit", function (event) {
     event.preventDefault();
     state.q = searchInput.value.trim();
-    loadItems(true);
+    finishFilterChange(true);
   });
   document.getElementById("reload").addEventListener("click", function () {
-    loadItems(true);
+    loadFacets();
+    finishFilterChange(false);
   });
   moreBtn.addEventListener("click", function () {
     if (!state.loading) loadItems(false);
   });
   document.getElementById("back").addEventListener("click", function () {
-    if (history.length > 1) history.back();
+    // 直接从详情链接进来时没有列表历史: 清 hash 回列表; 其余情况走浏览器返回, 不额外堆历史。
+    if (state.listLoaded && history.length > 1) history.back();
     else location.hash = "";
-  });
-  document.getElementById("close-player").addEventListener("click", function () {
-    player.pause();
-    setBuffering(false);
-    playerBox.hidden = true;
-  });
-
-  // 拖动/开头缓冲时给个轻提示; 可播放或播放恢复后收起。不拦截点击, 不遮挡视频控制条。
-  ["loadstart", "waiting", "seeking"].forEach(function (name) {
-    player.addEventListener(name, function () { setBuffering(true); });
-  });
-  ["playing", "canplay", "seeked", "error", "emptied"].forEach(function (name) {
-    player.addEventListener(name, function () { setBuffering(false); });
   });
 
   filterOpenBtn.addEventListener("click", openFilterPanel);
@@ -1747,19 +3204,32 @@ input[type=search]:focus { border-color:var(--accent); }
   document.getElementById("filter-apply").addEventListener("click", function () {
     state.filters = cloneFilters(state.draft);
     closeFilterPanel();
-    state.listScrollY = 0;
-    window.scrollTo(0, 0);
-    loadItems(true);
+    finishFilterChange(true);
   });
+
   document.addEventListener("keydown", function (event) {
-    if (event.key === "Escape" && !filterPanel.hidden) closeFilterPanel();
+    if (event.key === "Escape" && !filterPanel.hidden) {
+      closeFilterPanel();
+      return;
+    }
+    if (event.key === "/" && filterPanel.hidden && detailView.hidden) {
+      var target = event.target;
+      var tag = target && target.tagName ? target.tagName.toUpperCase() : "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || (target && target.isContentEditable)) return;
+      event.preventDefault();
+      searchInput.focus();
+    }
   });
 
   updateFilterButton();
+  updatePlayUi();
+  renderNav();
+  renderQuickChips();
+  updateHeader();
   window.addEventListener("hashchange", route);
   route();
+  loadFacets();
 })();
 </script>
 </body>
 </html>`;
-
