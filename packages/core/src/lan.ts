@@ -2416,6 +2416,9 @@ svg { display: block; flex: none; }
 .poster-top { position: absolute; inset: 12px 12px auto; display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; z-index: 3; }
 .poster-pills { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .pill-watched { min-height: 22px; padding: 0 8px; font-size: 11px; background: rgba(88, 211, 155, 0.18); border-color: rgba(88, 211, 155, 0.42); color: var(--ok); }
+/* 破解标记: 深色字压暖底, 在任何海报图上都保持高对比; 与已看/类型/年份分开摆, 不挤顶部一排。 */
+.pill-cracked { min-height: 24px; padding: 0 9px; font-size: 12px; font-weight: 700; letter-spacing: 0.02em; background: var(--warm); border-color: var(--warm); color: var(--ink); backdrop-filter: none; white-space: nowrap; }
+.poster-flags { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
 .poster-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; z-index: 4; background: rgba(9, 11, 15, 0.55); pointer-events: none; }
 .poster-progress > span { display: block; height: 100%; background: var(--accent); border-radius: 0 2px 2px 0; }
 .poster-year { color: rgba(244, 246, 250, 0.7); font-family: var(--font-display); font-size: 12px; font-weight: 600; }
@@ -2764,7 +2767,9 @@ svg { display: block; flex: none; }
 .watch-info { display: grid; grid-template-columns: 188px minmax(0, 1fr); gap: 32px; align-items: start; margin-top: 28px; }
 .watch-poster .poster { box-shadow: var(--shadow-1); }
 .watch-main { min-width: 0; }
+.watch-tagline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
 .watch-main .eyebrow { margin-bottom: 8px; color: var(--warm); }
+.watch-main .watch-tagline .eyebrow { margin: 0; }
 .watch-main h1 { font-family: var(--font-display); font-size: clamp(26px, 3.2vw, 36px); font-weight: 600; line-height: 1.15; letter-spacing: -0.015em; margin: 0 0 8px; word-break: break-word; }
 .watch-code { color: var(--muted); font-family: var(--font-display); font-size: 14px; margin: 0 0 16px; word-break: break-word; }
 .plot { color: var(--muted); font-size: 15px; line-height: 1.75; margin: 0 0 20px; max-width: 660px; white-space: pre-wrap; word-break: break-word; }
@@ -3464,6 +3469,11 @@ svg { display: block; flex: none; }
     }
     poster.appendChild(el("span", "poster-num", posterNumText(item)));
     var foot = el("span", "poster-foot");
+    if (item && item.cracked === true) {
+      var flags = el("span", "poster-flags");
+      flags.appendChild(el("span", "pill pill-cracked", "破解"));
+      foot.appendChild(flags);
+    }
     foot.appendChild(el("span", "poster-code", posterCode(item)));
     foot.appendChild(el("span", "poster-title", posterTitle(item)));
     poster.appendChild(foot);
@@ -5729,7 +5739,12 @@ svg { display: block; flex: none; }
     var year = parseDateYear(item.release_date);
     if (year) eyebrowBits.push(year);
     if (item.duration_min) eyebrowBits.push(item.duration_min + " 分钟");
-    if (eyebrowBits.length) main.appendChild(el("p", "eyebrow", eyebrowBits.join(" · ")));
+    if ((item.cracked === true) || eyebrowBits.length) {
+      var tagline = el("div", "watch-tagline");
+      if (item.cracked === true) tagline.appendChild(el("span", "pill pill-cracked", "破解"));
+      if (eyebrowBits.length) tagline.appendChild(el("p", "eyebrow", eyebrowBits.join(" · ")));
+      main.appendChild(tagline);
+    }
 
     main.appendChild(el("h1", "", item.title || item.number || item.key));
 
