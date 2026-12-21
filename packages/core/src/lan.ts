@@ -826,6 +826,10 @@ function clampInt(value: string | null, fallback: number, min: number, max: numb
 
 export const LAN_FILTER_MULTI_LIMIT = 30;
 export const LAN_FILTER_VALUE_MAX = 200;
+/** /api/items 的 type 哨兵: 筛 content_type 为空的影视域条目 (facet 里的 value:"")。 */
+export const LAN_UNTYPED_FILTER = "__untyped__";
+/** 页面上这一组的显示标签。 */
+export const LAN_UNTYPED_LABEL = "影视";
 export const LAN_FACETS_DEFAULT_LIMIT = 80;
 export const LAN_FACETS_MAX_LIMIT = 200;
 
@@ -872,7 +876,8 @@ export function parseLanFilters(params: URLSearchParams): LanItemFilters {
   const q = queryText(params, "q");
   if (q) filters.q = q;
   const type = queryText(params, "type");
-  if (type && (CONTENT_TYPES as readonly string[]).includes(type)) filters.type = type;
+  if (type === LAN_UNTYPED_FILTER) filters.untyped = true;
+  else if (type && (CONTENT_TYPES as readonly string[]).includes(type)) filters.type = type;
   const state = queryText(params, "state");
   if (state === "unscraped" || state === "scraped" || state === "exhausted") filters.state = state;
   const studio = queryText(params, "studio");
@@ -2442,6 +2447,9 @@ svg { display: block; flex: none; }
     anime: "动漫",
     ugc: "UGC（本地）"
   };
+  // 页面内部用哨兵值表示 facet 里 content_type 为空的影视域条目; "" 只表示未选类型。
+  var UNTYPED_VALUE = "${LAN_UNTYPED_FILTER}";
+  var UNTYPED_LABEL = "${LAN_UNTYPED_LABEL}";
   var TYPE_ART = { censored: "a", uncensored: "c", fc2: "f", chinese: "b", amateur: "d", western: "e", anime: "g", ugc: "h" };
   var STATE_LABEL = { unscraped: "未刮削", scraped: "已刮削", exhausted: "抓取失败" };
   var MULTI_LIMIT = 30;
@@ -2603,8 +2611,22 @@ svg { display: block; flex: none; }
     var text = String(value || "");
     return text.length >= 4 ? text.slice(0, 4) : "";
   }
+  function normalizeTypeValue(value) {
+    var text = value === null || value === undefined ? "" : String(value);
+    return text === "" ? UNTYPED_VALUE : text;
+  }
+  function typeFilterValue(value) {
+    return value === "" || value === null || value === undefined ? "" : normalizeTypeValue(value);
+  }
   function typeLabel(value) {
+    if (value === UNTYPED_VALUE) return UNTYPED_LABEL;
     return TYPE_LABEL[value] || value || "";
+  }
+  function itemTypeLabel(item) {
+    if (!item) return "";
+    var label = item.contentTypeLabel || typeLabel(item.contentType);
+    if (label) return label;
+    return item.domainLabel || "";
   }
   function artClass(item) {
     return "art-" + (TYPE_ART[item.contentType] || "a");
@@ -2644,7 +2666,10 @@ svg { display: block; flex: none; }
     var year = parseDateYear(item.release_date);
     if (year) parts.push(year);
     if (item.studio) parts.push(item.studio);
-    if (parts.length === 0 && item.contentTypeLabel) parts.push(item.contentTypeLabel);
+    if (parts.length === 0) {
+      var typeText = itemTypeLabel(item);
+      if (typeText) parts.push(typeText);
+    }
     return parts.join(" · ");
   }
   function fileExtension(name) {
@@ -2668,11 +2693,14 @@ svg { display: block; flex: none; }
 
   function buildPoster(item) {
     var poster = el("span", "poster " + artClass(item));
-    var top = el("span", "poster-top");
-    top.appendChild(el("span", "pill", item.contentTypeLabel || typeLabel(item.contentType)));
+    var typeText = itemTypeLabel(item);
     var year = parseDateYear(item.release_date);
-    if (year) top.appendChild(el("span", "poster-year", year));
-    poster.appendChild(top);
+    if (typeText || year) {
+      var top = el("span", "poster-top");
+      if (typeText) top.appendChild(el("span", "pill", typeText));
+      if (year) top.appendChild(el("span", "poster-year", year));
+      poster.appendChild(top);
+    }
     poster.appendChild(el("span", "poster-num", posterNumText(item)));
     var foot = el("span", "poster-foot");
     foot.appendChild(el("span", "poster-code", posterCode(item)));
@@ -2773,7 +2801,11 @@ svg { display: block; flex: none; }
   }
   function typeCounts() {
     var map = {};
-    facetList("type").forEach(function (item) { map[String(item.value)] = Number(item.count) || 0; });
+    facetList("type").forEach(function (item) {
+      var value = normalizeTypeValue(item.value);
+      var count = Number(item.count) || 0;
+      map[value] = (Object.prototype.hasOwnProperty.call(map, value) ? map[value] : 0) + count;
+    });
     return map;
   }
   function visibleTypes() {
@@ -2791,6 +2823,10 @@ svg { display: block; flex: none; }
       if (!(counts[value] > 0) && state.filters.type !== value) return;
       out.push({ value: value, count: counts[value] });
     });
+    // facets 还没回来时，已选中的「影视」也要出现在侧栏里（否则看不到怎么取消）。
+    if (state.filters.type === UNTYPED_VALUE && !Object.prototype.hasOwnProperty.call(counts, UNTYPED_VALUE)) {
+      out.push({ value: UNTYPED_VALUE, count: null });
+    }
     return out;
   }
   function libraryTotal() {
@@ -2969,7 +3005,7 @@ svg { display: block; flex: none; }
     }
     add("q", state.q);
     var f = state.filters;
-    add("type", f.type);
+    add("type", typeFilterValue(f.type));
     add("state", f.state);
     add("studio", f.studio);
     add("label", f.label);
@@ -3169,14 +3205,16 @@ svg { display: block; flex: none; }
     Object.keys(counts).forEach(function (value) {
       if (typeOrder.indexOf(value) < 0) typeOrder.push(value);
     });
+    if (f.type === UNTYPED_VALUE && typeOrder.indexOf(UNTYPED_VALUE) < 0) typeOrder.push(UNTYPED_VALUE);
     typeBox.appendChild(optionChip("全部", null, f.type === "", function () {
       f.type = "";
       renderFilterPanel();
     }));
     typeOrder.forEach(function (value) {
-      var count = Object.prototype.hasOwnProperty.call(counts, value) ? counts[value] : null;
-      typeBox.appendChild(optionChip(typeLabel(value), count, f.type === value, function () {
-        f.type = f.type === value ? "" : value;
+      var normalized = normalizeTypeValue(value);
+      var count = Object.prototype.hasOwnProperty.call(counts, normalized) ? counts[normalized] : null;
+      typeBox.appendChild(optionChip(typeLabel(normalized), count, f.type === normalized, function () {
+        f.type = f.type === normalized ? "" : normalized;
         renderFilterPanel();
       }));
     });
@@ -4061,7 +4099,8 @@ svg { display: block; flex: none; }
     var main = el("div", "watch-main");
 
     var eyebrowBits = [];
-    if (item.contentTypeLabel || item.contentType) eyebrowBits.push(item.contentTypeLabel || typeLabel(item.contentType));
+    var itemType = itemTypeLabel(item);
+    if (itemType) eyebrowBits.push(itemType);
     var year = parseDateYear(item.release_date);
     if (year) eyebrowBits.push(year);
     if (item.duration_min) eyebrowBits.push(item.duration_min + " 分钟");

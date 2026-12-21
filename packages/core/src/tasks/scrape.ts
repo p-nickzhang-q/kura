@@ -630,6 +630,12 @@ export interface ListItemOptions {
   limit?: number;
   offset?: number;
   type?: string;
+  /**
+   * 只看 `content_type` 为空 / NULL 的条目 —— 影视域(电影/剧集)没有番号分类,
+   * 它们的 content_type 是空串; 界面用「影视」表示这一组。
+   * 与 `type` 同时给时两条条件都生效(AND): 空串不等于任何具体类型, 结果为 0 条。
+   */
+  untyped?: boolean;
   /** 按演员过滤(单个)。接受任意写法, 内部按 normalizeActorName 归一后匹配。 */
   actor?: string;
   /**
@@ -748,6 +754,11 @@ function itemFilters(options: Omit<ListItemOptions, "limit" | "offset">): { wher
   if (options.type) {
     where.push("items.content_type = ?");
     params.push(options.type);
+  }
+
+  if (options.untyped) {
+    // 空串是影视域条目的正常值, NULL 兼容更老的脏行; 两种都算「没有类型」。
+    where.push("(items.content_type is null or items.content_type = '')");
   }
 
   if (options.libraryId !== undefined) {

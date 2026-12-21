@@ -23,17 +23,19 @@ interface Seed {
   series?: string;
   directors?: string[];
   contentType?: string;
+  domain?: string;
   favorites?: boolean;
 }
 
 function add(seed: Seed): void {
   rt.db.run(
     `insert into items (number, content_type, title, plot, field_sources, domain, tags, actors, studio, label, series, directors, favorited_at)
-     values (?, ?, ?, '简介', '{}', 'av', ?, ?, ?, ?, ?, ?, ?)`,
+     values (?, ?, ?, '简介', '{}', ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       seed.number,
       seed.contentType ?? "censored",
       `标题 ${seed.number}`,
+      seed.domain ?? "av",
       JSON.stringify(seed.tags ?? []),
       JSON.stringify(seed.actors ?? []),
       seed.studio ?? null,
@@ -111,6 +113,26 @@ describe("演员多选: 任一 (OR)", () => {
   test("演员名归一化后匹配 (全半角/空白差异不影响)", () => {
     add({ number: "A-001", actors: ["三上 悠亜"] });
     expect(keys({ actors: ["三上悠亜"] })).toEqual(["A-001"]);
+  });
+});
+
+describe("空 content_type (影视域条目)", () => {
+  test("untyped 只命中空串, 与 countItems 同口径; 和 type 同时给时两条都生效", () => {
+    add({ number: "M-001", contentType: "", domain: "movie" });
+    add({ number: "M-002", contentType: "", domain: "tv" });
+    add({ number: "A-001", contentType: "censored" });
+
+    expect(keys({ untyped: true })).toEqual(["M-001", "M-002"]);
+    expect(countItems(rt, { untyped: true })).toBe(2);
+
+    // type 与 untyped 同时给: 字面上不可能同时等于具体类型又为空, 所以为空集
+    expect(keys({ type: "censored", untyped: true })).toEqual([]);
+    expect(countItems(rt, { type: "censored", untyped: true })).toBe(0);
+    // 原有 type 筛选不受影响
+    expect(keys({ type: "censored" })).toEqual(["A-001"]);
+
+    // facets 仍保留空字符串取值 (页面负责映射成「影视」)
+    expect(itemFacets(rt).type).toEqual(expect.arrayContaining([{ value: "", count: 2 }]));
   });
 });
 

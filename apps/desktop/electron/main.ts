@@ -473,6 +473,7 @@ interface ItemListInput {
   limit?: number;
   offset?: number;
   type?: string;
+  untyped?: boolean;
   actor?: string;
   libraryId?: number;
   q?: string;
@@ -1598,6 +1599,7 @@ function registerIpc(): void {
     // 逐字段转发, 少写一个界面上的筛选就静默失效 (漏过 state 与 sort)。
     const filters = {
       type: input.type,
+      untyped: input.untyped,
       actor: input.actor,
       actors: input.actors,
       libraryId: input.libraryId,
@@ -1649,6 +1651,7 @@ function registerIpc(): void {
     return {
       keys: listItemKeys(rt, {
         type: input.type,
+        untyped: input.untyped,
         actor: input.actor,
         libraryId: input.libraryId,
         q: input.q,

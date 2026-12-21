@@ -5,6 +5,8 @@ import { join, resolve } from "node:path";
 import {
   LAN_FILE_CACHE_CONTROL,
   LAN_TRANSCODE_HEADERS,
+  LAN_UNTYPED_FILTER,
+  LAN_UNTYPED_LABEL,
   authorizeLanRequest,
   buildLanEtag,
   buildLanUrls,
@@ -249,6 +251,16 @@ describe("手机页筛选参数与只读查询", () => {
     expect(parseLanFilters(new URLSearchParams("tags=a,b")).tags).toEqual(["a,b"]);
   });
 
+  test("type=__untyped__ 转成 untyped 哨兵, 不设 type; 非法 type 仍忽略", () => {
+    expect(LAN_UNTYPED_FILTER).toBe("__untyped__");
+    expect(LAN_UNTYPED_LABEL).toBe("影视");
+    const parsed = parseLanFilters(new URLSearchParams("type=__untyped__"));
+    expect(parsed).toEqual({ untyped: true });
+    expect(parsed.type).toBeUndefined();
+    expect(parseLanFilters(new URLSearchParams("type=__untyped__&favorite=1"))).toEqual({ untyped: true, favorite: true });
+    expect(parseLanFilters(new URLSearchParams("type=evil"))).toEqual({});
+  });
+
   test("多值最多 30 个, 每个值截断到 200 字符", () => {
     const params = new URLSearchParams();
     for (let i = 0; i < 40; i++) params.append("tags", `tag-${i}`);
@@ -365,6 +377,45 @@ describe("手机页筛选参数与只读查询", () => {
       expect(unscraped.items[0]!.key).toBe("ABC-003");
       const scraped = query("state=scraped");
       expect(scraped.total).toBe(2);
+    } finally {
+      rt.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("type=__untyped__ 只返回空 content_type 的影视条目, total 一致且 facets 保留空值", async () => {
+    const root = await mkdtemp(join(tmpdir(), "kura-lan-untyped-"));
+    const rt = await openRuntime({ dataDir: join(root, "data") });
+    try {
+      rt.db.run(
+        "insert into items (number, content_type, title, domain) values (?, ?, ?, ?)",
+        ["TMDB-001", "", "电影一", "movie"],
+      );
+      rt.db.run(
+        "insert into items (number, content_type, title, domain) values (?, ?, ?, ?)",
+        ["TMDB-002", "", "剧集一", "tv"],
+      );
+      rt.db.run("insert into items (number, content_type, title, domain) values (?, ?, ?, ?)", [
+        "ABC-001",
+        "censored",
+        "番号一",
+        "av",
+      ]);
+
+      const query = (qs: string) => listLanItems(rt, new URLSearchParams(qs));
+      const untyped = query("type=__untyped__");
+      expect(untyped.filters).toEqual({ untyped: true });
+      expect(untyped.total).toBe(2);
+      expect(untyped.items.map((item) => item.key).sort()).toEqual(["TMDB-001", "TMDB-002"]);
+
+      // 和其它筛选组合时仍然按同一口径
+      const withQ = query("type=__untyped__&q=" + encodeURIComponent("剧集"));
+      expect(withQ.total).toBe(1);
+      expect(withQ.items[0]!.key).toBe("TMDB-002");
+
+      // facets 不把空 content_type 改名 (页面负责映射成「影视」)
+      const facets = listLanFacets(rt);
+      expect(facets.type).toEqual(expect.arrayContaining([{ value: "", count: 2 }]));
     } finally {
       rt.close();
       await rm(root, { recursive: true, force: true });
