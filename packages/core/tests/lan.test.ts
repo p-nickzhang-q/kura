@@ -9,6 +9,7 @@ import {
   buildLanEtag,
   buildLanUrls,
   buildTranscodeArgs,
+  clampPlaybackTarget,
   clampTranscodeStart,
   classifyDirectPlay,
   classifyLanRoute,
@@ -30,6 +31,7 @@ import {
   parseRangeHeader,
   planLanFileResponse,
   resolveRegisteredVideoPath,
+  relativeSeekInBuffered,
   siblingProbeBinary,
   startLanServer,
   type MediaProbeInfo,
@@ -720,6 +722,73 @@ describe("按需转码: start 解析与 ffmpeg 参数", () => {
     });
     expect(siblingProbeBinary("/usr/bin/ffmpeg")).toBe("/usr/bin/ffprobe");
     expect(siblingProbeBinary("/opt/ffmpeg/bin/ffmpeg.exe")).toBe("/opt/ffmpeg/bin/ffprobe.exe");
+  });
+});
+
+describe("转码播放: 缓冲内秒跳", () => {
+  test("目标落在已缓冲区间内返回相对秒", () => {
+    const ranges = [{ start: 0, end: 30 }];
+    // offset = 0 时相对秒 == 绝对秒
+    expect(relativeSeekInBuffered(ranges, 0, 10)).toBe(10);
+    expect(relativeSeekInBuffered(ranges, 0, 29.9)).toBe(29.9);
+    // offset 非零: 返回相对本次转码起点的秒数 (MSE 时间轴相对 offset)
+    expect(relativeSeekInBuffered(ranges, 100, 110)).toBe(10);
+    expect(relativeSeekInBuffered(ranges, 100, 100.5)).toBe(0.5);
+    expect(relativeSeekInBuffered(ranges, 100, 129.9)).toBeCloseTo(29.9, 6);
+  });
+
+  test("区间前/后/边界/空 ranges 一律返回 null", () => {
+    const ranges = [{ start: 0, end: 30 }];
+    // 区间前后
+    expect(relativeSeekInBuffered(ranges, 100, 99.9)).toBeNull();
+    expect(relativeSeekInBuffered(ranges, 100, 130.5)).toBeNull();
+    // 边界容差 0.05: 刚入界算已缓冲, 贴着端点 0.05 内不算
+    expect(relativeSeekInBuffered(ranges, 0, 0)).toBeNull();
+    expect(relativeSeekInBuffered(ranges, 0, 0.04)).toBeNull();
+    expect(relativeSeekInBuffered(ranges, 0, 0.05)).toBe(0.05);
+    expect(relativeSeekInBuffered(ranges, 0, 29.96)).toBeNull();
+    expect(relativeSeekInBuffered(ranges, 0, 29.95)).toBe(29.95);
+    expect(relativeSeekInBuffered(ranges, 0, 30)).toBeNull();
+    // 空 / 缺失 ranges
+    expect(relativeSeekInBuffered([], 0, 10)).toBeNull();
+    expect(relativeSeekInBuffered(null, 0, 10)).toBeNull();
+    expect(relativeSeekInBuffered(undefined, 0, 10)).toBeNull();
+    // 非法数字
+    expect(relativeSeekInBuffered(ranges, 0, Number.NaN)).toBeNull();
+    expect(relativeSeekInBuffered(ranges, Number.NaN, 10)).toBeNull();
+    // 零长 / 倒序区间不可用
+    expect(relativeSeekInBuffered([{ start: 10, end: 10 }], 0, 10)).toBeNull();
+    expect(relativeSeekInBuffered([{ start: 10, end: 5 }], 0, 7)).toBeNull();
+    // 窄于 2*tolerance 的区间视为不可用
+    expect(relativeSeekInBuffered([{ start: 0, end: 0.1 }], 0, 0.05)).toBeNull();
+    // 自定义容差
+    expect(relativeSeekInBuffered(ranges, 0, 0.5, 0.5)).toBe(0.5);
+    expect(relativeSeekInBuffered(ranges, 0, 0.4, 0.5)).toBeNull();
+    expect(relativeSeekInBuffered(ranges, 0, 0.04, 0)).toBe(0.04);
+  });
+
+  test("多区间: 跨段目标落在哪个区间就用哪个, 都不在则 null", () => {
+    const ranges = [{ start: 0, end: 10 }, { start: 20, end: 40 }, { start: 50, end: 60 }];
+    expect(relativeSeekInBuffered(ranges, 100, 105)).toBe(5);
+    expect(relativeSeekInBuffered(ranges, 100, 130)).toBe(30);
+    expect(relativeSeekInBuffered(ranges, 100, 155)).toBe(55);
+    // 区间之间的空隙 (未缓冲)
+    expect(relativeSeekInBuffered(ranges, 100, 115)).toBeNull();
+    expect(relativeSeekInBuffered(ranges, 100, 145)).toBeNull();
+    expect(relativeSeekInBuffered(ranges, 100, 95)).toBeNull();
+  });
+
+  test("clampPlaybackTarget: [0, duration-0.1], 非法回 0", () => {
+    expect(clampPlaybackTarget(-5, 600)).toBe(0);
+    expect(clampPlaybackTarget(0, 600)).toBe(0);
+    expect(clampPlaybackTarget(12.5, 600)).toBe(12.5);
+    expect(clampPlaybackTarget(600, 600)).toBe(599.9);
+    expect(clampPlaybackTarget(700, 600)).toBe(599.9);
+    expect(clampPlaybackTarget(Number.NaN, 600)).toBe(0);
+    expect(clampPlaybackTarget(10, 0)).toBe(0);
+    expect(clampPlaybackTarget(10, Number.NaN)).toBe(0);
+    // 极短时长不允许出现负上界
+    expect(clampPlaybackTarget(1, 0.05)).toBe(0);
   });
 });
 

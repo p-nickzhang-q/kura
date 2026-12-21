@@ -688,6 +688,53 @@ export function clampTranscodeStart(value: unknown, durationSec: number | null):
   return Number(Math.min(n, maxStart).toFixed(3));
 }
 
+export interface BufferedRange {
+  start: number;
+  end: number;
+}
+
+/** 缓冲内秒跳的边界余量 (秒): 贴着区间头尾的点不算「已缓冲」, 避免跳到还没 append 完的位置。 */
+export const SEEK_BUFFER_TOLERANCE = 0.05;
+
+/**
+ * 把跳转目标钳制到可播放区间 `[0, duration - 0.1]`: 负数 / NaN 回 0,
+ * 末尾留 0.1s 避免跳到正好 duration 处直接触发 ended。
+ */
+export function clampPlaybackTarget(target: number, duration: number): number {
+  if (!Number.isFinite(duration) || duration <= 0) return 0;
+  const max = Math.max(0, duration - 0.1);
+  if (!Number.isFinite(target)) return 0;
+  return Math.min(max, Math.max(0, target));
+}
+
+/**
+ * 转码模式「缓冲内秒跳」判定: 目标绝对秒相对本次转码起点 offset 的位置落在
+ * player.buffered 的某个区间内时返回应设置的相对秒 (`target - offset`, MSE 时间轴是相对的),
+ * 落在区间外 / 贴边 / ranges 为空时返回 null, 由调用方回退到从目标秒重建转码会话。
+ * 区间两端各留 tolerance 余量, 太窄 (<= 2*tolerance) 的区间直接视为不可用。
+ */
+export function relativeSeekInBuffered(
+  ranges: ReadonlyArray<BufferedRange> | null | undefined,
+  offset: number,
+  target: number,
+  tolerance: number = SEEK_BUFFER_TOLERANCE,
+): number | null {
+  if (!ranges || ranges.length === 0) return null;
+  if (!Number.isFinite(offset) || !Number.isFinite(target)) return null;
+  const tol = Number.isFinite(tolerance) && tolerance > 0 ? tolerance : 0;
+  const rel = target - offset;
+  for (let i = 0; i < ranges.length; i++) {
+    const range = ranges[i];
+    if (!range) continue;
+    const start = Number(range.start);
+    const end = Number(range.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+    if (end - start <= tol * 2) continue;
+    if (rel >= start + tol && rel <= end - tol) return rel;
+  }
+  return null;
+}
+
 export interface TranscodeArgsInput {
   inputPath: string;
   startSec: number;
@@ -2185,6 +2232,13 @@ svg { display: block; flex: none; }
   .file-actions { flex: 1 1 100%; }
   .file-actions .btn { flex: 1; min-width: 0; padding: 0 10px; font-size: 13px; }
 }
+/* 窄屏 (手机竖屏): 播放/暂停 + 后退/前进 + 时间 + 倍速/全屏 挤在一行,
+   390px 下放不下画中画按钮; 手机浏览器本来也没有画中画 API, 窄屏直接隐藏它。 */
+@media (max-width: 480px) {
+  #pip-btn { display: none; }
+  .ctrl-group { gap: 2px; }
+  .time { margin-left: 2px; letter-spacing: -0.01em; }
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 }
@@ -2294,6 +2348,9 @@ svg { display: block; flex: none; }
             </button>
             <button id="back-10" class="ctrl" type="button" aria-label="后退 10 秒">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 10a8 8 0 1114.5 4.7"/><path d="M4 4v6h6"/></svg>
+            </button>
+            <button id="forward-10" class="ctrl" type="button" aria-label="前进 10 秒">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 10a8 8 0 10-14.5 4.7"/><path d="M20 4v6h-6"/></svg>
             </button>
             <span class="time"><span id="time-current">00:00</span> <span id="time-total">/ --:--</span></span>
           </div>
@@ -2477,6 +2534,7 @@ svg { display: block; flex: none; }
   var centerPlayBtn = document.getElementById("center-play");
   var playToggleBtn = document.getElementById("play-toggle");
   var back10Btn = document.getElementById("back-10");
+  var forward10Btn = document.getElementById("forward-10");
   var timeline = document.getElementById("timeline");
   var tlPlayed = document.getElementById("tl-played");
   var tlBuffered = document.getElementById("tl-buffered");
@@ -3637,14 +3695,73 @@ svg { display: block; flex: none; }
     }
   }
   function setCurrentTime(target) {
-    if (!playerState.duration || playerState.duration <= 0) return;
-    var clamped = Math.min(playerState.duration, Math.max(0, target));
+    seekTo(target);
+  }
+  /** 把目标绝对秒钳制到 [0, duration-0.1]; 与 core 导出的 clampPlaybackTarget 同一规则。 */
+  function clampSeekTarget(target) {
+    var duration = playerState.duration;
+    if (!isFinite(duration) || duration <= 0) return 0;
+    var max = Math.max(0, duration - 0.1);
+    if (!isFinite(target)) return 0;
+    return Math.min(max, Math.max(0, target));
+  }
+  /**
+   * 转码模式「缓冲内秒跳」判定: 目标相对 offset 落在 player.buffered 某个区间内时返回
+   * 应设置的相对秒 (MSE 时间轴相对 offset), 否则返回 null 表示要重建转码会话。
+   * 与 core 导出的 relativeSeekInBuffered 同一规则。
+   */
+  function relativeSeekInBuffered(ranges, offset, target, tolerance) {
+    if (!ranges || !ranges.length) return null;
+    if (!isFinite(offset) || !isFinite(target)) return null;
+    var tol = tolerance === undefined ? 0.05 : (isFinite(tolerance) && tolerance > 0 ? tolerance : 0);
+    var rel = target - offset;
+    for (var i = 0; i < ranges.length; i++) {
+      var start = ranges.start(i);
+      var end = ranges.end(i);
+      if (!isFinite(start) || !isFinite(end)) continue;
+      if (end - start <= tol * 2) continue;
+      if (rel >= start + tol && rel <= end - tol) return rel;
+    }
+    return null;
+  }
+  /**
+   * 统一跳转入口 (±10 秒按钮 / 时间轴松手 / 键盘左右)。
+   * 转码模式下目标落在已缓冲区间内就直接改 MSE 的相对 currentTime: 瞬时生效,
+   * 不重建会话、不新起 ffmpeg 请求; 超出缓冲才回退到从目标秒重启转码。
+   * 直连模式交给浏览器自己跳 (已缓冲区间浏览器也是瞬时的)。
+   */
+  function seekTo(target, wasPlaying) {
+    var duration = playerState.duration;
+    if (!duration || duration <= 0) return;
+    var clamped = clampSeekTarget(target);
+    // 未显式指定时: 正在播放或刚播完 (ended) 都视为要继续播
+    var resume = wasPlaying === undefined ? (!player.paused || player.ended) : Boolean(wasPlaying);
     if (playerState.mode === "transcode") {
-      // 转码模式没法在已下载的流里跳: 从目标秒重建一个转码会话
-      var wasPlaying = !player.paused && !player.ended;
+      var rel = relativeSeekInBuffered(player.buffered, playerState.offset, clamped);
+      if (rel !== null) {
+        playerState.dragging = false;
+        playerState.lastSeekTarget = null;
+        playerState.dragWasPlaying = false;
+        // 缓冲内跳是瞬时的: 先收起缓冲提示, seeking/seeked 事件会按需再驱动
+        setBuffering(false);
+        try { player.currentTime = rel; } catch (err) {}
+        if (resume) {
+          if (player.paused || player.ended) {
+            var attempt = player.play();
+            if (attempt && attempt.catch) attempt.catch(function () {});
+          }
+        } else if (!player.paused) {
+          try { player.pause(); } catch (err) {}
+        }
+        syncTimeUi();
+        updatePlayUi();
+        return;
+      }
+      // 目标不在已缓冲区间内 (往回跳到本次转码起点之前 / 往前超出缓冲): 从目标秒重建会话
       playerState.dragging = false;
       playerState.lastSeekTarget = null;
-      startTranscode(playerState.lastFile, clamped, wasPlaying);
+      playerState.dragWasPlaying = false;
+      startTranscode(playerState.lastFile, clamped, resume);
       return;
     }
     try { player.currentTime = clamped; } catch (err) {}
@@ -3673,11 +3790,8 @@ svg { display: block; flex: none; }
     playerState.dragWasPlaying = false;
     try { timeline.releasePointerCapture(event.pointerId); } catch (err) {}
     if (target !== null && playerState.duration > 0) {
-      if (playerState.mode === "transcode") {
-        startTranscode(playerState.lastFile, target, wasPlaying);
-        return;
-      }
-      try { player.currentTime = target; } catch (err) {}
+      seekTo(target, wasPlaying);
+      return;
     }
     syncTimeUi();
   }
@@ -3687,7 +3801,11 @@ svg { display: block; flex: none; }
   playToggleBtn.addEventListener("click", togglePlay);
   back10Btn.addEventListener("click", function () {
     if (!playerState.hasSrc) return;
-    setCurrentTime(absCurrentTime() - 10);
+    seekTo(absCurrentTime() - 10);
+  });
+  forward10Btn.addEventListener("click", function () {
+    if (!playerState.hasSrc) return;
+    seekTo(absCurrentTime() + 10);
   });
   speedBtn.addEventListener("click", function () {
     var idx = RATES.indexOf(playerState.rate);
@@ -3721,10 +3839,21 @@ svg { display: block; flex: none; }
   timeline.addEventListener("pointercancel", endTimelineDrag);
   timeline.addEventListener("keydown", function (event) {
     if (!playerState.duration || playerState.duration <= 0) return;
-    if (event.key === "ArrowLeft") { event.preventDefault(); setCurrentTime(absCurrentTime() - 5); }
-    else if (event.key === "ArrowRight") { event.preventDefault(); setCurrentTime(absCurrentTime() + 5); }
-    else if (event.key === "Home") { event.preventDefault(); setCurrentTime(0); }
+    // 左右方向键统一交给 document 上的全局处理, 避免焦点在时间轴上时一次按键跳两次
+    if (event.key === "Home") { event.preventDefault(); setCurrentTime(0); }
     else if (event.key === "End") { event.preventDefault(); setCurrentTime(playerState.duration - 0.1); }
+  });
+  // 全局左右方向键: 后退/前进 10 秒 (详情页可见、有源且有时长、不在输入框/筛选抽屉里时生效)
+  document.addEventListener("keydown", function (event) {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (detailView.hidden || !filterPanel.hidden) return;
+    var target = event.target;
+    var tag = target && target.tagName ? target.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (target && target.isContentEditable)) return;
+    if (!playerState.hasSrc || !(playerState.duration > 0)) return;
+    event.preventDefault();
+    seekTo(absCurrentTime() + (event.key === "ArrowRight" ? 10 : -10));
   });
 
   ["loadstart", "waiting", "seeking"].forEach(function (name) {
@@ -3766,6 +3895,12 @@ svg { display: block; flex: none; }
   player.addEventListener("playing", updatePlayUi);
   player.addEventListener("ended", function () {
     setBuffering(false);
+    if (playerState.mode === "transcode") {
+      // 转码会话已 endOfStream: 保留会话与已缓冲数据, 让后退/时间轴还能在缓冲内跳回去;
+      // 真正释放留给切文件/返回列表 (cleanupPlayer)。
+      updatePlayUi();
+      return;
+    }
     cleanupPlayer();
   });
   function onDuration() {
