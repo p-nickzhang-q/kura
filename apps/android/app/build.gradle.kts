@@ -1,9 +1,48 @@
+import java.io.File
+import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// release 签名密钥在仓库外(/home/nickzhang/.local/share/kura-android/),
+// 密码等配置只存在本机 apps/android/keystore.properties(已 gitignore)。
+// 该文件缺失时 release 以未签名方式构建, 不阻断 debug/测试。
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.isFile) {
+        keystorePropsFile.inputStream().use { load(it) }
+    }
+}
+
+fun keystoreProp(name: String): String? =
+    keystoreProps.getProperty(name)?.trim()?.takeIf { it.isNotEmpty() }
+
+val releaseStoreFile: File? = keystoreProp("storeFile")?.let { raw ->
+    if (File(raw).isAbsolute) File(raw) else rootProject.file(raw)
+}
+
+val hasReleaseSigning: Boolean =
+    releaseStoreFile != null &&
+        listOf("storePassword", "keyAlias", "keyPassword").all { keystoreProp(it) != null }
+
+// 配置齐全但 keystore 本体不见了(没备份/路径写错)时, 只在真要做 release 时清晰报错,
+// 避免 debug/单测被连带阻断。
+if (hasReleaseSigning && !releaseStoreFile!!.isFile) {
+    val wantsRelease = gradle.startParameter.taskNames.any {
+        it.contains("Release", ignoreCase = true)
+    }
+    val message =
+        "Release keystore 不存在: ${releaseStoreFile.path}。" +
+            "请从备份恢复 kura-release.jks 或修正 apps/android/keystore.properties(该文件不入库)。"
+    if (wantsRelease) {
+        throw GradleException(message)
+    } else {
+        logger.warn("Kura: $message")
+    }
 }
 
 android {
@@ -14,13 +53,35 @@ android {
         applicationId = "com.kura.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        versionCode = 674
         versionName = "0.6.74"
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = keystoreProp("storePassword")
+                keyAlias = keystoreProp("keyAlias")
+                keyPassword = keystoreProp("keyPassword")
+                // minSdk 26 → v2 即可安装; 显式开 v3 给将来密钥轮换留余地。
+                // v1(JAR) 仅 API<24 需要, AGP 在 minSdk 26 下会自动略过。
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
     }
 
     buildTypes {
         release {
+            // 有 keystore.properties 且 keystore 本体存在才挂 release 签名; 否则仍可
+            // assembleRelease 出未签名包, 不影响 debug/单测构建。
+            if (hasReleaseSigning && releaseStoreFile!!.isFile) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            // 不开 R8/资源压缩: Compose + Media3 反射面大, 混淆收益低、崩溃风险高。
             isMinifyEnabled = false
+            isShrinkResources = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

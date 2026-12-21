@@ -23,12 +23,45 @@ UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色
 cd apps/android
 
 ./gradlew testDebugUnitTest   # JVM 单元测试（纯逻辑：URL 解析/筛选 query/格式化/进度阈值/scrub 目标）
-./gradlew assembleDebug       # 产出 app/build/outputs/apk/debug/app-debug.apk
+./gradlew assembleDebug       # 产出 app/build/outputs/apk/debug/app-debug.apk（debug 签名, 仅开发自用）
 ./gradlew lintDebug           # Android Lint
+
+# release 签名包（需本机 keystore.properties, 见下节）
+./gradlew assembleRelease     # 产出 app/build/outputs/apk/release/app-release.apk
 
 # 安装到已连接设备/模拟器（需打开 USB 调试）
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
+
+## Release 签名
+
+- 长期保留的 release keystore 放在**仓库外**:
+  `/home/nickzhang/.local/share/kura-android/kura-release.jks`（PKCS12，别名 `kura`，RSA 3072，有效期 10000 天）。
+  同目录 `README.txt`（0600）记录别名、密码与备份清单。
+- **务必备份** `kura-release.jks` 与密码：丢失后将无法对已发布版本升级覆盖安装，只能换包名重发。
+- 本机配置文件 `apps/android/keystore.properties`（0600，已 `.gitignore`，**绝不入库**）：
+
+  ```properties
+  storeFile=/home/nickzhang/.local/share/kura-android/kura-release.jks
+  storePassword=<密码>
+  keyAlias=kura
+  keyPassword=<密码>
+  ```
+
+  `app/build.gradle.kts` 在配置 phase 读取它（`rootProject.file("keystore.properties")`），据此创建
+  `signingConfigs.release` 并挂到 `buildTypes.release`；开启 v2/v3 签名（minSdk 26 不需 v1），**不开 R8/资源压缩**（`isMinifyEnabled = false`，
+  避免 Compose/Media3 反射问题）。
+- 缺 `keystore.properties` 时 `assembleRelease` 仍可执行，产出**未签名**包（`app-release-unsigned.apk`，debug/单测不受影响）；
+  若 properties 存在但 keystore 本体缺失，只有 release 任务会报清晰错误。
+- 校验产物：
+
+  ```bash
+  $ANDROID_HOME/build-tools/35.0.0/apksigner verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
+  $ANDROID_HOME/build-tools/35.0.0/aapt2 dump badging app/build/outputs/apk/release/app-release.apk | head -3
+  $ANDROID_HOME/build-tools/35.0.0/zipalign -c -v 4 app/build/outputs/apk/release/app-release.apk
+  ```
+
+- `versionCode` 随版本递增（当前 `674`，对应 `versionName 0.6.74`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
 
 APK 信息：包名 `com.kura.remote`，应用名 `Kura`，`minSdk 26`，`compileSdk/targetSdk 35`，
 启动 Activity `com.kura.remote.MainActivity`，无 ActionBar、深色主题、edge-to-edge，

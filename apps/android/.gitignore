@@ -7,3 +7,6 @@ captures/
 .cxx/
 *.keystore
 *.jks
+# 本地 release 签名配置(含密码)与 keystore 绝不入库; 密钥本体放在仓库外
+keystore.properties
+*.keystore.properties
