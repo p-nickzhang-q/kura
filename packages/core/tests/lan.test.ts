@@ -3,7 +3,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  LAN_CONTROLS_AUTOHIDE_MS,
   LAN_FILE_CACHE_CONTROL,
+  LAN_HUD_FADE_MS,
+  LAN_SCRUB_DRAG_THRESHOLD_PX,
+  LAN_SCRUB_SEEK_SPAN_SEC,
+  LAN_TAP_TOGGLE_DELAY_MS,
   LAN_TRANSCODE_HEADERS,
   LAN_UNTYPED_FILTER,
   LAN_UNTYPED_LABEL,
@@ -16,7 +21,9 @@ import {
   clampPlaybackTarget,
   clampTranscodeStart,
   classifyDirectPlay,
+  classifyDragAxis,
   classifyLanRoute,
+  computeScrubTarget,
   contentTypeForPath,
   degradeBufferAhead,
   planQuotaEviction,
@@ -1078,6 +1085,57 @@ describe("转码播放: 缓冲内秒跳", () => {
     // 极短时长不允许出现负上界
     expect(clampPlaybackTarget(1, 0.05)).toBe(0);
   });
+
+  test("computeScrubTarget: 整屏覆盖 min(duration, 180)s, 再钳到 [0, duration-0.1]", () => {
+    expect(LAN_SCRUB_SEEK_SPAN_SEC).toBe(180);
+    expect(LAN_SCRUB_DRAG_THRESHOLD_PX).toBe(10);
+    // 短片: 全屏宽 = 全片 (12s), 右拖半屏 = +6s
+    expect(computeScrubTarget(0, 195, 390, 12)).toBeCloseTo(6, 6);
+    // 短片拖到尾/头都被钳制
+    expect(computeScrubTarget(0, 390, 390, 12)).toBe(11.9);
+    expect(computeScrubTarget(6, -390, 390, 12)).toBe(0);
+    // 中长片: 全屏宽 = 180s, 390px 屏上拖 100px ≈ +46.15s (便于手指精确拖 10 秒级)
+    expect(computeScrubTarget(10, 100, 390, 600)).toBeCloseTo(10 + (100 / 390) * 180, 6);
+    // 拖到尾/头钳制
+    expect(computeScrubTarget(590, 390, 390, 600)).toBe(599.9);
+    expect(computeScrubTarget(5, -390, 390, 600)).toBe(0);
+    // 自定义 span
+    expect(computeScrubTarget(10, 195, 390, 600, 60)).toBeCloseTo(40, 6);
+    expect(computeScrubTarget(10, 195, 390, 600, 0)).toBeCloseTo(10 + (195 / 390) * 180, 6);
+    // dx=0 保持起点
+    expect(computeScrubTarget(42.5, 0, 390, 600)).toBe(42.5);
+    // 非法输入: width/dx 非法回起点, duration 非法回 0, startAbs 非法回 0
+    expect(computeScrubTarget(42.5, 50, 0, 600)).toBe(42.5);
+    expect(computeScrubTarget(42.5, 50, Number.NaN, 600)).toBe(42.5);
+    expect(computeScrubTarget(42.5, Number.NaN, 390, 600)).toBe(42.5);
+    expect(computeScrubTarget(42.5, 50, 390, 0)).toBe(0);
+    expect(computeScrubTarget(42.5, 50, 390, Number.NaN)).toBe(0);
+    expect(computeScrubTarget(Number.NaN, 50, 390, 600)).toBe(0);
+  });
+
+  test("classifyDragAxis: 过阈值且 |dx|>|dy| 才横向 scrub, 垂直不误触", () => {
+    expect(classifyDragAxis(0, 0)).toBe("none");
+    expect(classifyDragAxis(8, 5)).toBe("none");
+    expect(classifyDragAxis(10, 0)).toBe("none");
+    expect(classifyDragAxis(0, -10)).toBe("none");
+    expect(classifyDragAxis(11, 0)).toBe("horizontal");
+    expect(classifyDragAxis(11, 10)).toBe("horizontal");
+    expect(classifyDragAxis(-50, 5)).toBe("horizontal");
+    expect(classifyDragAxis(-11, -10)).toBe("horizontal");
+    expect(classifyDragAxis(10, 11)).toBe("vertical");
+    expect(classifyDragAxis(5, 20)).toBe("vertical");
+    expect(classifyDragAxis(0, -40)).toBe("vertical");
+    expect(classifyDragAxis(30, 30)).toBe("vertical");
+    expect(classifyDragAxis(20, 0, 25)).toBe("none");
+    expect(classifyDragAxis(30, 0, 25)).toBe("horizontal");
+    expect(classifyDragAxis(Number.NaN, Number.NaN)).toBe("none");
+  });
+
+  test("手势常量: 自动隐藏 3s / 单击延迟 280ms / HUD 淡出 250ms", () => {
+    expect(LAN_CONTROLS_AUTOHIDE_MS).toBe(3000);
+    expect(LAN_TAP_TOGGLE_DELAY_MS).toBe(280);
+    expect(LAN_HUD_FADE_MS).toBe(250);
+  });
 });
 
 describe("按需转码: 新路由的 token 鉴权", () => {
@@ -1398,6 +1456,44 @@ describe("PWA: 图标、manifest 与公开静态路由", () => {
     expect(html).toContain("fullscreenchange");
     expect(html).toContain("webkitfullscreenchange");
     expect(html).toContain("env(safe-area-inset-bottom)");
+  });
+
+  test("手机播放器含手势层与沉浸式控制层 (VidHub 风格)", () => {
+    const html = renderLanPlayerPage("tok");
+    // 手势层在 video 之后、stage-top 之前 (video 之上、控件之下)
+    expect(html).toContain('id="gesture-layer"');
+    expect(html).toContain('.gesture-layer {');
+    expect(html).toContain("touch-action: none");
+    expect(html.indexOf('id="gesture-layer"')).toBeGreaterThan(html.indexOf('id="player"'));
+    expect(html.indexOf('id="gesture-layer"')).toBeLessThan(html.indexOf('class="stage-top"'));
+    // HUD 标记与样式
+    expect(html).toContain('id="seek-hud"');
+    expect(html).toContain('id="seek-hud-time"');
+    expect(html).toContain('id="seek-hud-total"');
+    expect(html).toContain('id="seek-hud-delta"');
+    expect(html).toContain(".seek-hud.is-fading");
+    expect(html).toContain("font-variant-numeric: tabular-nums");
+    // 自动隐藏类与过渡
+    expect(html).toContain(".stage.controls-hidden .stage-top");
+    expect(html).toContain(".stage.controls-hidden .controls");
+    expect(html).toContain("pointer-events: none;");
+    // 画面单击不再直接绑视频点击暂停, 改由手势层统一
+    expect(html).not.toContain('player.addEventListener("click", togglePlay)');
+    // 手势实现与常量标记
+    expect(html).toContain("CONTROLS_AUTOHIDE_MS = 3000");
+    expect(html).toContain("TAP_TOGGLE_DELAY_MS = 280");
+    expect(html).toContain("SCRUB_SEEK_SPAN_SEC = 180");
+    expect(html).toContain("SCRUB_DRAG_THRESHOLD_PX = 10");
+    expect(html).toContain("HUD_FADE_MS = 250");
+    expect(html).toContain("function computeScrubTarget");
+    expect(html).toContain("function classifyDragAxis");
+    expect(html).toContain("resetStageGestures");
+    expect(html).toContain("onStageTap");
+    expect(html).toContain("finishGestureScrub");
+    // 横拖在缓冲内仍复用既有 seekTo; 不引入外网资源
+    expect(html).toContain("seekTo(target, wasPlaying)");
+    expect(html).not.toContain("http://");
+    expect(html).not.toContain("https://");
   });
 
   test("本地 HTTP 静态资产无 token 可达, manifest 与其它路由仍要求 token", async () => {

@@ -906,6 +906,61 @@ export function clampPlaybackTarget(target: number, duration: number): number {
   return Math.min(max, Math.max(0, target));
 }
 
+/** 画面内横拖一整屏宽度覆盖的时长上限 (秒): 短片全屏宽=全片, 中长片≈3 分钟,
+ * 手指在 390px 屏上拖 10 秒级距离约 20px 就能精确落点。 */
+export const LAN_SCRUB_SEEK_SPAN_SEC = 180;
+/** 横拖判定阈值 (px): 位移小于它当作单击, 避免点击时手抖误触 scrub。 */
+export const LAN_SCRUB_DRAG_THRESHOLD_PX = 10;
+/** 播放中控制层自动淡出的静默时长 (ms, VidHub 式沉浸)。 */
+export const LAN_CONTROLS_AUTOHIDE_MS = 3000;
+/** 单击延迟 (ms): 用来和双击区分 — 显示且播放中要等这么久才隐藏控制层。 */
+export const LAN_TAP_TOGGLE_DELAY_MS = 280;
+/** 松手后 HUD 淡出保留时长 (ms)。 */
+export const LAN_HUD_FADE_MS = 250;
+
+/**
+ * 画面内横向拖动 dx (px) 对应的目标绝对秒: `startAbs + dx / width * min(duration, span)`,
+ * 再按 clampPlaybackTarget 钳到 `[0, duration - 0.1]`。
+ * width 非法 / dx 非法时退回 startAbs (不跳), duration 非法回 0。
+ * 内嵌页面里的 computeScrubTarget 与本函数同一规则。
+ */
+export function computeScrubTarget(
+  startAbs: number,
+  dx: number,
+  width: number,
+  duration: number,
+  span: number = LAN_SCRUB_SEEK_SPAN_SEC,
+): number {
+  if (!Number.isFinite(duration) || duration <= 0) return 0;
+  if (!Number.isFinite(startAbs)) return 0;
+  if (!Number.isFinite(dx) || !Number.isFinite(width) || width <= 0) {
+    return clampPlaybackTarget(startAbs, duration);
+  }
+  const spanSec = Number.isFinite(span) && span > 0 ? span : LAN_SCRUB_SEEK_SPAN_SEC;
+  const seekSpan = Math.min(duration, spanSec);
+  return clampPlaybackTarget(startAbs + (dx / width) * seekSpan, duration);
+}
+
+export type LanDragAxis = "none" | "horizontal" | "vertical";
+
+/**
+ * 画面手势方向判定: 超过阈值且 |dx| > |dy| 才算横向 scrub;
+ * 垂直滑动回 "vertical" (不误触 scrub), 阈值内回 "none" (仍是单击)。
+ */
+export function classifyDragAxis(
+  dx: number,
+  dy: number,
+  threshold: number = LAN_SCRUB_DRAG_THRESHOLD_PX,
+): LanDragAxis {
+  const ax = Number.isFinite(dx) ? Math.abs(dx) : 0;
+  const ay = Number.isFinite(dy) ? Math.abs(dy) : 0;
+  const limit = Number.isFinite(threshold) && threshold >= 0 ? threshold : LAN_SCRUB_DRAG_THRESHOLD_PX;
+  if (ax <= limit && ay <= limit) return "none";
+  if (ax > limit && ax > ay) return "horizontal";
+  if (ay > limit) return "vertical";
+  return "none";
+}
+
 /**
  * 转码模式「缓冲内秒跳」判定: 目标绝对秒相对本次转码起点 offset 的位置落在
  * player.buffered 的某个区间内时返回应设置的相对秒 (`target - offset`, MSE 时间轴是相对的),
@@ -2571,6 +2626,7 @@ svg { display: block; flex: none; }
   position: absolute;
   inset: 0;
   overflow: hidden;
+  pointer-events: none;
   background:
     radial-gradient(52% 70% at 76% 28%, rgba(230, 181, 107, 0.42), transparent 68%),
     radial-gradient(46% 60% at 18% 74%, rgba(124, 150, 255, 0.36), transparent 70%),
@@ -2624,7 +2680,32 @@ svg { display: block; flex: none; }
   text-wrap: balance;
 }
 .stage video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; background: transparent; z-index: 1; }
-.stage-top { position: absolute; inset: 16px 16px auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; z-index: 3; pointer-events: none; }
+/* 画面手势层: video 之上、顶部胶囊/控制条/中心按钮之下; 整块接管单击/双击/横拖 */
+.gesture-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  touch-action: none;
+  -ms-touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  background: transparent;
+}
+.stage-top { position: absolute; inset: 16px 16px auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; z-index: 3; pointer-events: none; transition: opacity 200ms ease; }
+/* 顶部渐变遮罩: 纯装饰, 保证胶囊文字在亮画面上可读 */
+.stage-top::before {
+  content: "";
+  position: absolute;
+  left: -16px;
+  right: -16px;
+  top: -16px;
+  bottom: -24px;
+  z-index: -1;
+  pointer-events: none;
+  background: linear-gradient(180deg, rgba(9, 11, 15, 0.6) 0%, rgba(9, 11, 15, 0.24) 52%, transparent 100%);
+}
 .live-pill {
   display: inline-flex;
   align-items: center;
@@ -2708,13 +2789,18 @@ svg { display: block; flex: none; }
   color: var(--ink);
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.3), 0 16px 40px rgba(0, 0, 0, 0.4);
   z-index: 4;
-  transition: transform 180ms ease, background-color 180ms ease;
+  transition: transform 180ms ease, background-color 180ms ease, opacity 200ms ease;
 }
 .center-play:hover { transform: scale(1.05); background: var(--text); }
 .center-play:active { transform: scale(0.97); }
-.controls { position: absolute; inset: auto 0 0; z-index: 3; padding: 0 20px 16px; display: flex; flex-direction: column; gap: 8px; }
-.controls::before { content: ""; position: absolute; left: 0; right: 0; top: -48px; bottom: 0; z-index: -1; pointer-events: none; opacity: 0; background: linear-gradient(180deg, transparent, rgba(9, 11, 15, 0.74)); transition: opacity 180ms ease; }
+.controls { position: absolute; inset: auto 0 0; z-index: 3; padding: 0 20px 16px; display: flex; flex-direction: column; gap: 8px; transition: opacity 200ms ease; }
+.controls::before { content: ""; position: absolute; left: 0; right: 0; top: -64px; bottom: 0; z-index: -1; pointer-events: none; opacity: 0; background: linear-gradient(180deg, transparent 0%, rgba(9, 11, 15, 0.42) 42%, rgba(9, 11, 15, 0.86) 100%); transition: opacity 200ms ease; }
 .stage.has-src .controls::before { opacity: 1; }
+/* VidHub 式沉浸: 播放中无操作 3s 后淡出顶部胶囊/控件/中心按钮, 隐藏时不可点; 缓冲/错误/提示/HUD 不受影响 */
+.stage.controls-hidden .stage-top,
+.stage.controls-hidden .controls,
+.stage.controls-hidden .center-play { opacity: 0; pointer-events: none; }
+.stage.controls-hidden .controls::before { opacity: 0; }
 .timeline { position: relative; height: 20px; display: flex; align-items: center; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; }
 .track { position: relative; width: 100%; height: 4px; border-radius: var(--pill); background: rgba(244, 246, 250, 0.18); }
 .timeline .buffered { position: absolute; left: 0; top: 0; bottom: 0; width: 0%; border-radius: var(--pill); background: rgba(244, 246, 250, 0.32); }
@@ -2811,6 +2897,49 @@ svg { display: block; flex: none; }
   text-align: center;
   pointer-events: none;
   backdrop-filter: blur(8px);
+}
+/* 画面横拖定位 HUD: 居中、暗色玻璃、等宽数字 */
+.seek-hud {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - 32px);
+  padding: 14px 22px;
+  border-radius: 16px;
+  background: rgba(9, 11, 15, 0.74);
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.3), 0 16px 40px rgba(0, 0, 0, 0.42);
+  color: var(--text);
+  pointer-events: none;
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  opacity: 1;
+  transition: opacity 180ms ease;
+}
+.seek-hud.is-fading { opacity: 0; }
+.seek-hud-main { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; }
+.seek-hud-time { font-family: var(--font-display); font-size: 34px; font-weight: 600; line-height: 1.05; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
+.seek-hud-total { font-family: var(--font-display); font-size: 14px; font-weight: 500; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.seek-hud-delta {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 0 10px;
+  border-radius: var(--pill);
+  background: rgba(244, 246, 250, 0.12);
+  border: 1px solid var(--line);
+  color: var(--text);
+  font-family: var(--font-display);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 #landscape-btn { display: none; }
 #landscape-btn.is-active { background: rgba(244, 246, 250, 0.16); }
@@ -2927,6 +3056,10 @@ svg { display: block; flex: none; }
   .speed { min-width: 44px; padding: 0 8px; }
   .player-buffer { top: 12px; }
   .player-error { top: 52px; }
+  .stage-top::before { left: -12px; right: -12px; top: -12px; }
+  .seek-hud { padding: 12px 18px; gap: 4px; border-radius: 14px; }
+  .seek-hud-time { font-size: 28px; }
+  .seek-hud-total { font-size: 12px; }
   .watch-info { grid-template-columns: minmax(0, 1fr); gap: 0; margin-top: 20px; }
   .watch-poster { display: none; }
   .watch-main h1 { font-size: 24px; }
@@ -2947,6 +3080,8 @@ svg { display: block; flex: none; }
   .ctrl-row { gap: 0; }
   .ctrl-group { gap: 0; }
   .time { margin-left: 0; font-size: 11px; letter-spacing: -0.03em; }
+  .seek-hud { max-width: calc(100% - 24px); padding: 10px 14px; }
+  .seek-hud-time { font-size: 26px; }
 }
 @media (max-width: 380px) {
   .time { font-size: 10px; }
@@ -3047,6 +3182,7 @@ svg { display: block; flex: none; }
         <span id="stage-title" class="stage-title"></span>
       </div>
       <video id="player" playsinline webkit-playsinline preload="auto"></video>
+      <div id="gesture-layer" class="gesture-layer" aria-hidden="true"></div>
       <div class="stage-top">
         <span class="live-pill"><span class="pulse" aria-hidden="true"></span><span id="player-state-text">已暂停</span></span>
         <span id="quality-label" class="quality">原文件直连</span>
@@ -3054,6 +3190,10 @@ svg { display: block; flex: none; }
       <div id="player-buffer" class="player-buffer" hidden><span class="spinner" aria-hidden="true"></span>缓冲中…</div>
       <div id="player-error" class="player-error" hidden></div>
       <div id="player-hint" class="player-hint" role="status" aria-live="polite" hidden></div>
+      <div id="seek-hud" class="seek-hud" aria-hidden="true" hidden>
+        <div class="seek-hud-main"><span id="seek-hud-time" class="seek-hud-time">00:00</span><span id="seek-hud-total" class="seek-hud-total">/ --:--</span></div>
+        <span id="seek-hud-delta" class="seek-hud-delta">快进 +00:00</span>
+      </div>
       <button id="center-play" class="center-play" type="button" aria-label="播放">
         <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
       </button>
@@ -3277,6 +3417,11 @@ svg { display: block; flex: none; }
   var landscapeBtn = document.getElementById("landscape-btn");
   var playerHint = document.getElementById("player-hint");
   var qualityLabel = document.getElementById("quality-label");
+  var gestureLayer = document.getElementById("gesture-layer");
+  var seekHud = document.getElementById("seek-hud");
+  var seekHudTime = document.getElementById("seek-hud-time");
+  var seekHudTotal = document.getElementById("seek-hud-total");
+  var seekHudDelta = document.getElementById("seek-hud-delta");
 
   function authUrl(path) {
     return path + (path.indexOf("?") >= 0 ? "&" : "?") + "token=" + encodeURIComponent(token);
@@ -4065,6 +4210,7 @@ svg { display: block; flex: none; }
     rate: 1,
     hasSrc: false,
     dragging: false,
+    scrubbing: false,
     lastSeekTarget: null,
     lastSeekAt: 0,
     dragWasPlaying: false,
@@ -4072,6 +4218,28 @@ svg { display: block; flex: none; }
     offset: 0,
     pendingStartSec: null,
     pendingAutoPlay: false
+  };
+  // 画面手势 / 沉浸式控件 (VidHub 风格) 的阈值与计时。
+  // computeScrubTarget / classifyDragAxis 与 core 导出的同名函数同一规则。
+  var SCRUB_SEEK_SPAN_SEC = 180;
+  var SCRUB_DRAG_THRESHOLD_PX = 10;
+  var CONTROLS_AUTOHIDE_MS = 3000;
+  var TAP_TOGGLE_DELAY_MS = 280;
+  var HUD_FADE_MS = 250;
+  var controlsHidden = false;
+  var autoHideTimer = 0;
+  var tapTimer = 0;
+  var tapPending = false;
+  var hudFadeTimer = 0;
+  var gestureState = {
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    startAbs: 0,
+    startWidth: 0,
+    mode: "none",
+    wasPlaying: false,
+    target: null
   };
   var transcode = { generation: 0, session: null };
   var stageBgSrc = "";
@@ -4297,7 +4465,7 @@ svg { display: block; flex: none; }
     playbackState.seekTimer = setTimeout(function () {
       playbackState.seekTimer = null;
       if (!playbackState.active || !playbackState.ready) return;
-      if (playerState.dragging) return;
+      if (playerState.dragging || playerState.scrubbing) return;
       saveCurrentProgress({ force: true });
     }, PLAYBACK_SEEK_SAVE_DELAY_MS);
   }
@@ -4386,8 +4554,48 @@ svg { display: block; flex: none; }
     try { URL.revokeObjectURL(session.objectUrl); } catch (err) {}
   }
 
+  function isPlayingNow() {
+    return playerState.hasSrc && !player.paused && !player.ended;
+  }
+  /** 只有正在播放、无缓冲提示/错误、没在拖时间轴或画面横拖时才允许自动隐藏控件。 */
+  function canHideControls() {
+    return isPlayingNow() && playerError.hidden && playerBuffer.hidden &&
+      !playerState.dragging && !playerState.scrubbing;
+  }
+  function clearAutoHide() {
+    if (autoHideTimer) {
+      clearTimeout(autoHideTimer);
+      autoHideTimer = 0;
+    }
+  }
+  /** 显示控制层并按需重新计时 3s; 暂停/缓冲/错误/拖动时只显示不隐藏。 */
+  function showControls() {
+    controlsHidden = false;
+    playerBox.classList.remove("controls-hidden");
+    clearAutoHide();
+    if (!canHideControls()) return;
+    autoHideTimer = setTimeout(function () {
+      autoHideTimer = 0;
+      if (!canHideControls()) return;
+      hideControls();
+    }, CONTROLS_AUTOHIDE_MS);
+  }
+  function hideControls() {
+    if (!canHideControls()) return;
+    clearAutoHide();
+    controlsHidden = true;
+    playerBox.classList.add("controls-hidden");
+  }
   function setBuffering(visible) {
+    var wasHidden = playerBuffer.hidden;
     playerBuffer.hidden = !visible;
+    // 只在缓冲提示真的出现/消失时动控制层: 重复的 setBuffering(false) (如转码流提前读完
+    // 走 finishSession) 不应该把 3s 自动隐藏计时重新拨一遍。
+    if (visible) {
+      if (wasHidden) showControls();
+      return;
+    }
+    if (!wasHidden && !controlsHidden) showControls();
   }
   function setError(message) {
     if (!message) {
@@ -4446,15 +4654,17 @@ svg { display: block; flex: none; }
     var current = absCurrentTime();
     timeCurrent.textContent = formatTime(current);
     timeTotal.textContent = "/ " + (duration > 0 ? formatTime(duration) : "--:--");
-    if (!playerState.dragging) setTimeline(current, duration, computeBuffered());
+    if (!playerState.dragging && !playerState.scrubbing) setTimeline(current, duration, computeBuffered());
   }
   function cleanupPlayer() {
     stopProgressTracking();
     stopTranscode();
+    resetStageGestures();
     playerState.mode = "direct";
     playerState.offset = 0;
     playerState.hasSrc = false;
     playerState.dragging = false;
+    playerState.scrubbing = false;
     playerState.lastSeekTarget = null;
     playerState.dragWasPlaying = false;
     playerState.duration = 0;
@@ -4478,12 +4688,14 @@ svg { display: block; flex: none; }
     if (!isCurrentSession(session)) return;
     stopProgressTracking();
     stopTranscode();
+    resetStageGestures();
     playerState.mode = "direct";
     playerState.pendingStartSec = null;
     playerState.pendingAutoPlay = false;
     playerState.offset = 0;
     playerState.hasSrc = false;
     playerState.dragging = false;
+    playerState.scrubbing = false;
     playerState.lastSeekTarget = null;
     playerState.duration = 0;
     try { player.pause(); } catch (err) {}
@@ -4865,11 +5077,13 @@ svg { display: block; flex: none; }
     if (totalSec > 0) start = Math.min(start, Math.max(0, totalSec - 0.5));
 
     stopTranscode();
+    resetStageGestures();
     var generation = ++transcode.generation;
     playerState.lastFile = file;
     playerState.mode = mode;
     playerState.hasSrc = true;
     playerState.dragging = false;
+    playerState.scrubbing = false;
     playerState.lastSeekTarget = null;
     playerState.dragWasPlaying = false;
     playerState.offset = start;
@@ -4970,11 +5184,13 @@ svg { display: block; flex: none; }
   function startDirectPlayback(file, start, autoPlay) {
     var shouldPlay = autoPlay === undefined ? true : Boolean(autoPlay);
     stopTranscode();
+    resetStageGestures();
     playerState.lastFile = file;
     playerState.mode = "direct";
     playerState.offset = 0;
     playerState.hasSrc = true;
     playerState.dragging = false;
+    playerState.scrubbing = false;
     playerState.lastSeekTarget = null;
     playerState.duration = 0;
     playerState.pendingStartSec = start > 0 ? start : null;
@@ -5086,6 +5302,8 @@ svg { display: block; flex: none; }
   function seekTo(target, wasPlaying) {
     var duration = playerState.duration;
     if (!duration || duration <= 0) return;
+    // 画面横拖进行中不接受其它入口的 seek (键盘/控件), 避免并发跳转; 松手时 finishGestureScrub 已先清掉 scrubbing。
+    if (playerState.scrubbing) return;
     var clamped = clampSeekTarget(target);
     // 未显式指定时: 正在播放或刚播完 (ended) 都视为要继续播
     var resume = wasPlaying === undefined ? (!player.paused || player.ended) : Boolean(wasPlaying);
@@ -5114,6 +5332,7 @@ svg { display: block; flex: none; }
         syncTimeUi();
         updatePlayUi();
         scheduleSeekSave();
+        showControls();
         return;
       }
       // 目标不在已缓冲区间内 (往回跳到本次流起点之前 / 往前超出缓冲): 从目标秒重建会话
@@ -5123,11 +5342,13 @@ svg { display: block; flex: none; }
       if (playerState.mode === "copy") startCopyTranscode(playerState.lastFile, clamped, resume);
       else startTranscode(playerState.lastFile, clamped, resume);
       scheduleSeekSave();
+      showControls();
       return;
     }
     try { player.currentTime = clamped; } catch (err) {}
     syncTimeUi();
     scheduleSeekSave();
+    showControls();
   }
   function timelineRatio(clientX) {
     var rect = timeline.getBoundingClientRect();
@@ -5153,12 +5374,232 @@ svg { display: block; flex: none; }
     try { timeline.releasePointerCapture(event.pointerId); } catch (err) {}
     if (target !== null && playerState.duration > 0) {
       seekTo(target, wasPlaying);
+      showControls();
       return;
     }
     syncTimeUi();
+    showControls();
   }
 
-  player.addEventListener("click", togglePlay);
+  /* ---------- 画面手势 (单击/双击/横拖) 与沉浸式控制层 ---------- */
+  /** 与 core 导出的 computeScrubTarget 同一规则: startAbs + dx / width * min(duration, span), 再钳到 [0, duration-0.1]。 */
+  function computeScrubTarget(startAbs, dx, width, duration, span) {
+    if (!isFinite(duration) || duration <= 0) return 0;
+    if (!isFinite(startAbs)) return 0;
+    if (!isFinite(dx) || !isFinite(width) || width <= 0) return clampSeekTarget(startAbs);
+    var spanSec = isFinite(span) && span > 0 ? span : SCRUB_SEEK_SPAN_SEC;
+    var seekSpan = Math.min(duration, spanSec);
+    return clampSeekTarget(startAbs + (dx / width) * seekSpan);
+  }
+  /** 与 core 导出的 classifyDragAxis 同一规则: 过阈值且 |dx|>|dy| 才是横向 scrub。 */
+  function classifyDragAxis(dx, dy, threshold) {
+    var ax = isFinite(dx) ? Math.abs(dx) : 0;
+    var ay = isFinite(dy) ? Math.abs(dy) : 0;
+    var limit = isFinite(threshold) && threshold >= 0 ? threshold : SCRUB_DRAG_THRESHOLD_PX;
+    if (ax <= limit && ay <= limit) return "none";
+    if (ax > limit && ax > ay) return "horizontal";
+    if (ay > limit) return "vertical";
+    return "none";
+  }
+  function formatScrubDelta(delta) {
+    var rounded = Math.round(Number(delta) || 0);
+    var sign = rounded < 0 ? "-" : "+";
+    return (rounded < 0 ? "快退 " : "快进 ") + sign + formatTime(Math.abs(rounded));
+  }
+  function updateSeekHud(target, startAbs, duration) {
+    if (!seekHud) return;
+    if (hudFadeTimer) { clearTimeout(hudFadeTimer); hudFadeTimer = 0; }
+    seekHud.hidden = false;
+    seekHud.classList.remove("is-fading");
+    seekHudTime.textContent = formatTime(target);
+    seekHudTotal.textContent = "/ " + formatTime(duration);
+    seekHudDelta.textContent = formatScrubDelta(target - startAbs);
+  }
+  function hideSeekHud(immediate) {
+    if (!seekHud) return;
+    if (hudFadeTimer) { clearTimeout(hudFadeTimer); hudFadeTimer = 0; }
+    seekHud.classList.remove("is-fading");
+    if (immediate || seekHud.hidden) {
+      seekHud.hidden = true;
+      return;
+    }
+    // 松手后可短暂保留 ~250ms 淡出
+    seekHud.classList.add("is-fading");
+    hudFadeTimer = setTimeout(function () {
+      hudFadeTimer = 0;
+      seekHud.hidden = true;
+      seekHud.classList.remove("is-fading");
+    }, HUD_FADE_MS);
+  }
+  function clearTapPending() {
+    if (tapTimer) { clearTimeout(tapTimer); tapTimer = 0; }
+    tapPending = false;
+  }
+  function canGestureToggle() {
+    // 无源/错误/失败文件不自动重起; copy 会话未完成定位前也不抢播
+    if (!playerState.hasSrc || !playerError.hidden) return false;
+    if (playerState.mode === "copy" && transcode.session && !transcode.session.positioned) return false;
+    return true;
+  }
+  function onStageTap() {
+    if (tapPending) {
+      // 第二击: 取消等待中的单击动作, 改为暂停/继续
+      clearTapPending();
+      if (canGestureToggle()) togglePlay();
+      showControls();
+      return;
+    }
+    tapPending = true;
+    if (controlsHidden) {
+      // 隐藏时单击立刻唤回控制层, 仍留双击窗口
+      showControls();
+      tapTimer = setTimeout(function () { tapTimer = 0; tapPending = false; }, TAP_TOGGLE_DELAY_MS);
+      return;
+    }
+    if (canHideControls()) {
+      // 显示且播放中: 延迟 ~280ms 再隐藏, 等第二击
+      clearAutoHide();
+      tapTimer = setTimeout(function () {
+        tapTimer = 0;
+        tapPending = false;
+        if (canHideControls()) hideControls();
+        else showControls();
+      }, TAP_TOGGLE_DELAY_MS);
+      return;
+    }
+    // 暂停/结束/缓冲/出错/无源: 只显示并保持控制层
+    showControls();
+    tapTimer = setTimeout(function () { tapTimer = 0; tapPending = false; }, TAP_TOGGLE_DELAY_MS);
+  }
+  function updateGestureScrub(event) {
+    var duration = playerState.duration;
+    if (!duration || duration <= 0) return;
+    var dx = event.clientX - gestureState.startX;
+    var target = computeScrubTarget(gestureState.startAbs, dx, gestureState.startWidth, duration, SCRUB_SEEK_SPAN_SEC);
+    gestureState.target = target;
+    updateSeekHud(target, gestureState.startAbs, duration);
+    timeCurrent.textContent = formatTime(target);
+    setTimeline(target, duration, computeBuffered());
+  }
+  function beginGestureScrub(event) {
+    gestureState.mode = "scrub";
+    gestureState.target = null;
+    playerState.scrubbing = true;
+    clearTapPending();
+    showControls();
+    updateGestureScrub(event);
+  }
+  function finishGestureScrub(commit) {
+    var target = gestureState.target;
+    var wasPlaying = gestureState.wasPlaying;
+    gestureState.target = null;
+    gestureState.mode = "none";
+    playerState.scrubbing = false;
+    if (!commit) {
+      // pointercancel: 恢复预览不 seek, HUD 立刻收起
+      hideSeekHud(true);
+      syncTimeUi();
+      showControls();
+      return;
+    }
+    hideSeekHud(false);
+    if (target !== null && playerState.duration > 0) {
+      seekTo(target, wasPlaying);
+    } else {
+      syncTimeUi();
+    }
+    showControls();
+  }
+  /** 离开详情/切文件/出错时清理所有手势与自动隐藏计时器, 不让旧定时器改新状态。 */
+  function resetStageGestures() {
+    clearAutoHide();
+    clearTapPending();
+    if (hudFadeTimer) { clearTimeout(hudFadeTimer); hudFadeTimer = 0; }
+    if (seekHud) {
+      seekHud.hidden = true;
+      seekHud.classList.remove("is-fading");
+    }
+    gestureState.pointerId = null;
+    gestureState.mode = "none";
+    gestureState.target = null;
+    gestureState.wasPlaying = false;
+    controlsHidden = false;
+    if (playerBox) playerBox.classList.remove("controls-hidden");
+  }
+  if (gestureLayer) {
+    gestureLayer.addEventListener("pointerdown", function (event) {
+      if (gestureState.pointerId !== null) return; // 忽略第二根手指
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+      event.preventDefault();
+      gestureState.pointerId = event.pointerId;
+      gestureState.startX = event.clientX;
+      gestureState.startY = event.clientY;
+      gestureState.startAbs = absCurrentTime();
+      var rect = playerBox.getBoundingClientRect();
+      gestureState.startWidth = rect && rect.width ? rect.width : 0;
+      gestureState.mode = "pending";
+      gestureState.wasPlaying = isPlayingNow();
+      gestureState.target = null;
+      try { gestureLayer.setPointerCapture(event.pointerId); } catch (err) {}
+    });
+    gestureLayer.addEventListener("pointermove", function (event) {
+      if (gestureState.pointerId !== event.pointerId) return;
+      var dx = event.clientX - gestureState.startX;
+      var dy = event.clientY - gestureState.startY;
+      if (gestureState.mode === "pending") {
+        var axis = classifyDragAxis(dx, dy, SCRUB_DRAG_THRESHOLD_PX);
+        if (axis === "horizontal" && playerState.duration > 0) {
+          event.preventDefault();
+          beginGestureScrub(event);
+          return;
+        }
+        if (axis !== "none") {
+          // 垂直滑动/无时长: 不 scrub, 也不当单击
+          gestureState.mode = "ignored";
+        }
+        return;
+      }
+      if (gestureState.mode === "scrub") {
+        event.preventDefault();
+        updateGestureScrub(event);
+      }
+    });
+    var endGesture = function (event, canceled) {
+      if (gestureState.pointerId !== event.pointerId) return;
+      var mode = gestureState.mode;
+      try { gestureLayer.releasePointerCapture(event.pointerId); } catch (err) {}
+      if (mode === "scrub") {
+        finishGestureScrub(!canceled);
+      } else if (mode === "pending" && !canceled) {
+        gestureState.mode = "none";
+        onStageTap();
+      } else {
+        gestureState.mode = "none";
+      }
+      gestureState.pointerId = null;
+      gestureState.target = null;
+    };
+    gestureLayer.addEventListener("pointerup", function (event) { endGesture(event, false); });
+    gestureLayer.addEventListener("pointercancel", function (event) { endGesture(event, true); });
+  }
+  // 操作控件/时间轴/顶部胶囊时保持控制层可见并重置自动隐藏计时; 隐藏时手势层接管
+  playerBox.addEventListener("pointerdown", function (event) {
+    if (event.target === gestureLayer) return;
+    showControls();
+  });
+  playerBox.addEventListener("pointermove", function (event) {
+    if (event.pointerType !== "mouse") return;
+    if (gestureState.mode === "scrub") return;
+    showControls();
+  });
+  playerBox.addEventListener("pointerenter", function (event) {
+    if (event.pointerType !== "mouse") return;
+    showControls();
+  });
+  playerBox.addEventListener("focusin", function () {
+    showControls();
+  });
+
   centerPlayBtn.addEventListener("click", togglePlay);
   playToggleBtn.addEventListener("click", togglePlay);
   back10Btn.addEventListener("click", function () {
@@ -5202,8 +5643,8 @@ svg { display: block; flex: none; }
   timeline.addEventListener("keydown", function (event) {
     if (!playerState.duration || playerState.duration <= 0) return;
     // 左右方向键统一交给 document 上的全局处理, 避免焦点在时间轴上时一次按键跳两次
-    if (event.key === "Home") { event.preventDefault(); setCurrentTime(0); }
-    else if (event.key === "End") { event.preventDefault(); setCurrentTime(playerState.duration - 0.1); }
+    if (event.key === "Home") { event.preventDefault(); setCurrentTime(0); showControls(); }
+    else if (event.key === "End") { event.preventDefault(); setCurrentTime(playerState.duration - 0.1); showControls(); }
   });
   // 全局左右方向键: 后退/前进 10 秒 (详情页可见、有源且有时长、不在输入框/筛选抽屉里时生效)
   document.addEventListener("keydown", function (event) {
@@ -5216,6 +5657,7 @@ svg { display: block; flex: none; }
     if (!playerState.hasSrc || !(playerState.duration > 0)) return;
     event.preventDefault();
     seekTo(absCurrentTime() + (event.key === "ArrowRight" ? 10 : -10));
+    showControls();
   });
 
   ["loadstart", "waiting", "seeking"].forEach(function (name) {
@@ -5229,8 +5671,12 @@ svg { display: block; flex: none; }
     player.addEventListener(name, function () {
       if (name === "playing") updatePlayUi();
       setBuffering(false);
-      if (name === "pause") flushProgress();
-      if (name === "seeked" && !playerState.dragging) scheduleSeekSave();
+      if (name === "pause") {
+        flushProgress();
+        // 暂停时保持控制层可见 (即使之前处于自动隐藏)
+        showControls();
+      }
+      if (name === "seeked" && !playerState.dragging && !playerState.scrubbing) scheduleSeekSave();
     });
   });
   player.addEventListener("error", function () {
@@ -5255,6 +5701,7 @@ svg { display: block; flex: none; }
     // 失败源不记录虚构进度: 停掉跟踪/节流, 不把 0 或错误位置写进库。
     stopProgressTracking();
     setError("无法播放这个文件，可能文件损坏或浏览器不支持该格式。");
+    showControls();
     updatePlayUi();
   });
   function onPlayerLoadedMetadata() {
@@ -5282,7 +5729,7 @@ svg { display: block; flex: none; }
   player.addEventListener("loadedmetadata", onPlayerLoadedMetadata);
   player.addEventListener("durationchange", onDuration);
   player.addEventListener("timeupdate", function () {
-    if (playerState.dragging) return;
+    if (playerState.dragging || playerState.scrubbing) return;
     syncTimeUi();
     if (!playbackState.active || !playbackState.ready) return;
     if (player.paused || player.ended) return;
@@ -5290,7 +5737,7 @@ svg { display: block; flex: none; }
     saveCurrentProgress();
   });
   player.addEventListener("progress", function () {
-    if (playerState.dragging) return;
+    if (playerState.dragging || playerState.scrubbing) return;
     if (!playerState.duration) return;
     setTimeline(absCurrentTime(), playerState.duration, computeBuffered());
   });
@@ -5301,6 +5748,7 @@ svg { display: block; flex: none; }
     setBuffering(false);
     // 播放结束: 记 finished=true (即使当前绝对时间略低于 duration)。
     flushProgress({ finished: true });
+    showControls();
     if (isMseMode()) {
       // MSE 会话已 endOfStream: 保留会话与已缓冲数据, 让后退/时间轴还能在缓冲内跳回去;
       // 真正释放留给切文件/返回列表 (cleanupPlayer)。
@@ -5453,6 +5901,8 @@ svg { display: block; flex: none; }
       applyLandscapeLock();
     }
     syncLandscapeUi();
+    // 进出全屏/横屏后重新评估控制层显隐与自动隐藏计时
+    showControls();
   }
   document.addEventListener("fullscreenchange", onFullscreenChange);
   document.addEventListener("webkitfullscreenchange", onFullscreenChange);
