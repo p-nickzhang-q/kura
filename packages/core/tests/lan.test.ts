@@ -8,6 +8,8 @@ import {
   LAN_UNTYPED_FILTER,
   LAN_UNTYPED_LABEL,
   authorizeLanRequest,
+  buildCopyArgs,
+  buildCopyCodecs,
   buildLanEtag,
   buildLanUrls,
   buildTranscodeArgs,
@@ -31,10 +33,14 @@ import {
   parseFfprobeJson,
   parseFileId,
   parseHttpDateSeconds,
+  parseKeyframePtsCsv,
   parseLanFilters,
+  parseLanStreamMode,
   parseLanPlaybackPayload,
   parseRangeHeader,
+  pickKeyframe,
   planLanFileResponse,
+  formatStreamOffset,
   renderLanPlayerPage,
   resolveRegisteredVideoPath,
   relativeSeekInBuffered,
@@ -672,6 +678,9 @@ describe("按需转码: 直连判定与 ffprobe 解析", () => {
     width: 1920,
     height: 1080,
     audioCodec: "aac",
+    profile: "High",
+    level: 40,
+    audioProfile: "LC",
   };
 
   test("mp4/m4v + h264 8-bit + aac/mp3/无音频 才直连", () => {
@@ -725,6 +734,9 @@ describe("按需转码: 直连判定与 ffprobe 解析", () => {
       width: 1920,
       height: 1080,
       audioCodec: "aac",
+      profile: null,
+      level: null,
+      audioProfile: null,
     });
     expect(classifyDirectPlay(parsed, "SNOS-503.mp4")).toBe(false);
 
@@ -738,6 +750,155 @@ describe("按需转码: 直连判定与 ffprobe 解析", () => {
     expect(parseFfprobeJson("not json")).toBeNull();
     expect(parseFfprobeJson("{}")).toBeNull();
     expect(parseFfprobeJson("[]")).toBeNull();
+  });
+
+  test("parseFfprobeJson: 读取 H.264 profile/level 与 AAC profile", () => {
+    const parsed = parseFfprobeJson(
+      JSON.stringify({
+        format: { duration: "180.000000" },
+        streams: [
+          { codec_type: "video", codec_name: "h264", profile: "High", level: 41, pix_fmt: "yuv420p", width: 1920, height: 1080 },
+          { codec_type: "audio", codec_name: "aac", profile: "LC", channels: 2 },
+        ],
+      }),
+    );
+    expect(parsed).toEqual({
+      durationSec: 180,
+      videoCodec: "h264",
+      pixFmt: "yuv420p",
+      width: 1920,
+      height: 1080,
+      audioCodec: "aac",
+      profile: "High",
+      level: 41,
+      audioProfile: "LC",
+    });
+  });
+});
+
+describe("按需转码: 直连 H.264/AAC 重封装 (mode=copy)", () => {
+  const h264Aac: MediaProbeInfo = {
+    durationSec: 600,
+    videoCodec: "h264",
+    pixFmt: "yuv420p",
+    width: 1920,
+    height: 1080,
+    audioCodec: "aac",
+    profile: "High",
+    level: 40,
+    audioProfile: "LC",
+  };
+
+  test("buildCopyCodecs: profile/level 与 AAC-LC 生成 MIME codecs 串", () => {
+    expect(buildCopyCodecs(h264Aac, "a.mp4")).toBe("avc1.640028, mp4a.40.2");
+    expect(buildCopyCodecs({ ...h264Aac, level: 41 }, "a.mp4")).toBe("avc1.640029, mp4a.40.2");
+    expect(buildCopyCodecs({ ...h264Aac, profile: "Main", level: 41 }, "a.mp4")).toBe("avc1.4d0029, mp4a.40.2");
+    expect(buildCopyCodecs({ ...h264Aac, profile: "Baseline", level: 31 }, "a.mp4")).toBe("avc1.42001f, mp4a.40.2");
+    expect(buildCopyCodecs({ ...h264Aac, profile: "Constrained Baseline", level: 30 }, "a.mp4")).toBe(
+      "avc1.42001e, mp4a.40.2",
+    );
+    // 无音频只含 avc1
+    expect(buildCopyCodecs({ ...h264Aac, audioCodec: null, audioProfile: null }, "a.mp4")).toBe("avc1.640028");
+    // mp3 虽可直连但不给 copy MSE (退回原生直连)
+    expect(buildCopyCodecs({ ...h264Aac, audioCodec: "mp3" }, "a.mp4")).toBeNull();
+  });
+
+  test("buildCopyCodecs: 不支持组合/非直连/缺 profile-level 一律 null", () => {
+    expect(buildCopyCodecs(null, "a.mp4")).toBeNull();
+    expect(buildCopyCodecs(h264Aac, "a.mkv")).toBeNull();
+    expect(buildCopyCodecs({ ...h264Aac, videoCodec: "hevc" }, "a.mp4")).toBeNull();
+    expect(buildCopyCodecs({ ...h264Aac, pixFmt: "yuv420p10le" }, "a.mp4")).toBeNull();
+    expect(buildCopyCodecs({ ...h264Aac, profile: "High 10" }, "a.mp4")).toBeNull();
+    expect(buildCopyCodecs({ ...h264Aac, profile: null }, "a.mp4")).toBeNull();
+    expect(buildCopyCodecs({ ...h264Aac, level: null }, "a.mp4")).toBeNull();
+    expect(buildCopyCodecs({ ...h264Aac, level: 0 }, "a.mp4")).toBeNull();
+    expect(buildCopyCodecs({ ...h264Aac, level: 99 }, "a.mp4")).toBeNull();
+    expect(buildCopyCodecs({ ...h264Aac, audioProfile: "HE-AAC" }, "a.mp4")).toBeNull();
+    expect(buildCopyCodecs({ ...h264Aac, audioProfile: null }, "a.mp4")).toBeNull();
+    expect(buildCopyCodecs({ ...h264Aac, audioCodec: "flac" }, "a.mp4")).toBeNull();
+  });
+
+  test("parseKeyframePtsCsv: 容忍尾逗号/空行/非法行, 升序去重", () => {
+    expect(parseKeyframePtsCsv("0.000000,\n5.000000\n10.000000\n15.000000\n")).toEqual([0, 5, 10, 15]);
+    expect(parseKeyframePtsCsv("10.0\r\n5.0\r\n\n  \nNaN\n-1\n10.0,")).toEqual([5, 10]);
+    expect(parseKeyframePtsCsv("")).toEqual([]);
+  });
+
+  test("pickKeyframe: 精确命中/区间中/0/空/单多关键帧", () => {
+    expect(pickKeyframe([0, 5, 10, 15, 170, 175], 152)).toBe(15);
+    expect(pickKeyframe([0, 5, 10, 15, 150, 155, 170, 175], 152)).toBe(150);
+    expect(pickKeyframe([0, 5, 10], 10)).toBe(10);
+    expect(pickKeyframe([0, 5, 10], 12)).toBe(10);
+    expect(pickKeyframe([0, 5, 10], 5)).toBe(5);
+    expect(pickKeyframe([0, 5, 10], 0)).toBe(0);
+    expect(pickKeyframe([0, 5, 10], -5)).toBe(0);
+    expect(pickKeyframe([0, 5, 10], Number.NaN)).toBe(0);
+    expect(pickKeyframe([], 12)).toBe(0);
+    expect(pickKeyframe(null, 12)).toBe(0);
+    expect(pickKeyframe(undefined, 12)).toBe(0);
+    // 所有关键帧都在目标之后 / 首帧不是 0: 仍返回有效的 0 (从文件头开始)
+    expect(pickKeyframe([5, 10], 4)).toBe(0);
+    expect(pickKeyframe([5, 10], 5)).toBe(5);
+    // 单个关键帧
+    expect(pickKeyframe([0], 99)).toBe(0);
+    expect(pickKeyframe([12], 12)).toBe(12);
+    expect(pickKeyframe([12], 11.9)).toBe(0);
+  });
+
+  test("formatStreamOffset: 十进制秒最多 3 位小数", () => {
+    expect(formatStreamOffset(0)).toBe("0");
+    expect(formatStreamOffset(150)).toBe("150");
+    expect(formatStreamOffset(10.5)).toBe("10.5");
+    expect(formatStreamOffset(12.3456)).toBe("12.346");
+    expect(formatStreamOffset(Number.NaN)).toBe("0");
+    expect(formatStreamOffset(-1)).toBe("0");
+  });
+
+  test("parseLanStreamMode: 路由 query mode 解析", () => {
+    expect(parseLanStreamMode(null)).toBe("transcode");
+    expect(parseLanStreamMode("")).toBe("transcode");
+    expect(parseLanStreamMode("transcode")).toBe("transcode");
+    expect(parseLanStreamMode("copy")).toBe("copy");
+    expect(parseLanStreamMode(" COPY ")).toBe("copy");
+    expect(parseLanStreamMode("copy2")).toBe("invalid");
+    expect(parseLanStreamMode("transcode&x=1")).toBe("invalid");
+  });
+
+  test("buildCopyArgs: 只重封装 -c copy, 无重编码/滤镜, -ss 在 -i 前", () => {
+    const args = buildCopyArgs({ inputPath: "/movies/A B/CPY-001.mp4", startSec: 150 });
+    expect(args).toEqual([
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-nostdin",
+      "-ss",
+      "150.000",
+      "-i",
+      "/movies/A B/CPY-001.mp4",
+      "-map",
+      "0:v:0",
+      "-map",
+      "0:a:0?",
+      "-c:v",
+      "copy",
+      "-c:a",
+      "copy",
+      "-movflags",
+      "frag_keyframe+empty_moov+default_base_moof",
+      "-f",
+      "mp4",
+      "pipe:1",
+    ]);
+    const joined = args.join(" ");
+    expect(joined).not.toContain("libx264");
+    expect(joined).not.toContain("-vf");
+    expect(joined).not.toContain("aac");
+    expect(args.indexOf("-ss")).toBeLessThan(args.indexOf("-i"));
+    // 非法/负 start 当作 0
+    expect(buildCopyArgs({ inputPath: "a.mp4", startSec: -3 })[args.indexOf("-ss") + 1]).toBe("0.000");
+    expect(buildCopyArgs({ inputPath: "a.mp4", startSec: Number.NaN })[args.indexOf("-ss") + 1]).toBe("0.000");
+    // 3 位小数起点
+    expect(buildCopyArgs({ inputPath: "a.mp4", startSec: 12.5 })[args.indexOf("-ss") + 1]).toBe("12.500");
   });
 });
 
@@ -1051,7 +1212,11 @@ describe("局域网播放进度 POST /playback (ADR 0014)", () => {
       const detail = (await detailRes.json()) as {
         watched: boolean;
         resume: { fileId: number; positionSec: number; durationSec: number; updatedAt: number } | null;
-        files: { id: number; progress: { positionSec: number; durationSec: number; finished: boolean; updatedAt: number } | null }[];
+        files: {
+          id: number;
+          copyCodecs: string | null;
+          progress: { positionSec: number; durationSec: number; finished: boolean; updatedAt: number } | null;
+        }[];
       };
       expect(detail.watched).toBe(false);
       expect(detail.resume).toEqual({
@@ -1060,6 +1225,8 @@ describe("局域网播放进度 POST /playback (ADR 0014)", () => {
         durationSec: 30,
         updatedAt: saved.progress.updatedAt,
       });
+      // 库文件不存在/探测不到编码时 copyCodecs 必须为 null (退回原生直连)
+      expect(detail.files[0]!.copyCodecs).toBeNull();
       expect(detail.files[0]!.progress).toEqual({
         positionSec: 8,
         durationSec: 30,
