@@ -7,6 +7,13 @@ import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { networkInterfaces } from "node:os";
 import { pipeline } from "node:stream/promises";
 import { AppError, EXIT } from "./exit";
+import {
+  LAN_MANIFEST_CACHE_CONTROL,
+  LAN_MANIFEST_CONTENT_TYPE,
+  buildLanManifest,
+  findLanPublicAsset,
+  lanManifestHref,
+} from "./lan-pwa";
 import type { Runtime } from "./runtime";
 import { listLibraries } from "./db/rows";
 import { CONTENT_TYPES, CONTENT_TYPE_LABEL, DOMAIN_LABEL } from "./domain/types";
@@ -778,6 +785,7 @@ export function buildTranscodeArgs(input: TranscodeArgsInput): string[] {
 
 export type LanRoute =
   | { name: "page" }
+  | { name: "manifest" }
   | { name: "api-items" }
   | { name: "api-item" }
   | { name: "api-facets" }
@@ -789,6 +797,7 @@ export type LanRoute =
 
 export function classifyLanRoute(pathname: string): LanRoute {
   if (pathname === "/" || pathname === "/index.html") return { name: "page" };
+  if (pathname === "/manifest.webmanifest") return { name: "manifest" };
   if (pathname === "/api/items") return { name: "api-items" };
   if (pathname === "/api/item") return { name: "api-item" };
   if (pathname === "/api/facets") return { name: "api-facets" };
@@ -1106,8 +1115,9 @@ function sendHtml(res: ServerResponse, html: string, head = false): void {
     "Content-Length": String(body.byteLength),
     "Cache-Control": "no-store",
     "Content-Security-Policy":
-      // media-src 要允许 blob: —— MSE 转码播放把 MediaSource 挂成 blob URL 喂给 <video>
-      "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+      // media-src 要允许 blob: —— MSE 转码播放把 MediaSource 挂成 blob URL 喂给 <video>;
+      // worker-src 单独放开 'self': script-src 只有 'unsafe-inline', 否则 /sw.js 注册会被 CSP 拦下
+      "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; worker-src 'self'; connect-src 'self'",
   });
   res.end(head ? undefined : body);
 }
@@ -1319,6 +1329,24 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
     return;
   }
 
+  // 公开静态资产 (图标 / sw.js) 在鉴权之前分流: 浏览器取图标、注册 Service Worker
+  // 都不会带 query token。只认写死的精确路径, 其余路由照旧先鉴权 —— 没 token 连存在都看不出。
+  const publicAsset = findLanPublicAsset(url.pathname);
+  if (publicAsset) {
+    if (method !== "GET" && method !== "HEAD") {
+      res.writeHead(405, { Allow: "GET, HEAD", "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": publicAsset.contentType,
+      "Content-Length": String(publicAsset.body.byteLength),
+      "Cache-Control": publicAsset.cacheControl,
+    });
+    res.end(head ? undefined : publicAsset.body);
+    return;
+  }
+
   // 先鉴权再路由: 没带 token 的请求看不到任何库内容, 连路由是否存在也看不出来。
   if (!authorizeLanRequest(url, token)) {
     sendText(res, 404, "not found", head);
@@ -1332,7 +1360,18 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
 
   const route = classifyLanRoute(url.pathname);
   if (route.name === "page") {
-    sendHtml(res, LAN_PLAYER_PAGE, head);
+    sendHtml(res, renderLanPlayerPage(token), head);
+    return;
+  }
+  if (route.name === "manifest") {
+    // manifest 里带当前 token 的 start_url, 所以和页面一样要求 token 且禁止缓存
+    const body = Buffer.from(JSON.stringify(buildLanManifest(token)), "utf8");
+    res.writeHead(200, {
+      "Content-Type": LAN_MANIFEST_CONTENT_TYPE,
+      "Content-Length": String(body.byteLength),
+      "Cache-Control": LAN_MANIFEST_CACHE_CONTROL,
+    });
+    res.end(head ? undefined : body);
     return;
   }
   if (route.name === "api-items") {
@@ -1425,13 +1464,34 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
   sendText(res, 404, "not found", head);
 }
 
+const HTML_ATTR_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
+function escapeHtmlAttr(value: string): string {
+  return value.replace(/[&<>"']/g, (ch) => HTML_ATTR_ESCAPES[ch] ?? ch);
+}
+
+/**
+ * 渲染播放页: 把 manifest 占位符替换成带当前 token 的地址 (纯函数, 便于单测)。
+ * 页面本身只由这里产出, 缓存的是静态模板, 不把 token 拼进任何缓存键。
+ */
+export function renderLanPlayerPage(token: string): string {
+  return LAN_PLAYER_PAGE.replace("__MANIFEST_HREF__", escapeHtmlAttr(lanManifestHref(token)));
+}
+
 const LAN_PLAYER_PAGE = `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#090B0F">
-<link rel="icon" href="data:,">
+<meta name="application-name" content="Kura">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Kura">
+<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="__MANIFEST_HREF__">
 <title>Kura 远程播放</title>
 <style>
 :root {
@@ -2243,6 +2303,17 @@ svg { display: block; flex: none; }
   #pip-btn { display: none; }
   .ctrl-group { gap: 2px; }
   .time { margin-left: 2px; letter-spacing: -0.01em; }
+}
+/* 作为独立 App (display-mode: standalone) 打开时页面延伸到状态栏与底部手势条之下,
+   内容要自己避让安全区; 浏览器标签页里打开时不命中, 原布局不变。 */
+@media (display-mode: standalone) {
+  html, body { overscroll-behavior-y: none; }
+  .content { padding-top: calc(24px + env(safe-area-inset-top)); }
+  .watch { padding-top: calc(16px + env(safe-area-inset-top)); }
+}
+@media (display-mode: standalone) and (max-width: 900px) {
+  .content { padding-top: env(safe-area-inset-top); }
+  .watch { padding-top: calc(12px + env(safe-area-inset-top)); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
@@ -4306,6 +4377,18 @@ svg { display: block; flex: none; }
   window.addEventListener("hashchange", route);
   route();
   loadFacets();
+
+  // PWA: 只在安全上下文 (HTTPS / localhost) 注册 Service Worker。
+  // HTTP + 局域网 IP 不是安全上下文, 注册会直接抛错, 所以先判协议避免无谓的 console 报错。
+  if (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1") {
+    if ("serviceWorker" in navigator) {
+      try {
+        navigator.serviceWorker.register("/sw.js").catch(function () {});
+      } catch (err) {
+        // 注册失败不影响播放, 忽略
+      }
+    }
+  }
 })();
 </script>
 </body>

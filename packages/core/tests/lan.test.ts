@@ -32,12 +32,34 @@ import {
   parseLanFilters,
   parseRangeHeader,
   planLanFileResponse,
+  renderLanPlayerPage,
   resolveRegisteredVideoPath,
   relativeSeekInBuffered,
   siblingProbeBinary,
   startLanServer,
   type MediaProbeInfo,
 } from "../src/lan";
+import {
+  LAN_APPLE_TOUCH_ICON_PATH,
+  LAN_ICON_192_PATH,
+  LAN_ICON_512_PATH,
+  LAN_ICON_MASKABLE_512_PATH,
+  LAN_MANIFEST_CACHE_CONTROL,
+  LAN_MANIFEST_CONTENT_TYPE,
+  LAN_PWA_APPLE_TOUCH_ICON,
+  LAN_PWA_ICON_192,
+  LAN_PWA_ICON_512,
+  LAN_PWA_ICON_CACHE_CONTROL,
+  LAN_PWA_ICON_MASKABLE_512,
+  LAN_SW_CACHE_CONTROL,
+  LAN_SW_JS,
+  LAN_SW_PATH,
+  buildLanManifest,
+  findLanPublicAsset,
+  lanManifestHref,
+  type LanPwaIcon,
+  type LanWebManifest,
+} from "../src/lan-pwa";
 import { loadSettings, maskSettings, saveSettings } from "../src/config";
 import { openRuntime } from "../src/runtime";
 import { createLibrary } from "../src/db/rows";
@@ -872,6 +894,207 @@ describe("按需转码: 新路由的 token 鉴权", () => {
       expect(typeof body.ffprobe).toBe("boolean");
       expect(typeof body.transcode).toBe("boolean");
       expect(body.transcode).toBe(body.ffmpeg);
+    } finally {
+      await info.close();
+    }
+  });
+});
+
+describe("PWA: 图标、manifest 与公开静态路由", () => {
+  const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+  test("buildLanManifest 字段齐全, start_url 带编码后的 token", () => {
+    const token = generateLanToken();
+    const manifest = buildLanManifest(token);
+    expect(manifest.name).toBe("Kura");
+    expect(manifest.short_name).toBe("Kura");
+    expect(manifest.description).toBe("Kura 局域网远程播放");
+    expect(manifest.lang).toBe("zh-CN");
+    expect(manifest.dir).toBe("ltr");
+    expect(manifest.start_url).toBe(`/?token=${encodeURIComponent(token)}`);
+    expect(manifest.scope).toBe("/");
+    expect(manifest.id).toBe("/");
+    expect(manifest.display).toBe("standalone");
+    expect(manifest.display_override).toEqual(["standalone", "minimal-ui"]);
+    expect(manifest.background_color).toBe("#090B0F");
+    expect(manifest.theme_color).toBe("#090B0F");
+    expect(manifest.orientation).toBe("any");
+    expect(manifest.icons).toEqual([
+      { src: "/icons/icon-192.png", sizes: "192x192", type: "image/png", purpose: "any" },
+      { src: "/icons/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any" },
+      { src: "/icons/icon-maskable-512.png", sizes: "512x512", type: "image/png", purpose: "maskable" },
+    ]);
+    // 含特殊字符的 token 也必须编码, 且整个 manifest 可 JSON 序列化
+    const odd = "a b&c=d/é";
+    expect(buildLanManifest(odd).start_url).toBe(`/?token=${encodeURIComponent(odd)}`);
+    expect(JSON.parse(JSON.stringify(manifest))).toEqual(manifest);
+    expect(lanManifestHref(odd)).toBe(`/manifest.webmanifest?token=${encodeURIComponent(odd)}`);
+  });
+
+  test("图标是合法 PNG, 尺寸与体积合理", () => {
+    const check = (icon: LanPwaIcon, size: number) => {
+      const body = icon.body;
+      expect(body.subarray(0, 8).equals(PNG_MAGIC)).toBe(true);
+      // PNG IHDR: 偏移 16 是 width, 20 是 height (大端)
+      expect(body.readUInt32BE(16)).toBe(size);
+      expect(body.readUInt32BE(20)).toBe(size);
+      expect(body.byteLength).toBeGreaterThan(500);
+      expect(body.byteLength).toBeLessThan(50 * 1024);
+      expect(icon.contentType).toBe("image/png");
+    };
+    check(LAN_PWA_ICON_192, 192);
+    check(LAN_PWA_ICON_512, 512);
+    check(LAN_PWA_ICON_MASKABLE_512, 512);
+    check(LAN_PWA_APPLE_TOUCH_ICON, 180);
+
+    expect(findLanPublicAsset(LAN_ICON_192_PATH)?.body).toBe(LAN_PWA_ICON_192.body);
+    expect(findLanPublicAsset(LAN_ICON_512_PATH)?.body).toBe(LAN_PWA_ICON_512.body);
+    expect(findLanPublicAsset(LAN_ICON_MASKABLE_512_PATH)?.body).toBe(LAN_PWA_ICON_MASKABLE_512.body);
+    expect(findLanPublicAsset(LAN_APPLE_TOUCH_ICON_PATH)?.body).toBe(LAN_PWA_APPLE_TOUCH_ICON.body);
+    expect(findLanPublicAsset(LAN_SW_PATH)?.body.toString("utf8")).toBe(LAN_SW_JS);
+  });
+
+  test("公开静态资产只认精确常量路径, 不做前缀开放", () => {
+    for (const path of [LAN_ICON_192_PATH, LAN_ICON_512_PATH, LAN_ICON_MASKABLE_512_PATH, LAN_APPLE_TOUCH_ICON_PATH]) {
+      const asset = findLanPublicAsset(path);
+      expect(asset?.contentType).toBe("image/png");
+      expect(asset?.cacheControl).toBe(LAN_PWA_ICON_CACHE_CONTROL);
+    }
+    const sw = findLanPublicAsset(LAN_SW_PATH);
+    expect(sw?.contentType).toBe("application/javascript; charset=utf-8");
+    expect(sw?.cacheControl).toBe(LAN_SW_CACHE_CONTROL);
+    // sw 不缓存任何东西
+    expect(LAN_SW_JS).toContain("skipWaiting");
+    expect(LAN_SW_JS).toContain("clients.claim");
+    expect(LAN_SW_JS).not.toContain("caches.open");
+    expect(LAN_SW_JS).not.toContain("cache.put");
+
+    expect(findLanPublicAsset("/icons/")).toBeNull();
+    expect(findLanPublicAsset("/icons/icon-192.png/")).toBeNull();
+    expect(findLanPublicAsset("/icons/icon-192.png/extra")).toBeNull();
+    expect(findLanPublicAsset("/icons/other.png")).toBeNull();
+    expect(findLanPublicAsset("/sw.js/")).toBeNull();
+    expect(findLanPublicAsset("/sw.js?x=1")).toBeNull();
+    expect(findLanPublicAsset("/manifest.webmanifest")).toBeNull();
+    expect(findLanPublicAsset("/constructor")).toBeNull();
+    expect(findLanPublicAsset("/api/items")).toBeNull();
+    expect(classifyLanRoute("/manifest.webmanifest")).toEqual({ name: "manifest" });
+    expect(classifyLanRoute("/sw.js")).toEqual({ name: "not-found" });
+    expect(classifyLanRoute("/icons/icon-192.png")).toEqual({ name: "not-found" });
+  });
+
+  test("页头含 manifest/meta/图标, 且只在安全上下文注册 Service Worker", () => {
+    const token = generateLanToken();
+    const html = renderLanPlayerPage(token);
+    expect(html).not.toContain("__MANIFEST_HREF__");
+    expect(html).toContain(`<link rel="manifest" href="/manifest.webmanifest?token=${encodeURIComponent(token)}">`);
+    expect(html).toContain('<meta name="theme-color" content="#090B0F">');
+    expect(html).toContain('<meta name="application-name" content="Kura">');
+    expect(html).toContain('<meta name="mobile-web-app-capable" content="yes">');
+    expect(html).toContain('<meta name="apple-mobile-web-app-capable" content="yes">');
+    expect(html).toContain('<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">');
+    expect(html).toContain('<meta name="apple-mobile-web-app-title" content="Kura">');
+    expect(html).toContain('<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">');
+    expect(html).toContain('<link rel="apple-touch-icon" href="/apple-touch-icon.png">');
+    // 没有旧的空 data: icon 占位
+    expect(html).not.toContain('rel="icon" href="data:,"');
+    // standalone 样式与安全上下文判断
+    expect(html).toContain("@media (display-mode: standalone)");
+    expect(html).toContain('navigator.serviceWorker.register("/sw.js")');
+    expect(html).toContain('location.protocol === "https:"');
+    // token 里的特殊字符会被 HTML 转义, 不会打破属性
+    const escaped = renderLanPlayerPage('a"b&c');
+    expect(escaped).toContain('href="/manifest.webmanifest?token=a%22b%26c"');
+  });
+
+  test("本地 HTTP 静态资产无 token 可达, manifest 与其它路由仍要求 token", async () => {
+    const token = generateLanToken();
+    // 这些请求要么只碰固定常量, 要么在鉴权阶段被挡下, 不会碰 DB, 用最小桩即可
+    const rt = { db: { all: () => [], get: () => null } } as never;
+    const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+    try {
+      const base = `http://127.0.0.1:${info.port}`;
+
+      for (const [path, size] of [
+        [LAN_ICON_192_PATH, 192],
+        [LAN_ICON_512_PATH, 512],
+        [LAN_ICON_MASKABLE_512_PATH, 512],
+        [LAN_APPLE_TOUCH_ICON_PATH, 180],
+      ] as const) {
+        const res = await fetch(`${base}${path}`);
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toBe("image/png");
+        expect(res.headers.get("cache-control")).toBe(LAN_PWA_ICON_CACHE_CONTROL);
+        const body = Buffer.from(await res.arrayBuffer());
+        expect(body.byteLength).toBe(Number(res.headers.get("content-length")));
+        expect(body.byteLength).toBeGreaterThan(500);
+        expect(body.subarray(0, 8).equals(PNG_MAGIC)).toBe(true);
+        expect(body.readUInt32BE(16)).toBe(size);
+        expect(body.readUInt32BE(20)).toBe(size);
+
+        const headRes = await fetch(`${base}${path}`, { method: "HEAD" });
+        expect(headRes.status).toBe(200);
+        expect(headRes.headers.get("content-length")).toBe(String(body.byteLength));
+        expect((await headRes.arrayBuffer()).byteLength).toBe(0);
+
+        const postRes = await fetch(`${base}${path}`, { method: "POST" });
+        expect(postRes.status).toBe(405);
+      }
+
+      const sw = await fetch(`${base}${LAN_SW_PATH}`);
+      expect(sw.status).toBe(200);
+      expect(sw.headers.get("content-type")).toBe("application/javascript; charset=utf-8");
+      expect(sw.headers.get("cache-control")).toBe(LAN_SW_CACHE_CONTROL);
+      expect(await sw.text()).toBe(LAN_SW_JS);
+      const swHead = await fetch(`${base}${LAN_SW_PATH}`, { method: "HEAD" });
+      expect(swHead.status).toBe(200);
+      expect(swHead.headers.get("content-length")).toBe(String(Buffer.byteLength(LAN_SW_JS, "utf8")));
+      expect((await swHead.arrayBuffer()).byteLength).toBe(0);
+      expect((await fetch(`${base}${LAN_SW_PATH}`, { method: "POST" })).status).toBe(405);
+
+      // 未列出的路径不能因为「在公开静态分流附近」被放开
+      expect((await fetch(`${base}/icons/other.png`)).status).toBe(404);
+      expect((await fetch(`${base}/icons/icon-192.png/extra`)).status).toBe(404);
+      expect((await fetch(`${base}${LAN_SW_PATH}/x`)).status).toBe(404);
+
+      // manifest 带 token: 无 / 错 token 一律 404, 正确 token 才给合法 JSON
+      expect((await fetch(`${base}/manifest.webmanifest`)).status).toBe(404);
+      expect((await fetch(`${base}/manifest.webmanifest?token=wrong`)).status).toBe(404);
+      const manifestRes = await fetch(`${base}/manifest.webmanifest?token=${encodeURIComponent(token)}`);
+      expect(manifestRes.status).toBe(200);
+      expect(manifestRes.headers.get("content-type")).toBe(LAN_MANIFEST_CONTENT_TYPE);
+      expect(manifestRes.headers.get("cache-control")).toBe(LAN_MANIFEST_CACHE_CONTROL);
+      const manifest = (await manifestRes.json()) as LanWebManifest;
+      expect(manifest.name).toBe("Kura");
+      expect(manifest.display).toBe("standalone");
+      expect(manifest.start_url).toBe(`/?token=${encodeURIComponent(token)}`);
+      expect(manifest.icons.map((icon) => icon.src)).toEqual([
+        LAN_ICON_192_PATH,
+        LAN_ICON_512_PATH,
+        LAN_ICON_MASKABLE_512_PATH,
+      ]);
+      const manifestHead = await fetch(`${base}/manifest.webmanifest?token=${encodeURIComponent(token)}`, {
+        method: "HEAD",
+      });
+      expect(manifestHead.status).toBe(200);
+      expect(Number(manifestHead.headers.get("content-length"))).toBeGreaterThan(0);
+      expect((await manifestHead.arrayBuffer()).byteLength).toBe(0);
+
+      // 其它 API 无 token 仍 404, 路由存在性不泄漏
+      expect((await fetch(`${base}/api/items`)).status).toBe(404);
+      expect((await fetch(`${base}/api/item?key=ABC-123`)).status).toBe(404);
+      expect((await fetch(`${base}/api/facets`)).status).toBe(404);
+      expect((await fetch(`${base}/api/capabilities`)).status).toBe(404);
+
+      // 页面本身仍要 token; 带 token 时 manifest 链接里有当前 token
+      expect((await fetch(`${base}/`)).status).toBe(404);
+      const page = await fetch(`${base}/?token=${encodeURIComponent(token)}`);
+      expect(page.status).toBe(200);
+      const html = await page.text();
+      expect(html).toContain(`<link rel="manifest" href="/manifest.webmanifest?token=${encodeURIComponent(token)}">`);
+      expect(html).not.toContain("__MANIFEST_HREF__");
+      // CSP 不能把 /sw.js 的注册挡掉
+      expect(page.headers.get("content-security-policy")).toContain("worker-src 'self'");
     } finally {
       await info.close();
     }
