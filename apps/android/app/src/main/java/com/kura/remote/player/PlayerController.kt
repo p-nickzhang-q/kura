@@ -49,9 +49,12 @@ data class SeekHudState(
  *
  * 播放源 (ADR 0016):
  * - `!directPlay && transcode` 的文件走服务端 HLS 按需转码 `/hls/:id/index.m3u8` (H.264 High 4.2 + AAC,
- *   短 GOP 4s 分段), 由 HlsMediaSource 拉取; 手机上不再赌 HEVC Main10 弱硬解/长 GOP。
+ *   短 GOP 4s 分段, 段间输出时间戳连续), 由 HlsMediaSource 拉取; 手机上不再赌 HEVC Main10 弱硬解/长 GOP。
  * - 直连文件 (`directPlay=true`) 与转码不可用的文件仍走 `/video/:id` 原文件 Range 流 (设备解码)。
- * - ExoPlayer 缓冲调大: min 30s / max 120s / 起播 2s / 重缓冲 4s, 与网页端 MSE 120s 预读接近。
+ * - ExoPlayer 缓冲调大: min 30s / max 120s / 起播 4s / 重缓冲 8s (与网页端 MSE 120s 预读接近)。
+ *   HLS 一段正好 4s: 起播等满一整段 (再攒一点) 才开声, 重缓冲后等 2 段再继续, 宁可多缓一下也不要
+ *   播 4s 就卡一下; 直连 H264 多等 2s 起播也可以接受。
+ *   LoadControl 是播放器级的, HlsMediaSource 与直连源都走同一套。
  * - UA 设为 KuraAndroid; 明文 HTTP 依赖 Manifest 的 usesCleartextTraffic。
  * - 进度语义与网页版/ADR 0014 同口径: 约每 5s、暂停、seek 去抖 400ms、播完、离开/onStop 都保存;
  *   已看 = finished=true 或 >=95%; 从头重播已看文件在 READY 后立刻置 finished=false。
@@ -231,7 +234,7 @@ class PlayerController(
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("KuraAndroid")
             .setConnectTimeoutMs(8000)
-            // HLS 分段是按需现转的: 单段可能要等 ffmpeg 1~2s, 读超时给宽一点
+            // HLS 分片服务端会预取, 缓存命中是毫秒级; 首段要等 ffmpeg 现转 ~1~2s, 读超时给宽一点
             .setReadTimeoutMs(20000)
             .setAllowCrossProtocolRedirects(true)
         val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory)
@@ -239,8 +242,9 @@ class PlayerController(
         // 显式 HlsMediaSource: 不依赖 DefaultMediaSourceFactory 对 .m3u8 的后缀推断
         hlsSourceFactory = HlsMediaSource.Factory(httpFactory)
         val loadControl = DefaultLoadControl.Builder()
-            // 与网页端 MSE 120s 预读对齐: min 30s / max 120s / 起播 2s / 重缓冲 4s
-            .setBufferDurationsMs(30_000, 120_000, 2_000, 4_000)
+            // 与网页端 MSE 120s 预读对齐: min 30s / max 120s / 起播 4s / 重缓冲 8s。
+            // HLS 一段 4s: 起播至少缓满一段再开播, 重缓冲后缓 2 段 (8s) 再继续, 避免每 4s 卡一下。
+            .setBufferDurationsMs(30_000, 120_000, 4_000, 8_000)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
         val exo = ExoPlayer.Builder(context.applicationContext)

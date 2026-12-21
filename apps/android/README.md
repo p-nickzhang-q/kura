@@ -1,4 +1,4 @@
-# Kura Android（原生 App，v0.6.75）
+# Kura Android（原生 App，v0.6.76）
 
 面向局域网播放的 Kura 原生安卓客户端：**Kotlin + Jetpack Compose + Media3 ExoPlayer**，
 UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色设计，不是 WebView 套壳。
@@ -61,7 +61,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
   $ANDROID_HOME/build-tools/35.0.0/zipalign -c -v 4 app/build/outputs/apk/release/app-release.apk
   ```
 
-- `versionCode` 随版本递增（当前 `675`，对应 `versionName 0.6.75`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
+- `versionCode` 随版本递增（当前 `676`，对应 `versionName 0.6.76`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
 
 APK 信息：包名 `com.kura.remote`，应用名 `Kura`，`minSdk 26`，`compileSdk/targetSdk 35`，
 启动 Activity `com.kura.remote.MainActivity`，无 ActionBar、深色主题、edge-to-edge，
@@ -108,12 +108,15 @@ Manifest 声明 `INTERNET` 与 `usesCleartextTraffic="true"`（局域网 HTTP）
 - 顶部返回按钮 + 编号 crumb；视频区 16:9 全宽（横屏全屏时铺满屏幕）。
 - 播放源按 `/api/item` 的 `files[]` 字段选择（与服务端语义一致，ADR 0016）：
   - **非直连文件**（`directPlay=false && transcode=true`，如 HEVC Main10 / mkv）走服务端 HLS 按需转码：
-    `<base>/hls/<fileId>/index.m3u8?token=...`（4 秒一段的 H.264 High 4.2 + AAC MPEG-TS，短 GOP `-g 48`），
-    由 Media3 `HlsMediaSource` 播放；手机上不再赌 HEVC Main10 弱硬解/长 GOP。
+    `<base>/hls/<fileId>/index.m3u8?token=...`（4 秒一段的 H.264 High 4.2 + AAC MPEG-TS，短 GOP `-g 48`，
+    段间输出时间戳连续：基准 1.4s + index*4s，不再每段从 0 重开），由 Media3 `HlsMediaSource` 播放；
+    服务端拿到 playlist 后预取 0..3 段、每段请求再把 N+1..N+8 排队预取（单飞 + 内存 LRU），
+    播放器顺序拉段时后续基本是缓存命中（毫秒级），不再每段现转等 1~2s；手机上也不再赌 HEVC Main10 弱硬解/长 GOP。
   - **直连文件**（`directPlay=true`）与转码不可用的文件（`transcode=false`，如电脑端没装 ffmpeg）
     仍走 `<base>/video/<fileId>?token=...` 原文件 Range 流，依赖系统硬件解码器。
-  - UA `KuraAndroid`；ExoPlayer 缓冲调大：`DefaultLoadControl` min 30s / max 120s / 起播 2s / 重缓冲 4s
-    （与网页端 MSE 120 秒预读接近）；HTTP 读超时 20s（HLS 分片按需现转）。
+  - UA `KuraAndroid`；ExoPlayer 缓冲调大：`DefaultLoadControl` min 30s / max 120s / 起播 4s / 重缓冲 8s
+    （与网页端 MSE 120 秒预读接近；HLS 一段 4s，起播等满一段、重缓冲等 2 段再继续，
+    比 v0.6.75 的 2s/4s 更抗抖动）；HTTP 读超时 20s（HLS 分片已预取，首段仍可能要等 ffmpeg）。
 - 自绘控制层（`PlayerView` 关闭原生 controller）：
   - 顶部胶囊：状态（正在播放 / 已暂停 / 缓冲中）+ 绿点 + 右侧播放源胶囊（HLS 显示「自动转码」，
     直连显示「原文件直连」）；缓冲中居中提示；
@@ -177,7 +180,7 @@ apps/android/
 - **不做网页端 MSE/重封装（`/transcode?mode=copy`）**：App 用 HLS TS 分段（Media3 原生支持），
   不引入 MSE/`MediaSource` 那套客户端合流；服务端 `/transcode` 继续只服务浏览器（ADR 0013/0015）。
 - **无离线下载、无缓存下载**：每次播放都从电脑端流式读取（依赖电脑端 Kura 开着且同一局域网）；
-  HLS 分片由电脑端内存 LRU 缓存（24 段 / 64MB），App 侧不落盘。
+  HLS 分片由电脑端内存 LRU 缓存（24 段 / 64MB）+ 后台预取（最多 2 路、领先 8 段，空闲 25s 自动停），App 侧不落盘。
 - **无编辑/删除/刮削/收藏切换/进度清理**：只读列表、详情与播放，进度仅通过 `/playback` 写。
 - **无 iOS、无推送、无多用户/账号、无公网访问**；`http://` 明文只用于局域网地址（`usesCleartextTraffic=true`）。
 - **无画中画/字幕/音轨切换 UI**（网页版的 PiP 属浏览器 API，原生 v1 未做）。

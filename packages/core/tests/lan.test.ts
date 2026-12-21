@@ -4,7 +4,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  HLS_IDLE_CLEANUP_MS,
+  HLS_PLAYLIST_PREFETCH_SEGMENTS,
+  HLS_PREFETCH_AHEAD,
+  HLS_PREFETCH_CONCURRENCY,
   HLS_SEGMENT_SEC,
+  HLS_TS_BASE_OFFSET_SEC,
   LAN_CONTROLS_AUTOHIDE_MS,
   LAN_FILE_CACHE_CONTROL,
   LAN_HUD_FADE_MS,
@@ -16,6 +21,7 @@ import {
   LAN_TRANSCODE_HEADERS,
   LAN_UNTYPED_FILTER,
   LAN_UNTYPED_LABEL,
+  MAX_CONCURRENT_HLS_SEGMENTS,
   authorizeLanRequest,
   buildCopyArgs,
   buildCopyCodecs,
@@ -30,11 +36,15 @@ import {
   classifyDragAxis,
   classifyLanRoute,
   computeScrubTarget,
+  configureHlsIdleCleanup,
   contentTypeForPath,
   degradeBufferAhead,
   planQuotaEviction,
   generateLanToken,
+  hlsPrefetchWindow,
+  hlsSchedulerSnapshot,
   hlsSegmentCount,
+  hlsSegmentTsOffset,
   ifRangeMatches,
   isNotModified,
   isPathWithinRoot,
@@ -53,8 +63,11 @@ import {
   parseLanStreamMode,
   parseLanPlaybackPayload,
   parseRangeHeader,
+  pickHlsJobKind,
   pickKeyframe,
+  planHlsPrefetch,
   planLanFileResponse,
+  selectHlsPreemptVictim,
   formatStreamOffset,
   renderLanPlayerPage,
   resolveRegisteredVideoPath,
@@ -1283,9 +1296,80 @@ describe("HLS 按需转码 (ADR 0016)", () => {
     // MPEG-TS 不用 fMP4 的 -movflags
     expect(joined).not.toContain("-movflags");
     expect(args.slice(-3)).toEqual(["-f", "mpegts", "pipe:1"]);
-    // 第 0 段从 0 开始; 非法 index 当作 0
+    // 跨段时间戳连续: 输出侧 -output_ts_offset = 基准 + index*4, 放在 -f mpegts 之前
+    const offsetIndex = args.indexOf("-output_ts_offset");
+    expect(offsetIndex).toBeGreaterThan(inputIndex);
+    expect(offsetIndex).toBeLessThan(args.indexOf("-f"));
+    expect(args[offsetIndex + 1]).toBe("9.400");
+    expect(joined).toContain("-muxdelay 0 -muxpreload 0");
+    // 第 0 段从 0 开始 (但时间戳基准仍是 1.4s); 非法 index 当作 0
     expect(buildHlsSegmentArgs({ inputPath: "a.mkv", index: 0 })[ssIndex + 1]).toBe("0.000");
+    expect(buildHlsSegmentArgs({ inputPath: "a.mkv", index: 0 })[offsetIndex + 1]).toBe("1.400");
     expect(buildHlsSegmentArgs({ inputPath: "a.mkv", index: Number.NaN })[ssIndex + 1]).toBe("0.000");
+    expect(buildHlsSegmentArgs({ inputPath: "a.mkv", index: Number.NaN })[offsetIndex + 1]).toBe("1.400");
+  });
+
+  test("hlsSegmentTsOffset: 固定基准 + index*segSec, 段与段严格 +4s", () => {
+    expect(HLS_TS_BASE_OFFSET_SEC).toBe(1.4);
+    expect(hlsSegmentTsOffset(0)).toBeCloseTo(1.4, 6);
+    expect(hlsSegmentTsOffset(1)).toBeCloseTo(5.4, 6);
+    expect(hlsSegmentTsOffset(2)).toBeCloseTo(9.4, 6);
+    expect(hlsSegmentTsOffset(10)).toBeCloseTo(41.4, 6);
+    // 自定义段长 / 基准
+    expect(hlsSegmentTsOffset(3, 6)).toBeCloseTo(1.4 + 18, 6);
+    expect(hlsSegmentTsOffset(2, 4, 0.5)).toBeCloseTo(8.5, 6);
+    // 非法输入回退到 0 段 / 默认段长
+    expect(hlsSegmentTsOffset(-5)).toBeCloseTo(1.4, 6);
+    expect(hlsSegmentTsOffset(Number.NaN)).toBeCloseTo(1.4, 6);
+    expect(hlsSegmentTsOffset(1, Number.NaN)).toBeCloseTo(5.4, 6);
+    // 相邻段差值恒为 segSec, 不会重叠/倒跳
+    for (let i = 1; i < 6; i += 1) {
+      expect(hlsSegmentTsOffset(i) - hlsSegmentTsOffset(i - 1)).toBeCloseTo(HLS_SEGMENT_SEC, 6);
+    }
+  });
+
+  test("hlsPrefetchWindow / planHlsPrefetch: 窗口、顺序、跳过已缓存/在生成、includeStart", () => {
+    expect(HLS_PREFETCH_AHEAD).toBe(8);
+    expect(hlsPrefetchWindow(0, 20)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    // 不超过总段数
+    expect(hlsPrefetchWindow(15, 18)).toEqual([16, 17]);
+    expect(hlsPrefetchWindow(17, 18)).toEqual([]);
+    expect(hlsPrefetchWindow(0, 3)).toEqual([1, 2]);
+    expect(hlsPrefetchWindow(0, 1)).toEqual([]);
+    expect(hlsPrefetchWindow(0, 0)).toEqual([]);
+    expect(hlsPrefetchWindow(0, 10, 0)).toEqual([]);
+    expect(hlsPrefetchWindow(-3, 10, 2)).toEqual([1, 2]);
+    expect(hlsPrefetchWindow(Number.NaN, Number.NaN)).toEqual([]);
+
+    // 已缓存/已在生成/已排队的段不重复排队, 顺序不变
+    expect(planHlsPrefetch({ startIndex: 5, segmentCount: 20, available: [6, 8, 9] })).toEqual([7, 10, 11, 12, 13]);
+    // playlist 预取 0..3 (includeStart)
+    expect(HLS_PLAYLIST_PREFETCH_SEGMENTS).toBe(4);
+    expect(
+      planHlsPrefetch({ startIndex: 0, segmentCount: 20, ahead: HLS_PLAYLIST_PREFETCH_SEGMENTS - 1, includeStart: true }),
+    ).toEqual([0, 1, 2, 3]);
+    expect(
+      planHlsPrefetch({ startIndex: 0, segmentCount: 2, ahead: 3, includeStart: true }),
+    ).toEqual([0, 1]);
+    expect(planHlsPrefetch({ startIndex: 0, segmentCount: 0, includeStart: true })).toEqual([]);
+    expect(planHlsPrefetch({ startIndex: 0, segmentCount: 5, available: [0, 1, 2, 3], includeStart: true })).toEqual([4]);
+  });
+
+  test("pickHlsJobKind / selectHlsPreemptVictim: 前台优先、预取受限、抢占最远段", () => {
+    const base = { active: 0, maxTotal: 4, runningPrefetch: 0, maxPrefetch: 2, hasForeground: false, hasPrefetch: false };
+    expect(pickHlsJobKind(base)).toBeNull();
+    expect(pickHlsJobKind({ ...base, hasPrefetch: true })).toBe("prefetch");
+    // 前台永远优先于预取
+    expect(pickHlsJobKind({ ...base, hasForeground: true, hasPrefetch: true })).toBe("foreground");
+    // 预取并发满了就不开新预取
+    expect(pickHlsJobKind({ ...base, hasPrefetch: true, runningPrefetch: 2 })).toBeNull();
+    expect(pickHlsJobKind({ ...base, hasForeground: true, active: 4 })).toBeNull();
+    expect(pickHlsJobKind({ ...base, hasPrefetch: true, active: 4 })).toBeNull();
+    expect(pickHlsJobKind({ ...base, hasPrefetch: true, runningPrefetch: 1 })).toBe("prefetch");
+
+    expect(selectHlsPreemptVictim([])).toBeNull();
+    expect(selectHlsPreemptVictim([{ index: 3 }, { index: 9 }, { index: 5 }])).toEqual({ index: 9 });
+    expect(selectHlsPreemptVictim([{ index: 0 }])).toEqual({ index: 0 });
   });
 
   test("HLS 响应头: playlist no-store, 分片 private + video/mp2t", () => {
@@ -1400,6 +1484,142 @@ describe("HLS 按需转码 (ADR 0016)", () => {
     } finally {
       if (info) await info.close();
       resetLanTranscodeCache();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("集成: playlist 预取 0..3 / 单飞无重复 spawn / 预取窗口 / 空闲清理 / 跨段 PTS 连续", async () => {
+    const caps = transcodeCapabilities();
+    if (!caps.ffmpeg || !caps.ffprobe) return; // 无 ffmpeg 的环境只跑纯函数单测
+    const root = await mkdtemp(join(tmpdir(), "kura-lan-hls-prefetch-"));
+    const rt = await openRuntime({ dataDir: join(root, "data") });
+    let info: Awaited<ReturnType<typeof startLanServer>> | null = null;
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    try {
+      const movies = join(root, "movies");
+      const library = createLibrary(rt.db, { name: "片库", root: movies, domain: "av" });
+      const videoPath = join(movies, "HLS-030", "HLS-030.mp4");
+      const { mkdir, writeFile } = await import("node:fs/promises");
+      await mkdir(join(movies, "HLS-030"), { recursive: true });
+      // 30s → 8 段 (4s * 8); 带音频, 验证视频/音频时间戳都逐段 +4s
+      const made = spawnSync(
+        "ffmpeg",
+        [
+          "-hide_banner", "-loglevel", "error", "-y",
+          "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=30",
+          "-f", "lavfi", "-i", "sine=frequency=440:duration=30",
+          "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "24",
+          "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+          videoPath,
+        ],
+        { encoding: "utf8" },
+      );
+      if (made.status !== 0) return; // 环境里 ffmpeg 缺 libx264 等: 不把外部依赖失败算成用例失败
+      rt.db.run("insert into items (number, content_type, title) values (?, 'censored', '片一')", ["HLS-030"]);
+      rt.db.run(
+        "insert into media_files (path, library_id, number, size, mtime_ms) values (?, ?, ?, ?, ?)",
+        [videoPath, library.id, "HLS-030", 1024, 1],
+      );
+      const fileId = rt.db.get<{ id: number }>("select rowid as id from media_files where number = 'HLS-030'")!.id;
+      const token = generateLanToken();
+      info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+      const base = `http://127.0.0.1:${info.port}`;
+      const auth = `token=${encodeURIComponent(token)}`;
+      const segUrl = (i: number) => `${base}/hls/${fileId}/seg/${i}.ts?${auth}`;
+
+      // 1) playlist 一来就预取 0..3, 并发受限
+      const playlistRes = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}`);
+      expect(playlistRes.status).toBe(200);
+      await playlistRes.text();
+      const afterPlaylist = hlsSchedulerSnapshot();
+      const prefetched = afterPlaylist.jobs.map((job) => job.index).sort((a, b) => a - b);
+      expect(prefetched).toEqual([0, 1, 2, 3]);
+      expect(afterPlaylist.active).toBeLessThanOrEqual(MAX_CONCURRENT_HLS_SEGMENTS);
+      expect(afterPlaylist.runningPrefetch).toBeLessThanOrEqual(HLS_PREFETCH_CONCURRENCY);
+
+      // 等 playlist 的 0..3 全部转完入库
+      for (let i = 0; i < 80; i += 1) {
+        if (hlsSchedulerSnapshot().cachedEntries >= 4 && hlsSchedulerSnapshot().active === 0) break;
+        await sleep(100);
+      }
+      const cached = hlsSchedulerSnapshot();
+      expect(cached.cachedEntries).toBeGreaterThanOrEqual(4);
+      expect(cached.active).toBe(0);
+      expect(cached.spawnedJobs).toBe(4);
+
+      // 2) 单飞: 同一未缓存段并发两个请求 → 只 spawn 一个 ffmpeg, 字节一致
+      const beforeSingle = hlsSchedulerSnapshot().spawnedJobs;
+      const [c1, c2] = await Promise.all([
+        fetch(segUrl(4)).then((r) => r.arrayBuffer().then((b) => ({ status: r.status, body: Buffer.from(b) }))),
+        fetch(segUrl(4)).then((r) => r.arrayBuffer().then((b) => ({ status: r.status, body: Buffer.from(b) }))),
+      ]);
+      expect(c1.status).toBe(200);
+      expect(c2.status).toBe(200);
+      expect(c1.body.equals(c2.body)).toBe(true);
+      expect(c1.body[0]).toBe(0x47);
+      const afterSingle = hlsSchedulerSnapshot();
+      // 两个并发请求合并成一个 job (加上窗口预取 5..7 才是总 spawn 数)
+      expect(afterSingle.jobs.filter((job) => job.index === 4).length).toBeLessThanOrEqual(1);
+      expect(afterSingle.spawnedJobs - beforeSingle).toBeLessThanOrEqual(4);
+      // 等所有预取/窗口跑完: 8 段全入库, 总 spawn 恰好 8 (没有任何重复 spawn)
+      for (let i = 0; i < 100; i += 1) {
+        if (hlsSchedulerSnapshot().cachedEntries >= 8 && hlsSchedulerSnapshot().active === 0) break;
+        await sleep(100);
+      }
+      const settled = hlsSchedulerSnapshot();
+      expect(settled.active).toBe(0);
+      expect(settled.jobs.length).toBe(0);
+      expect(settled.cachedEntries).toBe(8);
+      expect(settled.spawnedJobs).toBe(8);
+      // 回拖/重复请求全部缓存命中 (<20ms 级别, 这里只断言不发新 ffmpeg)
+      const hitStart = Date.now();
+      const hit = await fetch(segUrl(5));
+      expect(hit.status).toBe(200);
+      expect((await hit.arrayBuffer()).byteLength).toBeGreaterThan(1024);
+      expect(Date.now() - hitStart).toBeLessThan(200);
+      expect(hlsSchedulerSnapshot().spawnedJobs).toBe(8);
+
+      // 3) 跨段 PTS 连续: seg0/1/2 视频起点 = 1.4 + i*4 (不再每段都从 ~0 重开)
+      for (const i of [0, 1, 2]) {
+        const segPath = join(root, `seg${i}.ts`);
+        const segRes = await fetch(segUrl(i));
+        expect(segRes.status).toBe(200);
+        await writeFile(segPath, Buffer.from(await segRes.arrayBuffer()));
+        const probed = spawnSync(
+          "ffprobe",
+          ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=start_time", "-of", "csv=p=0", segPath],
+          { encoding: "utf8" },
+        );
+        const startLine = probed.stdout.split(/\r?\n/).map((l) => l.trim().replace(/,$/, "")).find((l) => l !== "") ?? "";
+        const startTime = Number(startLine);
+        expect(Number.isFinite(startTime)).toBe(true);
+        expect(Math.abs(startTime - hlsSegmentTsOffset(i))).toBeLessThan(0.05);
+      }
+
+      // 4) 空闲清理: 短窗口下预取被取消 + 定时器清掉; 新请求可重新预取
+      resetLanTranscodeCache();
+      configureHlsIdleCleanup(120);
+      const playlist2 = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}`);
+      await playlist2.text();
+      expect(hlsSchedulerSnapshot().jobs.length).toBeGreaterThan(0);
+      await sleep(500);
+      const idleSnap = hlsSchedulerSnapshot();
+      expect(idleSnap.jobs.length).toBe(0);
+      expect(idleSnap.active).toBe(0);
+      expect(idleSnap.runningPrefetch).toBe(0);
+      configureHlsIdleCleanup(null);
+      // 重新请求未缓存段 → 仍 200 并重新建立预取窗口
+      const reopen = fetch(segUrl(5));
+      await sleep(20);
+      expect(hlsSchedulerSnapshot().jobs.length).toBeGreaterThan(0);
+      const reopenRes = await reopen;
+      expect(reopenRes.status).toBe(200);
+      expect((await reopenRes.arrayBuffer()).byteLength).toBeGreaterThan(1024);
+    } finally {
+      configureHlsIdleCleanup(null);
+      if (info) await info.close();
+      resetLanTranscodeCache();
+      rt.close();
       await rm(root, { recursive: true, force: true });
     }
   });

@@ -453,11 +453,38 @@ export const MAX_CONCURRENT_HLS_SEGMENTS = 4;
 /** 客户端侧建议的预读上限 (秒), 也用于服务端参数之外的可读文档。 */
 export const TRANSCODE_MAX_BUFFER_SEC = 30;
 
-/** HLS 分片长度 (秒): 4s 一段, 按需现转现取 (ADR 0016)。 */
+/** HLS 分片长度 (秒): 4s 一段 (ADR 0016)。 */
 export const HLS_SEGMENT_SEC = 4;
+/**
+ * HLS 输出时间戳的固定基准 (秒), 与 ffmpeg 自带 hls 复用器默认基准同一量级。
+ * 每段 `-output_ts_offset = 基准 + index*segSec`: 基准必须为正, 否则 mpegts 复用器会把
+ * 「首包 DTS 为负」的那一段单独整体平移 (avoid_negative_ts), 段与段的 PTS 就不连续了。
+ */
+export const HLS_TS_BASE_OFFSET_SEC = 1.4;
 /** HLS 分片内存 LRU: 最多 24 段 (约 96s 内容) 且不超过 64MB, 不落盘、不缓存整部片。 */
 export const HLS_SEGMENT_CACHE_MAX_ENTRIES = 24;
 export const HLS_SEGMENT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+/**
+ * 预取窗口: 当前请求段之后提前生成的段数 (8 段 ≈ 32s)。
+ * ExoPlayer HLS 逐段顺序拉取, 单段现转要 1~2s 而 4s 内容只够播 4s, 必须让服务端跑在播放器前面。
+ */
+export const HLS_PREFETCH_AHEAD = 8;
+/** 后台预取同时最多跑几个 ffmpeg; 前台请求优先, 且总名额仍受 MAX_CONCURRENT_HLS_SEGMENTS 约束。 */
+export const HLS_PREFETCH_CONCURRENCY = 2;
+/** playlist 请求时先预取开头几段 (0..3), 让起播尽快建立领先。 */
+export const HLS_PLAYLIST_PREFETCH_SEGMENTS = 4;
+/** 没有任何 segment/playlist 请求超过这么久, 就取消预取并 kill 预取 ffmpeg。 */
+export const HLS_IDLE_CLEANUP_MS = (() => {
+  // 允许测试/手工验证把空闲窗口调短; 生产默认 25s。
+  const override = Number(process.env.KURA_HLS_IDLE_CLEANUP_MS);
+  return Number.isFinite(override) && override >= 200 ? override : 25_000;
+})();
+let hlsIdleCleanupMs = HLS_IDLE_CLEANUP_MS;
+
+/** 测试/手工验证用: 临时改空闲清理窗口 (ms, 至少 50); 传 null 恢复默认。 */
+export function configureHlsIdleCleanup(ms: number | null): void {
+  hlsIdleCleanupMs = typeof ms === "number" && Number.isFinite(ms) && ms >= 50 ? ms : HLS_IDLE_CLEANUP_MS;
+}
 
 export const LAN_TRANSCODE_HEADERS: Record<string, string> = {
   "Content-Type": "video/mp4",
@@ -509,6 +536,17 @@ let activeTranscodes = 0;
 let activeHlsSegments = 0;
 const hlsSegmentCache = new Map<string, Buffer>();
 let hlsSegmentCacheBytes = 0;
+/** 正在跑的 HLS 后台预取 ffmpeg 数 (受 HLS_PREFETCH_CONCURRENCY 限制)。 */
+let runningHlsPrefetch = 0;
+/** 累计 spawn 的 HLS ffmpeg 数 (单飞/无重复 spawn 的断言用)。 */
+let hlsSpawnedJobs = 0;
+/** 同一 cache key 的 HLS 分片生成任务单飞: 既有排队/在跑的走同一个 job, 不重复 spawn。 */
+const hlsJobs = new Map<string, HlsJob>();
+/** 前台队列 (有 HTTP 请求在等) 永远排在预取队列之前。 */
+const hlsForegroundQueue: HlsJob[] = [];
+const hlsPrefetchQueue: HlsJob[] = [];
+/** 每个文件的 HLS 活跃度: 超过 HLS_IDLE_CLEANUP_MS 没请求就清掉该文件的预取。 */
+const hlsFileActivity = new Map<string, HlsFileActivity>();
 
 /** ffmpeg 同目录下的 ffprobe (Windows 上是 ffmpeg.exe → ffprobe.exe)。 */
 export function siblingProbeBinary(ffmpegPath: string): string {
@@ -568,8 +606,10 @@ export function resetLanTranscodeCache(): void {
   cachedTranscodeTools = null;
   probeCache.clear();
   keyframeCache.clear();
+  cancelAllHlsWork();
   hlsSegmentCache.clear();
   hlsSegmentCacheBytes = 0;
+  hlsIdleCleanupMs = HLS_IDLE_CLEANUP_MS;
 }
 
 /** 只告诉调用方 ffmpeg/ffprobe 在不在, 不泄露具体路径。 */
@@ -1206,16 +1246,35 @@ export interface HlsSegmentArgsInput {
 }
 
 /**
+ * 分片输出时间戳偏移 (纯函数): 基准 + index * segSec。
+ * 每段独立 ffmpeg 输出 MPEG-TS, 不加偏移时每段 PTS 都从 ~0 重新开始,
+ * ExoPlayer 把段拼接后会看到时间戳重叠/倒退 (进度前进后退来回跳)。
+ * 加上固定基底的 index*segSec 偏移后: seg0 ≈ 1.4s, seg1 ≈ 5.4s, … 相邻段严格递增。
+ */
+export function hlsSegmentTsOffset(
+  index: number,
+  segSec: number = HLS_SEGMENT_SEC,
+  baseSec: number = HLS_TS_BASE_OFFSET_SEC,
+): number {
+  const seg = Number.isFinite(segSec) && segSec > 0 ? segSec : HLS_SEGMENT_SEC;
+  const base = Number.isFinite(baseSec) && baseSec > 0 ? baseSec : HLS_TS_BASE_OFFSET_SEC;
+  const i = Number.isFinite(index) && index > 0 ? Math.floor(index) : 0;
+  return base + i * seg;
+}
+
+/**
  * 构建 HLS 分片转码参数 (数组传参, 不经 shell):
  * 编码参数与网页 /transcode 对齐 (H.264 High 4.2 + AAC 128k, `-g 48` 短 GOP),
  * 只是输出容器换成 MPEG-TS 到 pipe:1, 且不写 `-movflags` (那是 fMP4 的)。
- * `-ss` 在 `-i` 前: 每段独立从 index*segSec 开始、输出时间戳从 ~0 开始;
- * `-muxdelay 0` 让 TS 不攒缓冲、尽快吐出。
+ * `-ss` 在 `-i` 前: 每段独立从 index*segSec 开始取 4s;
+ * `-output_ts_offset` 把输出时间戳抬到固定基准 + index*segSec, 保证跨段时间戳连续 (进度不倒跳);
+ * `-muxdelay 0 -muxpreload 0` 让 TS 不攒缓冲、尽快吐出。
  */
 export function buildHlsSegmentArgs(input: HlsSegmentArgsInput): string[] {
   const seg = Number.isFinite(input.segSec) && (input.segSec ?? 0) > 0 ? input.segSec! : HLS_SEGMENT_SEC;
   const index = Number.isFinite(input.index) && input.index > 0 ? Math.floor(input.index) : 0;
   const start = index * seg;
+  const tsOffset = hlsSegmentTsOffset(index, seg);
   return [
     "-hide_banner",
     "-loglevel",
@@ -1257,6 +1316,10 @@ export function buildHlsSegmentArgs(input: HlsSegmentArgsInput): string[] {
     "2",
     "-muxdelay",
     "0",
+    "-muxpreload",
+    "0",
+    "-output_ts_offset",
+    tsOffset.toFixed(3),
     "-f",
     "mpegts",
     "pipe:1",
@@ -1297,6 +1360,502 @@ function putCachedHlsSegment(key: string, body: Buffer): void {
   }
   hlsSegmentCache.set(key, body);
   hlsSegmentCacheBytes += body.byteLength;
+}
+
+/* ---------------- HLS 预取调度 (ADR 0016 补充) ---------------- */
+
+/** 每个文件的 HLS 活跃记录 (用于空闲清理预取)。 */
+interface HlsFileActivity {
+  identity: string;
+  lastRequestAt: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+type HlsJobOrigin = "foreground" | "prefetch";
+type HlsJobState = "queued" | "running" | "settled";
+
+interface HlsJobResult {
+  ok: boolean;
+  body?: Buffer;
+  reason?: "cancelled" | "spawn" | "failed" | "empty";
+  stderrTail?: string;
+}
+
+interface HlsJob {
+  key: string;
+  identity: string;
+  fileId: number;
+  path: string;
+  index: number;
+  /** 创建来源: 前台 HTTP 请求 / 后台预取。客户端断开时只杀前台创建的 job。 */
+  origin: HlsJobOrigin;
+  /** 正在等这个 job 的 HTTP 请求数; >0 时不会被抢占/空闲清理杀掉。 */
+  waiters: number;
+  state: HlsJobState;
+  child: ReturnType<typeof spawn> | null;
+  /** 是否占着一个 HLS ffmpeg 并发名额 (只能释放一次)。 */
+  slotHeld: boolean;
+  /** 占名额时的身份, 决定 runningHlsPrefetch 计数。 */
+  startedAs: HlsJobOrigin | null;
+  chunks: Buffer[];
+  bytes: number;
+  overflow: boolean;
+  cancelled: boolean;
+  stderrTail: string;
+  result: Promise<HlsJobResult>;
+  settle: (result: HlsJobResult) => void;
+}
+
+/**
+ * 预取窗口 (纯函数): 当前段之后 startIndex+1 .. min(startIndex+ahead, segmentCount-1)。
+ * 按播放顺序 (由近到远) 返回。
+ */
+export function hlsPrefetchWindow(
+  startIndex: number,
+  segmentCount: number,
+  ahead: number = HLS_PREFETCH_AHEAD,
+): number[] {
+  const count = Number.isFinite(segmentCount) && segmentCount > 0 ? Math.floor(segmentCount) : 0;
+  const start = Number.isFinite(startIndex) && startIndex > 0 ? Math.floor(startIndex) : 0;
+  const span = Number.isFinite(ahead) && ahead > 0 ? Math.floor(ahead) : 0;
+  const out: number[] = [];
+  for (let i = start + 1; i < count && i <= start + span; i += 1) out.push(i);
+  return out;
+}
+
+export interface HlsPrefetchPlanInput {
+  startIndex: number;
+  segmentCount: number;
+  ahead?: number;
+  /** 已经缓存 / 已在生成 / 已排队的段序号, 不重复排队。 */
+  available?: Iterable<number>;
+  /** 是否把 startIndex 本身也算进去 (playlist 预取 0..3 时用)。 */
+  includeStart?: boolean;
+}
+
+/** 预取计划 (纯函数): 窗口里去掉已缓存/在生成/已排队的段, 保持由近到远顺序。 */
+export function planHlsPrefetch(input: HlsPrefetchPlanInput): number[] {
+  const count = Number.isFinite(input.segmentCount) && input.segmentCount > 0 ? Math.floor(input.segmentCount) : 0;
+  const start = Number.isFinite(input.startIndex) && input.startIndex > 0 ? Math.floor(input.startIndex) : 0;
+  const taken = new Set<number>();
+  for (const value of input.available ?? []) {
+    if (Number.isInteger(value) && value >= 0) taken.add(value);
+  }
+  const window: number[] = [];
+  if (input.includeStart && start < count) window.push(start);
+  window.push(...hlsPrefetchWindow(start, count, input.ahead));
+  return window.filter((index) => !taken.has(index));
+}
+
+export interface HlsPickJobKindInput {
+  active: number;
+  maxTotal: number;
+  runningPrefetch: number;
+  maxPrefetch: number;
+  hasForeground: boolean;
+  hasPrefetch: boolean;
+}
+
+/** 下一个该启动的任务类型 (纯函数): 前台优先; 预取只能占剩下的空位且不超预取并发。 */
+export function pickHlsJobKind(input: HlsPickJobKindInput): "foreground" | "prefetch" | null {
+  if (input.active >= input.maxTotal) return null;
+  if (input.hasForeground) return "foreground";
+  if (input.hasPrefetch && input.runningPrefetch < input.maxPrefetch) return "prefetch";
+  return null;
+}
+
+/** 抢占候选 (纯函数): 段序号最大的那个预取任务离播放点最远, 优先牺牲。 */
+export function selectHlsPreemptVictim<T extends { index: number }>(victims: readonly T[]): T | null {
+  let best: T | null = null;
+  for (const victim of victims) {
+    if (!best || victim.index > best.index) best = victim;
+  }
+  return best;
+}
+
+export interface HlsSchedulerSnapshot {
+  active: number;
+  runningPrefetch: number;
+  queuedForeground: number;
+  queuedPrefetch: number;
+  cachedEntries: number;
+  cachedBytes: number;
+  /** 累计 spawn 的 HLS ffmpeg 数 (reset 后归零)。 */
+  spawnedJobs: number;
+  jobs: { key: string; index: number; origin: HlsJobOrigin; waiters: number; state: HlsJobState }[];
+}
+
+/** 调度器快照 (单测用): 正在跑的 ffmpeg 数 / 队列 / 缓存。 */
+export function hlsSchedulerSnapshot(): HlsSchedulerSnapshot {
+  return {
+    active: activeHlsSegments,
+    runningPrefetch: runningHlsPrefetch,
+    queuedForeground: hlsForegroundQueue.length,
+    queuedPrefetch: hlsPrefetchQueue.length,
+    cachedEntries: hlsSegmentCache.size,
+    cachedBytes: hlsSegmentCacheBytes,
+    spawnedJobs: hlsSpawnedJobs,
+    jobs: [...hlsJobs.values()].map((job) => ({
+      key: job.key,
+      index: job.index,
+      origin: job.origin,
+      waiters: job.waiters,
+      state: job.state,
+    })),
+  };
+}
+
+function hlsFileIdentity(fileId: number, size: number, mtimeMs: number): string {
+  return `${fileId}|${size}|${mtimeMs}`;
+}
+
+function killHlsChild(child: ReturnType<typeof spawn>): void {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // 已退出
+  }
+}
+
+function removeHlsJobFromQueues(job: HlsJob): void {
+  const fg = hlsForegroundQueue.indexOf(job);
+  if (fg >= 0) hlsForegroundQueue.splice(fg, 1);
+  const pf = hlsPrefetchQueue.indexOf(job);
+  if (pf >= 0) hlsPrefetchQueue.splice(pf, 1);
+}
+
+function releaseHlsSlot(job: HlsJob): void {
+  if (!job.slotHeld) return;
+  job.slotHeld = false;
+  activeHlsSegments = Math.max(0, activeHlsSegments - 1);
+  if (job.startedAs === "prefetch") runningHlsPrefetch = Math.max(0, runningHlsPrefetch - 1);
+}
+
+function createHlsJob(opts: {
+  identity: string;
+  fileId: number;
+  path: string;
+  size: number;
+  mtimeMs: number;
+  index: number;
+  origin: HlsJobOrigin;
+}): HlsJob {
+  const key = hlsCacheKey(opts.fileId, opts.size, opts.mtimeMs, opts.index);
+  let settle!: (result: HlsJobResult) => void;
+  const result = new Promise<HlsJobResult>((resolve) => {
+    settle = resolve;
+  });
+  const job: HlsJob = {
+    key,
+    identity: opts.identity,
+    fileId: opts.fileId,
+    path: opts.path,
+    index: opts.index,
+    origin: opts.origin,
+    waiters: 0,
+    state: "queued",
+    child: null,
+    slotHeld: false,
+    startedAs: null,
+    chunks: [],
+    bytes: 0,
+    overflow: false,
+    cancelled: false,
+    stderrTail: "",
+    result,
+    settle,
+  };
+  hlsJobs.set(key, job);
+  if (opts.origin === "foreground") hlsForegroundQueue.push(job);
+  else hlsPrefetchQueue.push(job);
+  return job;
+}
+
+function finishHlsJob(job: HlsJob, outcome: HlsJobResult): void {
+  if (job.state === "settled") return;
+  job.state = "settled";
+  removeHlsJobFromQueues(job);
+  if (hlsJobs.get(job.key) === job) hlsJobs.delete(job.key);
+  // 完整跑完的段才写缓存 (半成品/失败/被杀的绝不入库)
+  if (outcome.ok && outcome.body && outcome.body.byteLength > 0) {
+    putCachedHlsSegment(job.key, outcome.body);
+  }
+  job.settle(outcome);
+  scheduleHlsJobs();
+}
+
+function cancelHlsJob(job: HlsJob): void {
+  if (job.state === "settled") return;
+  const wasRunning = job.state === "running";
+  job.cancelled = true;
+  job.state = "settled";
+  removeHlsJobFromQueues(job);
+  if (hlsJobs.get(job.key) === job) hlsJobs.delete(job.key);
+  const child = job.child;
+  job.child = null;
+  if (wasRunning && child) {
+    // 先 SIGKILL; 并发名额等子进程 close 再释放 (不超并发), close 回调里会重新调度
+    killHlsChild(child);
+    job.settle({ ok: false, reason: "cancelled" });
+    return;
+  }
+  if (wasRunning) releaseHlsSlot(job);
+  job.settle({ ok: false, reason: "cancelled" });
+  scheduleHlsJobs();
+}
+
+function startHlsJob(job: HlsJob): void {
+  job.state = "running";
+  job.startedAs = job.origin;
+  const ffmpeg = detectTranscodeTools().ffmpeg;
+  if (!ffmpeg) {
+    finishHlsJob(job, { ok: false, reason: "spawn" });
+    return;
+  }
+  activeHlsSegments += 1;
+  hlsSpawnedJobs += 1;
+  job.slotHeld = true;
+  if (job.startedAs === "prefetch") runningHlsPrefetch += 1;
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(ffmpeg, buildHlsSegmentArgs({ inputPath: job.path, index: job.index }), {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+  } catch {
+    releaseHlsSlot(job);
+    finishHlsJob(job, { ok: false, reason: "spawn" });
+    return;
+  }
+  job.child = child;
+  child.stdout?.on("data", (chunk: Buffer) => {
+    if (job.cancelled) return;
+    if (job.bytes + chunk.byteLength > HLS_SEGMENT_CACHE_MAX_BYTES) {
+      // 超过内存上限就不缓存也不返回 (4s 段不可能到这)
+      job.overflow = true;
+      job.chunks.length = 0;
+      job.bytes = 0;
+      return;
+    }
+    job.chunks.push(chunk);
+    job.bytes += chunk.byteLength;
+  });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    job.stderrTail = (job.stderrTail + chunk.toString("utf8")).slice(-800);
+  });
+  child.on("error", () => {
+    releaseHlsSlot(job);
+    if (job.state === "settled") {
+      scheduleHlsJobs();
+      return;
+    }
+    job.child = null;
+    finishHlsJob(job, { ok: false, reason: "spawn" });
+  });
+  child.on("close", (code) => {
+    releaseHlsSlot(job);
+    if (job.child === child) job.child = null;
+    if (job.state === "settled") {
+      // 被取消的 job 已给 waiter 结果; 这里只回收名额并让队列继续
+      scheduleHlsJobs();
+      return;
+    }
+    if (job.cancelled) {
+      finishHlsJob(job, { ok: false, reason: "cancelled" });
+      return;
+    }
+    if (code === 0 && job.overflow) {
+      finishHlsJob(job, { ok: false, reason: "failed", stderrTail: "segment exceeds memory limit" });
+      return;
+    }
+    if (code === 0 && job.bytes > 0) {
+      finishHlsJob(job, { ok: true, body: Buffer.concat(job.chunks, job.bytes) });
+      return;
+    }
+    if (code === 0) {
+      finishHlsJob(job, { ok: false, reason: "empty", stderrTail: job.stderrTail });
+      return;
+    }
+    finishHlsJob(job, { ok: false, reason: "failed", stderrTail: job.stderrTail });
+  });
+}
+
+function scheduleHlsJobs(): void {
+  if (activeHlsSegments >= MAX_CONCURRENT_HLS_SEGMENTS) {
+    if (hlsForegroundQueue.length > 0) {
+      // 前台请求不排队等预取: 杀掉离播放点最远的预取 ffmpeg 腾名额 (close 时再调度)
+      const victims = [...hlsJobs.values()].filter(
+        (job) => job.state === "running" && job.startedAs === "prefetch" && job.waiters === 0 && !job.cancelled,
+      );
+      const victim = selectHlsPreemptVictim(victims);
+      if (victim) cancelHlsJob(victim);
+    }
+    return;
+  }
+  for (;;) {
+    const kind = pickHlsJobKind({
+      active: activeHlsSegments,
+      maxTotal: MAX_CONCURRENT_HLS_SEGMENTS,
+      runningPrefetch: runningHlsPrefetch,
+      maxPrefetch: HLS_PREFETCH_CONCURRENCY,
+      hasForeground: hlsForegroundQueue.length > 0,
+      hasPrefetch: hlsPrefetchQueue.length > 0,
+    });
+    if (!kind) return;
+    const queue = kind === "foreground" ? hlsForegroundQueue : hlsPrefetchQueue;
+    const job = queue.shift();
+    if (!job) return;
+    if (job.state !== "queued") continue;
+    startHlsJob(job);
+  }
+}
+
+/** 单飞获取一个分片生成 job: 已有排队/在跑的直接复用, 不重复 spawn ffmpeg。 */
+function acquireHlsJob(opts: {
+  identity: string;
+  fileId: number;
+  path: string;
+  size: number;
+  mtimeMs: number;
+  index: number;
+}): HlsJob {
+  const key = hlsCacheKey(opts.fileId, opts.size, opts.mtimeMs, opts.index);
+  const existing = hlsJobs.get(key);
+  if (existing && existing.state !== "settled") {
+    existing.waiters += 1;
+    if (existing.state === "queued") {
+      // 排队中的任务被前台请求要走: 提到前台队列最前 (预取不许挡当前请求)
+      removeHlsJobFromQueues(existing);
+      hlsForegroundQueue.unshift(existing);
+      scheduleHlsJobs();
+    }
+    return existing;
+  }
+  const job = createHlsJob({ ...opts, origin: "foreground" });
+  job.waiters = 1;
+  scheduleHlsJobs();
+  return job;
+}
+
+/** HTTP 请求不再等这个 job: 前台创建的 job 没人等就照旧 SIGKILL; 预取 job 留着继续生成。 */
+function detachHlsWaiter(job: HlsJob): void {
+  if (job.waiters > 0) job.waiters -= 1;
+  if (job.waiters === 0 && job.origin === "foreground" && job.state !== "settled") {
+    cancelHlsJob(job);
+  }
+}
+
+/**
+ * 确保 startIndex 后的预取窗口都已缓存/已排队 (单飞, 幂等)。
+ * 返回本次新排队的段序号 (测试用)。
+ */
+function ensureHlsPrefetch(opts: {
+  identity: string;
+  fileId: number;
+  path: string;
+  size: number;
+  mtimeMs: number;
+  startIndex: number;
+  segmentCount: number;
+  includeStart?: boolean;
+  ahead?: number;
+}): number[] {
+  const available = new Set<number>();
+  const cachePrefix = `${opts.identity}|`;
+  for (const key of hlsSegmentCache.keys()) {
+    if (!key.startsWith(cachePrefix)) continue;
+    const index = Number(key.slice(cachePrefix.length));
+    if (Number.isInteger(index)) available.add(index);
+  }
+  for (const job of hlsJobs.values()) {
+    if (job.identity === opts.identity && job.state !== "settled") available.add(job.index);
+  }
+  const wanted = planHlsPrefetch({
+    startIndex: opts.startIndex,
+    segmentCount: opts.segmentCount,
+    ahead: opts.ahead,
+    available,
+    includeStart: opts.includeStart,
+  });
+  const queued: number[] = [];
+  for (const index of wanted) {
+    const key = hlsCacheKey(opts.fileId, opts.size, opts.mtimeMs, index);
+    if (hlsJobs.has(key)) continue;
+    createHlsJob({
+      identity: opts.identity,
+      fileId: opts.fileId,
+      path: opts.path,
+      size: opts.size,
+      mtimeMs: opts.mtimeMs,
+      index,
+      origin: "prefetch",
+    });
+    queued.push(index);
+  }
+  scheduleHlsJobs();
+  return queued;
+}
+
+/** 拖到新位置后, 取消旧位置留下的纯预取任务 (只取消没人等的预取, 不杀前台等待)。 */
+function pruneStaleHlsPrefetch(identity: string, minIndex: number, maxIndex: number): void {
+  for (const job of [...hlsJobs.values()]) {
+    if (job.identity !== identity) continue;
+    if (job.waiters > 0 || job.origin !== "prefetch") continue;
+    if (job.index < minIndex || job.index > maxIndex) cancelHlsJob(job);
+  }
+}
+
+function touchHlsActivity(identity: string): void {
+  const existing = hlsFileActivity.get(identity);
+  if (existing?.timer) clearTimeout(existing.timer);
+  const record: HlsFileActivity = { identity, lastRequestAt: Date.now(), timer: null };
+  record.timer = setTimeout(() => onHlsIdleTimeout(identity), hlsIdleCleanupMs);
+  (record.timer as { unref?: () => void }).unref?.();
+  hlsFileActivity.delete(identity);
+  hlsFileActivity.set(identity, record);
+  // 切文件后旧文件的预取不该继续占着预取名额/CPU (有人在等的 job 不动)
+  for (const job of [...hlsJobs.values()]) {
+    if (job.identity === identity) continue;
+    if (job.waiters === 0 && job.origin === "prefetch") cancelHlsJob(job);
+  }
+}
+
+/** 空闲超时: 取消该文件所有没人等的排队/在跑预取并 kill 预取 ffmpeg, 清定时器。 */
+function onHlsIdleTimeout(identity: string): void {
+  const record = hlsFileActivity.get(identity);
+  if (!record) return;
+  const idleFor = Date.now() - record.lastRequestAt;
+  if (idleFor < hlsIdleCleanupMs) {
+    record.timer = setTimeout(() => onHlsIdleTimeout(identity), hlsIdleCleanupMs - idleFor);
+    (record.timer as { unref?: () => void }).unref?.();
+    return;
+  }
+  record.timer = null;
+  hlsFileActivity.delete(identity);
+  for (const job of [...hlsJobs.values()]) {
+    if (job.identity === identity && job.waiters === 0) cancelHlsJob(job);
+  }
+  scheduleHlsJobs();
+}
+
+/** 服务关停/测试重置: 杀掉所有 HLS 子进程, 清队列与定时器, 计数归零。 */
+function cancelAllHlsWork(): void {
+  for (const record of hlsFileActivity.values()) {
+    if (record.timer) clearTimeout(record.timer);
+  }
+  hlsFileActivity.clear();
+  for (const job of [...hlsJobs.values()]) {
+    cancelHlsJob(job);
+    // 关停路径不等子进程 close: 名额立即回收 (close 里 releaseHlsSlot 幂等)
+    releaseHlsSlot(job);
+  }
+  hlsJobs.clear();
+  hlsForegroundQueue.length = 0;
+  hlsPrefetchQueue.length = 0;
+  activeHlsSegments = 0;
+  runningHlsPrefetch = 0;
+  hlsSpawnedJobs = 0;
 }
 
 export type LanRoute =
@@ -1762,6 +2321,8 @@ export async function startLanServer(
     const close = (): Promise<void> => {
       if (closed) return Promise.resolve();
       closed = true;
+      // 服务关了就别留孤儿 HLS 预取 ffmpeg / 定时器
+      cancelAllHlsWork();
       return new Promise((resolveClose) => {
         server.close(() => resolveClose());
         (server as Server & { closeAllConnections?: () => void }).closeAllConnections?.();
@@ -1877,14 +2438,8 @@ function streamFfmpegResponse(opts: {
   failureLabel: string;
   failureMessage: string;
   onRelease: () => void;
-  /** 子进程正常结束且已写完响应后回调整段字节 (仅 HLS 分片用来写内存 LRU)。 */
-  onComplete?: (body: Buffer) => void;
 }): void {
   const { req, res, headers } = opts;
-  const capture = opts.onComplete !== undefined;
-  const captured: Buffer[] = [];
-  let capturedBytes = 0;
-  let captureOverflow = false;
   let child: ReturnType<typeof spawn>;
   try {
     child = spawn(opts.ffmpeg, opts.args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
@@ -1933,16 +2488,6 @@ function streamFfmpegResponse(opts: {
       return;
     }
     bytesWritten += chunk.byteLength;
-    if (capture && !captureOverflow) {
-      // 超过内存上限就不缓存, 但仍照常流式发给客户端 (绝不因缓存拖垮内存)
-      if (capturedBytes + chunk.byteLength > HLS_SEGMENT_CACHE_MAX_BYTES) {
-        captureOverflow = true;
-        captured.length = 0;
-      } else {
-        captured.push(chunk);
-        capturedBytes += chunk.byteLength;
-      }
-    }
     if (!headersWritten) {
       headersWritten = true;
       res.socket?.setNoDelay(true);
@@ -1979,13 +2524,6 @@ function streamFfmpegResponse(opts: {
       return;
     }
     if (!res.writableEnded) res.end();
-    if (code === 0 && opts.onComplete && !captureOverflow && capturedBytes > 0) {
-      try {
-        opts.onComplete(Buffer.concat(captured));
-      } catch {
-        // 缓存失败不影响已经写完的响应
-      }
-    }
   });
 }
 
@@ -2170,6 +2708,7 @@ async function handleCopyStreamRequest(
  * HLS 播放列表 (ADR 0016): `GET /hls/:fileId/index.m3u8?token=...`。
  * 段数由 ffprobe 的时长决定 (ceil(duration/4), 至少 1), 每段 4s; 只读不写盘。
  * 拿不到时长/没有 ffprobe/ffmpeg 一律给可读文本状态 (400/503), 不崩。
+ * 响应后立即预取开头几段 (0..3), 让起播尽快建立领先 (不再逐段现转跟不上播放)。
  */
 async function handleHlsPlaylistRequest(
   rt: Runtime,
@@ -2188,12 +2727,16 @@ async function handleHlsPlaylistRequest(
     sendText(res, 404, "not found", head);
     return;
   }
+  let size: number;
+  let mtimeMs: number;
   try {
     const info = await stat(path);
     if (!info.isFile()) {
       sendText(res, 404, "not found", head);
       return;
     }
+    size = info.size;
+    mtimeMs = info.mtimeMs;
   } catch {
     sendText(res, 404, "not found", head);
     return;
@@ -2204,19 +2747,70 @@ async function handleHlsPlaylistRequest(
     sendText(res, 400, "无法读取视频时长，无法转码播放", head);
     return;
   }
-  const playlist = buildHlsPlaylist(token, hlsSegmentCount(duration), duration, HLS_SEGMENT_SEC);
+  const segCount = hlsSegmentCount(duration);
+  const playlist = buildHlsPlaylist(token, segCount, duration, HLS_SEGMENT_SEC);
   const body = Buffer.from(playlist, "utf8");
   res.writeHead(200, {
     ...LAN_HLS_PLAYLIST_HEADERS,
     "Content-Length": String(body.byteLength),
   });
   res.end(head ? undefined : body);
+  if (head || fileId === null) return;
+  // 只探测不播放的 HEAD / 非播放器请求不会来这里; 真拿到 playlist 就认为要开播, 开始预取。
+  const identity = hlsFileIdentity(fileId, size, mtimeMs);
+  touchHlsActivity(identity);
+  ensureHlsPrefetch({
+    identity,
+    fileId,
+    path,
+    size,
+    mtimeMs,
+    startIndex: 0,
+    segmentCount: segCount,
+    includeStart: true,
+    ahead: HLS_PLAYLIST_PREFETCH_SEGMENTS - 1,
+  });
+}
+
+/**
+ * 等一个 HLS 分片 job 的结果, 同时盯客户端断开:
+ * 断开时不再等它 -> 前台创建的 job 照旧 SIGKILL (预取 job 留着继续生成)。
+ */
+function awaitHlsJob(job: HlsJob, req: IncomingMessage, res: ServerResponse): Promise<HlsJobResult> {
+  return new Promise<HlsJobResult>((resolve) => {
+    let done = false;
+    const finish = (outcome: HlsJobResult): void => {
+      if (done) return;
+      done = true;
+      res.off("close", onResClose);
+      res.off("error", onResError);
+      req.off("aborted", onAbort);
+      resolve(outcome);
+    };
+    const onResClose = (): void => {
+      if (!res.writableEnded) detachHlsWaiter(job);
+      finish({ ok: false, reason: "cancelled" });
+    };
+    const onResError = (): void => {
+      detachHlsWaiter(job);
+      finish({ ok: false, reason: "cancelled" });
+    };
+    const onAbort = (): void => {
+      detachHlsWaiter(job);
+      finish({ ok: false, reason: "cancelled" });
+    };
+    res.on("close", onResClose);
+    res.on("error", onResError);
+    req.on("aborted", onAbort);
+    job.result.then((outcome) => finish(outcome));
+  });
 }
 
 /**
  * HLS 分片: `GET /hls/:fileId/seg/:index.ts?token=...`。
- * 按需用 ffmpeg 现转 4s H.264/AAC MPEG-TS, stdout 流式 pipe 给客户端;
- * 客户端断开/请求中止立即 kill 子进程; 完成的段写内存 LRU (同一 fileId|size|mtime|index 命中不再起 ffmpeg)。
+ * 先看内存 LRU (命中立即返回); 没命中就单飞取/建一个生成 job: 同一个 key 多个请求合并,
+ * 完整的 ffmpeg stdout 收集完后才返给客户端并入库 (绝不发半成品)。
+ * 同时在后台预取 N+1..N+A (受 HLS_PREFETCH_CONCURRENCY 限制), 让播放器顺序拉段时后面都是缓存命中。
  * 并发名额与 /transcode 分开计数 (MAX_CONCURRENT_HLS_SEGMENTS), 避免 HLS 播放把普通转码卡死。
  */
 async function handleHlsSegmentRequest(
@@ -2265,11 +2859,19 @@ async function handleHlsSegmentRequest(
     sendText(res, 400, "无法读取视频时长，无法转码播放", head);
     return;
   }
-  if (index >= hlsSegmentCount(duration)) {
+  const segCount = hlsSegmentCount(duration);
+  if (index >= segCount) {
     sendText(res, 404, "not found", head);
     return;
   }
+  const identity = hlsFileIdentity(fileId, size, mtimeMs);
   const key = hlsCacheKey(fileId, size, mtimeMs, index);
+  const prefetch = (): void => {
+    touchHlsActivity(identity);
+    // 拖到新位置后旧位置留下的纯预取取消掉; 当前段之后的窗口补全
+    pruneStaleHlsPrefetch(identity, index, index + HLS_PREFETCH_AHEAD);
+    ensureHlsPrefetch({ identity, fileId, path, size, mtimeMs, startIndex: index, segmentCount: segCount });
+  };
   const cached = getCachedHlsSegment(key);
   if (cached) {
     res.writeHead(200, {
@@ -2277,6 +2879,7 @@ async function handleHlsSegmentRequest(
       "Content-Length": String(cached.byteLength),
     });
     res.end(head ? undefined : cached);
+    if (!head) prefetch();
     return;
   }
   if (head) {
@@ -2284,29 +2887,40 @@ async function handleHlsSegmentRequest(
     res.end();
     return;
   }
-  if (activeHlsSegments >= MAX_CONCURRENT_HLS_SEGMENTS) {
-    sendText(res, 503, "转码任务已满，请稍后重试", head);
+  // 先排好预取窗 (前台请求仍优先启动), 再取/建当前段的前台 job
+  prefetch();
+  const job = acquireHlsJob({ identity, fileId, path, size, mtimeMs, index });
+  const outcome = await awaitHlsJob(job, req, res);
+  if (res.destroyed || res.writableEnded) return;
+  if (outcome.ok && outcome.body) {
+    res.writeHead(200, {
+      ...LAN_HLS_SEGMENT_HEADERS,
+      "Content-Length": String(outcome.body.byteLength),
+    });
+    res.end(outcome.body);
     return;
   }
-  activeHlsSegments++;
-  let released = false;
-  const release = (): void => {
-    if (released) return;
-    released = true;
-    activeHlsSegments = Math.max(0, activeHlsSegments - 1);
-  };
-  const args = buildHlsSegmentArgs({ inputPath: path, index });
-  streamFfmpegResponse({
-    req,
+  if (outcome.reason === "empty") {
+    // 起点落在文件末尾之类: 没有可播内容, 回空 200 让客户端自行收尾
+    res.writeHead(200, LAN_HLS_SEGMENT_HEADERS);
+    res.end();
+    return;
+  }
+  if (outcome.reason === "cancelled") {
+    sendText(res, 503, "分片转码已取消，请重试", head);
+    return;
+  }
+  if (outcome.reason === "spawn") {
+    sendText(res, 503, "无法启动 ffmpeg", head);
+    return;
+  }
+  const tail = lastStderrLine(outcome.stderrTail ?? "");
+  sendText(
     res,
-    ffmpeg: tools.ffmpeg,
-    args,
-    headers: LAN_HLS_SEGMENT_HEADERS,
-    failureLabel: "分片转码失败",
-    failureMessage: "分片转码失败，请重试或改用外部播放器。",
-    onRelease: release,
-    onComplete: (body) => putCachedHlsSegment(key, body),
-  });
+    500,
+    tail ? `分片转码失败: ${tail}` : "分片转码失败，请重试或改用外部播放器。",
+    head,
+  );
 }
 
 async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
