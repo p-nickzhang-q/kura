@@ -225,7 +225,7 @@ fun PlayerStage(
                 .fillMaxSize()
                 .then(if (fullscreen) Modifier.windowInsetsPadding(WindowInsets.safeDrawing) else Modifier),
         ) {
-            // 顶部: 状态胶囊 + 原文件直连
+            // 顶部: 状态胶囊 + 播放源胶囊 (自动转码 / 原文件直连)
             AnimatedVisibility(
                 visible = !controlsHidden,
                 enter = fadeIn(tween(200)),
@@ -253,7 +253,7 @@ fun PlayerStage(
                     ) {
                         LivePill(controller)
                         KuraPill(
-                            text = "原文件直连",
+                            text = controller.qualityLabel,
                             minHeight = 32.dp,
                             background = KuraColors.Glass,
                             border = KuraColors.Line,

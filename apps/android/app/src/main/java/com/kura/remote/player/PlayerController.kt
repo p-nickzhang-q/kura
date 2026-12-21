@@ -19,8 +19,11 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
 import com.kura.remote.AppState
 import com.kura.remote.data.MediaFile
 import com.kura.remote.logic.PlaybackLogic
@@ -42,11 +45,14 @@ data class SeekHudState(
 )
 
 /**
- * 原生播放器控制器: 包装 Media3 ExoPlayer, 直接播放 `<base>/video/<fileId>?token=...`。
+ * 原生播放器控制器: 包装 Media3 ExoPlayer。
  *
- * 关键取舍:
- * - 不做转码/重封装: 原文件 Range 流交给设备硬件解码 (HEVC Main10 / MP4 / MKV 等靠系统解码器),
- *   UA 设为 KuraAndroid; 明文 HTTP 依赖 Manifest 的 usesCleartextTraffic。
+ * 播放源 (ADR 0016):
+ * - `!directPlay && transcode` 的文件走服务端 HLS 按需转码 `/hls/:id/index.m3u8` (H.264 High 4.2 + AAC,
+ *   短 GOP 4s 分段), 由 HlsMediaSource 拉取; 手机上不再赌 HEVC Main10 弱硬解/长 GOP。
+ * - 直连文件 (`directPlay=true`) 与转码不可用的文件仍走 `/video/:id` 原文件 Range 流 (设备解码)。
+ * - ExoPlayer 缓冲调大: min 30s / max 120s / 起播 2s / 重缓冲 4s, 与网页端 MSE 120s 预读接近。
+ * - UA 设为 KuraAndroid; 明文 HTTP 依赖 Manifest 的 usesCleartextTraffic。
  * - 进度语义与网页版/ADR 0014 同口径: 约每 5s、暂停、seek 去抖 400ms、播完、离开/onStop 都保存;
  *   已看 = finished=true 或 >=95%; 从头重播已看文件在 READY 后立刻置 finished=false。
  * - 生命周期: onStop/销毁保存进度并 release ExoPlayer, onStart 在刚被停止释放过时按原位置重建,
@@ -98,6 +104,15 @@ class PlayerController(
         private set
     var hudFading by mutableStateOf(false)
         private set
+    /** 当前播放源是否走服务端 HLS 按需转码 (顶部胶囊显示「自动转码」/「原文件直连」)。 */
+    var activeUsesHls by mutableStateOf(false)
+        private set
+
+    val qualityLabel: String
+        get() = PlaybackLogic.qualityLabel(activeUsesHls)
+
+    private var hlsSourceFactory: HlsMediaSource.Factory? = null
+    private var defaultSourceFactory: DefaultMediaSourceFactory? = null
 
     private var tracking = false
     private var readyForProgress = false
@@ -216,11 +231,21 @@ class PlayerController(
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("KuraAndroid")
             .setConnectTimeoutMs(8000)
-            .setReadTimeoutMs(15000)
+            // HLS 分段是按需现转的: 单段可能要等 ffmpeg 1~2s, 读超时给宽一点
+            .setReadTimeoutMs(20000)
             .setAllowCrossProtocolRedirects(true)
         val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory)
+        defaultSourceFactory = mediaSourceFactory
+        // 显式 HlsMediaSource: 不依赖 DefaultMediaSourceFactory 对 .m3u8 的后缀推断
+        hlsSourceFactory = HlsMediaSource.Factory(httpFactory)
+        val loadControl = DefaultLoadControl.Builder()
+            // 与网页端 MSE 120s 预读对齐: min 30s / max 120s / 起播 2s / 重缓冲 4s
+            .setBufferDurationsMs(30_000, 120_000, 2_000, 4_000)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
         val exo = ExoPlayer.Builder(context.applicationContext)
             .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
             .build()
         exo.addListener(playerListener)
         val audioAttributes = AudioAttributes.Builder()
@@ -236,6 +261,8 @@ class PlayerController(
     private fun releasePlayer() {
         val p = player
         player = null
+        hlsSourceFactory = null
+        defaultSourceFactory = null
         if (p != null) {
             try {
                 p.removeListener(playerListener)
@@ -290,8 +317,21 @@ class PlayerController(
         } catch (_: Exception) {
         }
         p.clearMediaItems()
-        val url = authUrl(cfg.baseUrl, cfg.token, "/video/${file.id}")
-        p.setMediaItem(MediaItem.fromUri(url), (start * 1000).toLong())
+        // 非直连文件走服务端 HLS 按需转码 (ADR 0016); 直连/转码不可用仍走原文件。
+        val usesHls = PlaybackLogic.preferHls(file)
+        activeUsesHls = usesHls
+        val url = authUrl(cfg.baseUrl, cfg.token, PlaybackLogic.playbackPath(file))
+        val mediaItem = MediaItem.fromUri(url)
+        val source: MediaSource? = if (usesHls) {
+            hlsSourceFactory?.createMediaSource(mediaItem)
+        } else {
+            defaultSourceFactory?.createMediaSource(mediaItem)
+        }
+        if (source != null) {
+            p.setMediaSource(source, (start * 1000).toLong())
+        } else {
+            p.setMediaItem(mediaItem, (start * 1000).toLong())
+        }
         p.setPlaybackSpeed(rate)
         p.playWhenReady = autoPlay
         p.prepare()
@@ -700,8 +740,18 @@ class PlayerController(
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
             -> "网络连接中断，无法继续播放。请检查 Wi-Fi 后重试。"
 
-            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "无法读取视频流：服务器返回错误（文件可能已移动，或 token 已更换）。"
-            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> "服务器上找不到这个文件（404），可能文件被移动或硬盘未连接。"
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ->
+                if (activeUsesHls) {
+                    "无法读取转码流：服务器返回错误（电脑端可能缺少 ffmpeg，或文件已被移动）。可重试，或复制直链用 VLC / MX 打开。"
+                } else {
+                    "无法读取视频流：服务器返回错误（文件可能已移动，或 token 已更换）。"
+                }
+            PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ->
+                if (activeUsesHls) {
+                    "服务器上找不到转码流或原文件（404），可能文件被移动、硬盘未连接或电脑端缺少 ffmpeg。"
+                } else {
+                    "服务器上找不到这个文件（404），可能文件被移动或硬盘未连接。"
+                }
             PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED -> "系统禁止明文 HTTP 播放，请检查应用网络设置。"
             PlaybackException.ERROR_CODE_DECODING_FAILED,
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,

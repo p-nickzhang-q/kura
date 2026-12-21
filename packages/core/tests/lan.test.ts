@@ -1,11 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  HLS_SEGMENT_SEC,
   LAN_CONTROLS_AUTOHIDE_MS,
   LAN_FILE_CACHE_CONTROL,
   LAN_HUD_FADE_MS,
+  LAN_HLS_PLAYLIST_HEADERS,
+  LAN_HLS_SEGMENT_HEADERS,
   LAN_SCRUB_DRAG_THRESHOLD_PX,
   LAN_SCRUB_SEEK_SPAN_SEC,
   LAN_TAP_TOGGLE_DELAY_MS,
@@ -15,6 +19,8 @@ import {
   authorizeLanRequest,
   buildCopyArgs,
   buildCopyCodecs,
+  buildHlsPlaylist,
+  buildHlsSegmentArgs,
   buildLanEtag,
   buildLanUrls,
   buildTranscodeArgs,
@@ -28,6 +34,7 @@ import {
   degradeBufferAhead,
   planQuotaEviction,
   generateLanToken,
+  hlsSegmentCount,
   ifRangeMatches,
   isNotModified,
   isPathWithinRoot,
@@ -39,6 +46,7 @@ import {
   matchesIfNoneMatch,
   parseFfprobeJson,
   parseFileId,
+  parseHlsSegmentIndex,
   parseHttpDateSeconds,
   parseKeyframePtsCsv,
   parseLanFilters,
@@ -51,8 +59,10 @@ import {
   renderLanPlayerPage,
   resolveRegisteredVideoPath,
   relativeSeekInBuffered,
+  resetLanTranscodeCache,
   siblingProbeBinary,
   startLanServer,
+  transcodeCapabilities,
   TRANSCODE_BUFFER_AHEAD_SEC,
   TRANSCODE_KEEP_BACK_SEC,
   TRANSCODE_MIN_BUFFER_AHEAD_SEC,
@@ -1169,6 +1179,228 @@ describe("按需转码: 新路由的 token 鉴权", () => {
       expect(body.transcode).toBe(body.ffmpeg);
     } finally {
       await info.close();
+    }
+  });
+});
+
+describe("HLS 按需转码 (ADR 0016)", () => {
+  test("buildHlsPlaylist: 段数 / EXTINF / token 编码 / ENDLIST / 最后段短", () => {
+    const token = "ab+c/d= e";
+    const playlist = buildHlsPlaylist(token, 3, 10, 4);
+    const lines = playlist.split("\n");
+    expect(lines[0]).toBe("#EXTM3U");
+    expect(lines).toContain("#EXT-X-VERSION:3");
+    expect(lines).toContain("#EXT-X-TARGETDURATION:4");
+    expect(lines).toContain("#EXT-X-MEDIA-SEQUENCE:0");
+    expect(lines).toContain("#EXT-X-PLAYLIST-TYPE:VOD");
+    expect(playlist.endsWith("#EXT-X-ENDLIST\n")).toBe(true);
+    // 前两段 4.000, 最后一段 10 - 8 = 2.000
+    expect(lines.filter((l) => l.startsWith("#EXTINF:"))).toEqual(["#EXTINF:4.000,", "#EXTINF:4.000,", "#EXTINF:2.000,"]);
+    const encoded = encodeURIComponent(token);
+    expect(encoded).not.toBe(token);
+    const segments = lines.filter((l) => l.startsWith("seg/"));
+    expect(segments).toEqual([
+      `seg/0.ts?token=${encoded}`,
+      `seg/1.ts?token=${encoded}`,
+      `seg/2.ts?token=${encoded}`,
+    ]);
+    // 段数与 ENDLIST 位置: ENDLIST 在最后一个分片之后
+    expect(lines.indexOf("#EXT-X-ENDLIST")).toBeGreaterThan(lines.indexOf(`seg/2.ts?token=${encoded}`));
+
+    // 整段时长刚好是 seg 的倍数: 最后一段也是 4.000
+    const exact = buildHlsPlaylist("t", 2, 8, 4);
+    expect(exact.split("\n").filter((l) => l.startsWith("#EXTINF:"))).toEqual(["#EXTINF:4.000,", "#EXTINF:4.000,"]);
+    // 最后一段过短时钳到 0.1 (HLS 不允许 0 时长)
+    const tiny = buildHlsPlaylist("t", 2, 4.02, 4);
+    expect(tiny.split("\n").filter((l) => l.startsWith("#EXTINF:"))).toEqual(["#EXTINF:4.000,", "#EXTINF:0.100,"]);
+    // 段数至少 1; 非法输入不崩
+    expect(buildHlsPlaylist("t", 0, 3, 4).split("\n").filter((l) => l.startsWith("#EXTINF:"))).toEqual(["#EXTINF:3.000,"]);
+    expect(buildHlsPlaylist("t", Number.NaN, Number.NaN, 4)).toContain("#EXT-X-ENDLIST");
+  });
+
+  test("hlsSegmentCount: ceil(duration/4) 至少 1", () => {
+    expect(hlsSegmentCount(0.5)).toBe(1);
+    expect(hlsSegmentCount(4)).toBe(1);
+    expect(hlsSegmentCount(4.01)).toBe(2);
+    expect(hlsSegmentCount(8)).toBe(2);
+    expect(hlsSegmentCount(10)).toBe(3);
+    expect(hlsSegmentCount(3600)).toBe(900);
+    expect(hlsSegmentCount(null)).toBe(1);
+    expect(hlsSegmentCount(0)).toBe(1);
+    expect(hlsSegmentCount(-5)).toBe(1);
+    expect(hlsSegmentCount(Number.NaN)).toBe(1);
+    expect(HLS_SEGMENT_SEC).toBe(4);
+  });
+
+  test("parseHlsSegmentIndex: 非负整数, 0 合法", () => {
+    expect(parseHlsSegmentIndex(0)).toBe(0);
+    expect(parseHlsSegmentIndex("0")).toBe(0);
+    expect(parseHlsSegmentIndex("5")).toBe(5);
+    expect(parseHlsSegmentIndex(" 12 ")).toBe(12);
+    expect(parseHlsSegmentIndex("-1")).toBeNull();
+    expect(parseHlsSegmentIndex("1.5")).toBeNull();
+    expect(parseHlsSegmentIndex("abc")).toBeNull();
+    expect(parseHlsSegmentIndex("01x")).toBeNull();
+    expect(parseHlsSegmentIndex("")).toBeNull();
+    expect(parseHlsSegmentIndex(null)).toBeNull();
+    expect(parseHlsSegmentIndex("9999999999999999999999")).toBeNull();
+  });
+
+  test("classifyLanRoute: /hls/:id/index.m3u8 与 /hls/:id/seg/:index.ts", () => {
+    expect(classifyLanRoute("/hls/123/index.m3u8")).toEqual({ name: "hls-playlist", id: 123 });
+    expect(classifyLanRoute("/hls/abc/index.m3u8")).toEqual({ name: "hls-playlist", id: null });
+    expect(classifyLanRoute("/hls/0/index.m3u8")).toEqual({ name: "hls-playlist", id: null });
+    expect(classifyLanRoute("/hls/..%2F..%2Fetc/index.m3u8")).toEqual({ name: "hls-playlist", id: null });
+    expect(classifyLanRoute("/hls/123/index.m3u8/extra")).toEqual({ name: "not-found" });
+    expect(classifyLanRoute("/hls/123/other")).toEqual({ name: "not-found" });
+
+    expect(classifyLanRoute("/hls/123/seg/0.ts")).toEqual({ name: "hls-segment", id: 123, index: 0 });
+    expect(classifyLanRoute("/hls/123/seg/5.ts")).toEqual({ name: "hls-segment", id: 123, index: 5 });
+    expect(classifyLanRoute("/hls/abc/seg/5.ts")).toEqual({ name: "hls-segment", id: null, index: 5 });
+    expect(classifyLanRoute("/hls/123/seg/-1.ts")).toEqual({ name: "hls-segment", id: 123, index: null });
+    expect(classifyLanRoute("/hls/123/seg/1.5.ts")).toEqual({ name: "hls-segment", id: 123, index: null });
+    expect(classifyLanRoute("/hls/123/seg/abc.ts")).toEqual({ name: "hls-segment", id: 123, index: null });
+    expect(classifyLanRoute("/hls/123/seg/5.m3u8")).toEqual({ name: "not-found" });
+    expect(classifyLanRoute("/hls/123/seg/5.ts/extra")).toEqual({ name: "not-found" });
+    expect(classifyLanRoute("/hls/123/seg/.ts")).toEqual({ name: "not-found" });
+  });
+
+  test("buildHlsSegmentArgs: 4s 分片, 参数与网页转码对齐, 输出 MPEG-TS", () => {
+    const args = buildHlsSegmentArgs({ inputPath: "/movies/A B/SNOS-503.mp4", index: 2 });
+    expect(args).toContain("/movies/A B/SNOS-503.mp4");
+    const ssIndex = args.indexOf("-ss");
+    const inputIndex = args.indexOf("-i");
+    expect(ssIndex).toBeGreaterThan(-1);
+    expect(inputIndex).toBeGreaterThan(ssIndex);
+    expect(args[ssIndex + 1]).toBe("8.000");
+    expect(args[args.indexOf("-t") + 1]).toBe("4.000");
+    const joined = args.join(" ");
+    expect(joined).toContain("-hide_banner -loglevel error -nostdin");
+    expect(joined).toContain("-map 0:v:0 -map 0:a:0?");
+    expect(joined).toContain("-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -profile:v high -level:v 4.2");
+    expect(joined).toContain("-g 48 -keyint_min 48 -sc_threshold 0");
+    expect(joined).toContain("-c:a aac -b:a 128k -ac 2");
+    // MPEG-TS 不用 fMP4 的 -movflags
+    expect(joined).not.toContain("-movflags");
+    expect(args.slice(-3)).toEqual(["-f", "mpegts", "pipe:1"]);
+    // 第 0 段从 0 开始; 非法 index 当作 0
+    expect(buildHlsSegmentArgs({ inputPath: "a.mkv", index: 0 })[ssIndex + 1]).toBe("0.000");
+    expect(buildHlsSegmentArgs({ inputPath: "a.mkv", index: Number.NaN })[ssIndex + 1]).toBe("0.000");
+  });
+
+  test("HLS 响应头: playlist no-store, 分片 private + video/mp2t", () => {
+    expect(LAN_HLS_PLAYLIST_HEADERS).toEqual({
+      "Content-Type": "application/vnd.apple.mpegurl",
+      "Cache-Control": "no-store",
+    });
+    expect(LAN_HLS_SEGMENT_HEADERS["Content-Type"]).toBe("video/mp2t");
+    expect(LAN_HLS_SEGMENT_HEADERS["Cache-Control"]).toContain("private");
+  });
+
+  test("authorizeLanRequest 覆盖 /hls 路由", () => {
+    const token = generateLanToken();
+    expect(authorizeLanRequest(`/hls/7/index.m3u8?token=${encodeURIComponent(token)}`, token)).toBe(true);
+    expect(authorizeLanRequest(`/hls/7/seg/0.ts?token=${encodeURIComponent(token)}`, token)).toBe(true);
+    expect(authorizeLanRequest("/hls/7/index.m3u8", token)).toBe(false);
+    expect(authorizeLanRequest("/hls/7/seg/0.ts?token=wrong", token)).toBe(false);
+  });
+
+  test("无 token 的 /hls 先返回 404; 非法分片序号 400", async () => {
+    const token = generateLanToken();
+    const rt = { db: { all: () => [], get: () => null } } as never;
+    const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+    try {
+      const base = `http://127.0.0.1:${info.port}`;
+      const auth = `token=${encodeURIComponent(token)}`;
+      expect((await fetch(`${base}/hls/1/index.m3u8`)).status).toBe(404);
+      expect((await fetch(`${base}/hls/1/index.m3u8?token=wrong`)).status).toBe(404);
+      expect((await fetch(`${base}/hls/1/seg/0.ts`)).status).toBe(404);
+      expect((await fetch(`${base}/hls/1/seg/0.ts?token=wrong`)).status).toBe(404);
+      // 非整数/负序号在路由层就是 null, 带合法 token 也直接 400 (不碰 DB/ffmpeg)
+      expect((await fetch(`${base}/hls/1/seg/abc.ts?${auth}`)).status).toBe(400);
+      expect((await fetch(`${base}/hls/1/seg/-1.ts?${auth}`)).status).toBe(400);
+      // 未登记的 fileId 走白名单 404
+      expect((await fetch(`${base}/hls/999999/index.m3u8?${auth}`)).status).toBe(404);
+    } finally {
+      await info.close();
+    }
+  });
+
+  test("集成 (本机有 ffmpeg/ffprobe 时): playlist 段数/越界 404/LRU 命中/HEAD", async () => {
+    const caps = transcodeCapabilities();
+    if (!caps.ffmpeg || !caps.ffprobe) return; // 无 ffmpeg 的环境只跑纯函数单测
+    const root = await mkdtemp(join(tmpdir(), "kura-lan-hls-"));
+    const rt = await openRuntime({ dataDir: join(root, "data") });
+    let info: Awaited<ReturnType<typeof startLanServer>> | null = null;
+    try {
+      const movies = join(root, "movies");
+      const library = createLibrary(rt.db, { name: "片库", root: movies, domain: "av" });
+      const videoPath = join(movies, "HLS-001", "HLS-001.mp4");
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(join(movies, "HLS-001"), { recursive: true });
+      const made = spawnSync(
+        "ffmpeg",
+        [
+          "-hide_banner", "-loglevel", "error", "-y",
+          "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=5",
+          "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "10",
+          videoPath,
+        ],
+        { encoding: "utf8" },
+      );
+      if (made.status !== 0) return; // 环境里 ffmpeg 缺 libx264 等: 不把外部依赖失败算成用例失败
+      rt.db.run("insert into items (number, content_type, title) values (?, 'censored', '片一')", ["HLS-001"]);
+      rt.db.run(
+        "insert into media_files (path, library_id, number, size, mtime_ms) values (?, ?, ?, ?, ?)",
+        [videoPath, library.id, "HLS-001", 1024, 1],
+      );
+      const fileId = rt.db.get<{ id: number }>("select rowid as id from media_files where number = 'HLS-001'")!.id;
+      const token = generateLanToken();
+      info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+      const base = `http://127.0.0.1:${info.port}`;
+      const auth = `token=${encodeURIComponent(token)}`;
+
+      // playlist: 5s 源 → 2 段 (4s + 1s)
+      const playlistRes = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}`);
+      expect(playlistRes.status).toBe(200);
+      expect(playlistRes.headers.get("content-type")).toBe("application/vnd.apple.mpegurl");
+      expect(playlistRes.headers.get("cache-control")).toBe("no-store");
+      const playlist = await playlistRes.text();
+      expect(playlist).toContain("#EXTM3U");
+      expect(playlist).toContain("#EXT-X-TARGETDURATION:4");
+      expect(playlist).toContain("#EXT-X-PLAYLIST-TYPE:VOD");
+      expect(playlist).toContain("#EXT-X-ENDLIST");
+      expect(playlist).toContain(`seg/0.ts?token=${encodeURIComponent(token)}`);
+      expect(playlist).toContain(`seg/1.ts?token=${encodeURIComponent(token)}`);
+      expect(playlist).not.toContain("seg/2.ts");
+      const extinf = playlist.split("\n").filter((l) => l.startsWith("#EXTINF:"));
+      expect(extinf.length).toBe(2);
+      expect(extinf[0]).toBe("#EXTINF:4.000,");
+      expect(parseFloat(extinf[1]!.slice("#EXTINF:".length))).toBeCloseTo(1, 1);
+
+      // 分片 0: video/mp2t, 首字节 0x47 (MPEG-TS sync)
+      const seg0 = await fetch(`${base}/hls/${fileId}/seg/0.ts?${auth}`);
+      expect(seg0.status).toBe(200);
+      expect(seg0.headers.get("content-type")).toBe("video/mp2t");
+      expect(seg0.headers.get("cache-control")).toContain("private");
+      const bytes0 = Buffer.from(await seg0.arrayBuffer());
+      expect(bytes0.byteLength).toBeGreaterThan(1024);
+      expect(bytes0[0]).toBe(0x47);
+      // LRU 命中: 二次请求字节完全一致
+      const seg0Again = await fetch(`${base}/hls/${fileId}/seg/0.ts?${auth}`);
+      expect(seg0Again.status).toBe(200);
+      const bytes0Again = Buffer.from(await seg0Again.arrayBuffer());
+      expect(bytes0Again.equals(bytes0)).toBe(true);
+
+      // 越界序号 404; HEAD playlist 200 且无 body
+      expect((await fetch(`${base}/hls/${fileId}/seg/2.ts?${auth}`)).status).toBe(404);
+      const headPlaylist = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}`, { method: "HEAD" });
+      expect(headPlaylist.status).toBe(200);
+      expect((await headPlaylist.arrayBuffer()).byteLength).toBe(0);
+    } finally {
+      if (info) await info.close();
+      resetLanTranscodeCache();
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

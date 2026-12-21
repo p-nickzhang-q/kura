@@ -475,7 +475,11 @@ private fun FileRow(
     metaBits += Format.formatSize(file.size)
     file.season?.let { metaBits += "S${Format.pad2(it)}" }
     file.episode?.let { metaBits += "E${Format.pad2(it)}" }
-    metaBits += if (file.directPlay) "直连播放" else "非直连编码 · 设备解码"
+    metaBits += when {
+        file.directPlay -> "直连播放"
+        PlaybackLogic.preferHls(file) -> "自动转码 · HLS"
+        else -> "非直连编码 · 设备解码"
+    }
 
     Column(
         modifier = Modifier
@@ -527,7 +531,11 @@ private fun FileRow(
                 if (!file.directPlay) {
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "App 直接播放原文件，不做转码；设备不支持该编码时请复制直链用 VLC / MX。",
+                        text = if (PlaybackLogic.preferHls(file)) {
+                            "由电脑端自动转码为 H.264/AAC 分段播放（HLS）；电脑端缺少 ffmpeg 时可复制直链用 VLC / MX。"
+                        } else {
+                            "电脑端未启用转码，App 仍尝试直接播放原文件；设备不支持该编码时请复制直链用 VLC / MX。"
+                        },
                         color = KuraColors.Warm,
                         fontSize = 12.sp,
                         lineHeight = 17.sp,

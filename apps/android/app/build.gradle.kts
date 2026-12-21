@@ -53,8 +53,8 @@ android {
         applicationId = "com.kura.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 674
-        versionName = "0.6.74"
+        versionCode = 675
+        versionName = "0.6.75"
     }
 
     signingConfigs {
@@ -124,8 +124,9 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // 原生硬件解码播放: 直接消费 /video/:id 的 Range 流, 不走网页转码/重封装。
+    // 原生播放器: 直连文件走 /video/:id 的 Range 流, 非直连文件走服务端 HLS 按需转码 (ADR 0016)。
     implementation("androidx.media3:media3-exoplayer:1.4.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
     implementation("androidx.media3:media3-ui:1.4.1")
 
     // 封面加载 (/image?key=...&kind=cover&token=...), Coil 自带占位/失败回退空间。

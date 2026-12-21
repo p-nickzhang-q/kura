@@ -448,13 +448,32 @@ const KEYFRAME_SCAN_TIMEOUT_MS = 15000;
 const KEYFRAME_OUTPUT_MAX_BYTES = 8 * 1024 * 1024;
 /** 同时活着的转码/重封装会话上限: 每个 x264 veryfast 吃 1~2 核, 桌面机留点余量。 */
 export const MAX_CONCURRENT_TRANSCODES = 3;
+/** HLS 分片转码单独计数: 播放器可能并发拉几段, 不能把 /transcode 的名额占满卡死其它会话。 */
+export const MAX_CONCURRENT_HLS_SEGMENTS = 4;
 /** 客户端侧建议的预读上限 (秒), 也用于服务端参数之外的可读文档。 */
 export const TRANSCODE_MAX_BUFFER_SEC = 30;
+
+/** HLS 分片长度 (秒): 4s 一段, 按需现转现取 (ADR 0016)。 */
+export const HLS_SEGMENT_SEC = 4;
+/** HLS 分片内存 LRU: 最多 24 段 (约 96s 内容) 且不超过 64MB, 不落盘、不缓存整部片。 */
+export const HLS_SEGMENT_CACHE_MAX_ENTRIES = 24;
+export const HLS_SEGMENT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 
 export const LAN_TRANSCODE_HEADERS: Record<string, string> = {
   "Content-Type": "video/mp4",
   "Cache-Control": "no-store",
   "Accept-Ranges": "none",
+};
+
+export const LAN_HLS_PLAYLIST_HEADERS: Record<string, string> = {
+  "Content-Type": "application/vnd.apple.mpegurl",
+  "Cache-Control": "no-store",
+};
+
+// token 在 URL query 里, 所以分片只允许私有缓存 (手机浏览器/ExoPlayer 自己缓存), 不允许共享代理缓存。
+export const LAN_HLS_SEGMENT_HEADERS: Record<string, string> = {
+  "Content-Type": "video/mp2t",
+  "Cache-Control": "private, max-age=3600",
 };
 
 export interface LanTranscodeCapabilities {
@@ -487,6 +506,9 @@ let cachedTranscodeTools: TranscodeTools | null = null;
 const probeCache = new Map<string, MediaProbeInfo | null>();
 const keyframeCache = new Map<string, number[] | null>();
 let activeTranscodes = 0;
+let activeHlsSegments = 0;
+const hlsSegmentCache = new Map<string, Buffer>();
+let hlsSegmentCacheBytes = 0;
 
 /** ffmpeg 同目录下的 ffprobe (Windows 上是 ffmpeg.exe → ffprobe.exe)。 */
 export function siblingProbeBinary(ffmpegPath: string): string {
@@ -541,11 +563,13 @@ function detectTranscodeTools(): TranscodeTools {
   return cachedTranscodeTools;
 }
 
-/** 清掉二进制探测与 ffprobe 结果缓存 (测试/手动验证用)。 */
+/** 清掉二进制探测、ffprobe 结果与 HLS 分片缓存 (测试/手动验证用)。 */
 export function resetLanTranscodeCache(): void {
   cachedTranscodeTools = null;
   probeCache.clear();
   keyframeCache.clear();
+  hlsSegmentCache.clear();
+  hlsSegmentCacheBytes = 0;
 }
 
 /** 只告诉调用方 ffmpeg/ffprobe 在不在, 不泄露具体路径。 */
@@ -1125,6 +1149,156 @@ export function buildCopyArgs(input: CopyStreamArgsInput): string[] {
   ];
 }
 
+/* ---------------- 原生 App HLS 按需转码 (ADR 0016) ---------------- */
+
+/** 解析 HLS 分片序号: 非负整数 (0 合法), 非法返回 null。 */
+export function parseHlsSegmentIndex(value: unknown): number | null {
+  const text = typeof value === "number" ? String(value) : typeof value === "string" ? value.trim() : "";
+  if (!/^\d+$/.test(text)) return null;
+  const index = Number(text);
+  return Number.isSafeInteger(index) && index >= 0 ? index : null;
+}
+
+/** 按总时长算分片数: ceil(duration / segSec), 至少 1 段; 时长非法时当 1 段。 */
+export function hlsSegmentCount(durationSec: number | null | undefined, segSec: number = HLS_SEGMENT_SEC): number {
+  const seg = Number.isFinite(segSec) && segSec > 0 ? segSec : HLS_SEGMENT_SEC;
+  if (typeof durationSec !== "number" || !Number.isFinite(durationSec) || durationSec <= 0) return 1;
+  return Math.max(1, Math.ceil(durationSec / seg));
+}
+
+/**
+ * 构建 VOD HLS 播放列表 (纯函数)。
+ * 前 n-1 段固定 segSec; 最后一段用实际剩余时长 (钳到 [0.1, segSec])。
+ * 分片 URL 是相对路径 `seg/<index>.ts?token=<urlencoded>` —— 播放器按 playlist URL 解析。
+ */
+export function buildHlsPlaylist(
+  token: string,
+  segmentCount: number,
+  durationSec: number,
+  segSec: number = HLS_SEGMENT_SEC,
+): string {
+  const seg = Number.isFinite(segSec) && segSec > 0 ? segSec : HLS_SEGMENT_SEC;
+  const count = Number.isFinite(segmentCount) && segmentCount >= 1 ? Math.floor(segmentCount) : 1;
+  const duration = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : count * seg;
+  const encoded = encodeURIComponent(token);
+  const lines: string[] = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:3",
+    `#EXT-X-TARGETDURATION:${Math.ceil(seg)}`,
+    "#EXT-X-MEDIA-SEQUENCE:0",
+    "#EXT-X-PLAYLIST-TYPE:VOD",
+  ];
+  for (let i = 0; i < count; i += 1) {
+    const isLast = i === count - 1;
+    const remaining = duration - i * seg;
+    const extinf = isLast ? Math.min(seg, Math.max(0.1, remaining)) : seg;
+    lines.push(`#EXTINF:${extinf.toFixed(3)},`);
+    lines.push(`seg/${i}.ts?token=${encoded}`);
+  }
+  lines.push("#EXT-X-ENDLIST");
+  return `${lines.join("\n")}\n`;
+}
+
+export interface HlsSegmentArgsInput {
+  inputPath: string;
+  index: number;
+  segSec?: number;
+}
+
+/**
+ * 构建 HLS 分片转码参数 (数组传参, 不经 shell):
+ * 编码参数与网页 /transcode 对齐 (H.264 High 4.2 + AAC 128k, `-g 48` 短 GOP),
+ * 只是输出容器换成 MPEG-TS 到 pipe:1, 且不写 `-movflags` (那是 fMP4 的)。
+ * `-ss` 在 `-i` 前: 每段独立从 index*segSec 开始、输出时间戳从 ~0 开始;
+ * `-muxdelay 0` 让 TS 不攒缓冲、尽快吐出。
+ */
+export function buildHlsSegmentArgs(input: HlsSegmentArgsInput): string[] {
+  const seg = Number.isFinite(input.segSec) && (input.segSec ?? 0) > 0 ? input.segSec! : HLS_SEGMENT_SEC;
+  const index = Number.isFinite(input.index) && input.index > 0 ? Math.floor(input.index) : 0;
+  const start = index * seg;
+  return [
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-nostdin",
+    "-ss",
+    start.toFixed(3),
+    "-t",
+    seg.toFixed(3),
+    "-i",
+    input.inputPath,
+    "-map",
+    "0:v:0",
+    "-map",
+    "0:a:0?",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-crf",
+    "23",
+    "-pix_fmt",
+    "yuv420p",
+    "-profile:v",
+    "high",
+    "-level:v",
+    "4.2",
+    "-g",
+    "48",
+    "-keyint_min",
+    "48",
+    "-sc_threshold",
+    "0",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "128k",
+    "-ac",
+    "2",
+    "-muxdelay",
+    "0",
+    "-f",
+    "mpegts",
+    "pipe:1",
+  ];
+}
+
+/** 内存 LRU: 同一 fileId|size|mtime|index 重复请求/回拖直接命中, 不再起 ffmpeg。 */
+function hlsCacheKey(fileId: number, size: number, mtimeMs: number, index: number): string {
+  return `${fileId}|${size}|${mtimeMs}|${index}`;
+}
+
+function getCachedHlsSegment(key: string): Buffer | null {
+  const hit = hlsSegmentCache.get(key);
+  if (!hit) return null;
+  // 命中后重新插入到队尾, 维持 LRU 顺序
+  hlsSegmentCache.delete(key);
+  hlsSegmentCache.set(key, hit);
+  return hit;
+}
+
+function putCachedHlsSegment(key: string, body: Buffer): void {
+  if (body.byteLength === 0 || body.byteLength > HLS_SEGMENT_CACHE_MAX_BYTES) return;
+  const existing = hlsSegmentCache.get(key);
+  if (existing) {
+    hlsSegmentCache.delete(key);
+    hlsSegmentCacheBytes -= existing.byteLength;
+  }
+  while (
+    hlsSegmentCache.size > 0 &&
+    (hlsSegmentCache.size >= HLS_SEGMENT_CACHE_MAX_ENTRIES ||
+      hlsSegmentCacheBytes + body.byteLength > HLS_SEGMENT_CACHE_MAX_BYTES)
+  ) {
+    const oldest = hlsSegmentCache.keys().next();
+    if (oldest.done) break;
+    const evicted = hlsSegmentCache.get(oldest.value);
+    hlsSegmentCache.delete(oldest.value);
+    if (evicted) hlsSegmentCacheBytes -= evicted.byteLength;
+  }
+  hlsSegmentCache.set(key, body);
+  hlsSegmentCacheBytes += body.byteLength;
+}
+
 export type LanRoute =
   | { name: "page" }
   | { name: "manifest" }
@@ -1136,6 +1310,8 @@ export type LanRoute =
   | { name: "image" }
   | { name: "video"; id: number | null }
   | { name: "transcode"; id: number | null }
+  | { name: "hls-playlist"; id: number | null }
+  | { name: "hls-segment"; id: number | null; index: number | null }
   | { name: "not-found" };
 
 export function classifyLanRoute(pathname: string): LanRoute {
@@ -1166,6 +1342,29 @@ export function classifyLanRoute(pathname: string): LanRoute {
       return { name: "transcode", id: null };
     }
     return { name: "transcode", id: parseFileId(raw) };
+  }
+  // HLS (ADR 0016): /hls/:fileId/index.m3u8 与 /hls/:fileId/seg/:index.ts
+  const hlsPlaylistMatch = /^\/hls\/([^/]+)\/index\.m3u8$/.exec(pathname);
+  if (hlsPlaylistMatch) {
+    let raw: string;
+    try {
+      raw = decodeURIComponent(hlsPlaylistMatch[1]!);
+    } catch {
+      return { name: "hls-playlist", id: null };
+    }
+    return { name: "hls-playlist", id: parseFileId(raw) };
+  }
+  const hlsSegmentMatch = /^\/hls\/([^/]+)\/seg\/([^/]+)\.ts$/.exec(pathname);
+  if (hlsSegmentMatch) {
+    let rawId: string;
+    let rawIndex: string;
+    try {
+      rawId = decodeURIComponent(hlsSegmentMatch[1]!);
+      rawIndex = decodeURIComponent(hlsSegmentMatch[2]!);
+    } catch {
+      return { name: "hls-segment", id: null, index: null };
+    }
+    return { name: "hls-segment", id: parseFileId(rawId), index: parseHlsSegmentIndex(rawIndex) };
   }
   return { name: "not-found" };
 }
@@ -1678,8 +1877,14 @@ function streamFfmpegResponse(opts: {
   failureLabel: string;
   failureMessage: string;
   onRelease: () => void;
+  /** 子进程正常结束且已写完响应后回调整段字节 (仅 HLS 分片用来写内存 LRU)。 */
+  onComplete?: (body: Buffer) => void;
 }): void {
   const { req, res, headers } = opts;
+  const capture = opts.onComplete !== undefined;
+  const captured: Buffer[] = [];
+  let capturedBytes = 0;
+  let captureOverflow = false;
   let child: ReturnType<typeof spawn>;
   try {
     child = spawn(opts.ffmpeg, opts.args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
@@ -1728,6 +1933,16 @@ function streamFfmpegResponse(opts: {
       return;
     }
     bytesWritten += chunk.byteLength;
+    if (capture && !captureOverflow) {
+      // 超过内存上限就不缓存, 但仍照常流式发给客户端 (绝不因缓存拖垮内存)
+      if (capturedBytes + chunk.byteLength > HLS_SEGMENT_CACHE_MAX_BYTES) {
+        captureOverflow = true;
+        captured.length = 0;
+      } else {
+        captured.push(chunk);
+        capturedBytes += chunk.byteLength;
+      }
+    }
     if (!headersWritten) {
       headersWritten = true;
       res.socket?.setNoDelay(true);
@@ -1764,6 +1979,13 @@ function streamFfmpegResponse(opts: {
       return;
     }
     if (!res.writableEnded) res.end();
+    if (code === 0 && opts.onComplete && !captureOverflow && capturedBytes > 0) {
+      try {
+        opts.onComplete(Buffer.concat(captured));
+      } catch {
+        // 缓存失败不影响已经写完的响应
+      }
+    }
   });
 }
 
@@ -1944,6 +2166,149 @@ async function handleCopyStreamRequest(
   });
 }
 
+/**
+ * HLS 播放列表 (ADR 0016): `GET /hls/:fileId/index.m3u8?token=...`。
+ * 段数由 ffprobe 的时长决定 (ceil(duration/4), 至少 1), 每段 4s; 只读不写盘。
+ * 拿不到时长/没有 ffprobe/ffmpeg 一律给可读文本状态 (400/503), 不崩。
+ */
+async function handleHlsPlaylistRequest(
+  rt: Runtime,
+  token: string,
+  res: ServerResponse,
+  fileId: number | null,
+  head: boolean,
+): Promise<void> {
+  const tools = detectTranscodeTools();
+  if (!tools.ffmpeg || !tools.ffprobe) {
+    sendText(res, 503, "电脑端未找到 ffmpeg/ffprobe，无法转码播放", head);
+    return;
+  }
+  const path = fileId === null ? null : resolveRegisteredVideoPath(rt, fileId);
+  if (!path) {
+    sendText(res, 404, "not found", head);
+    return;
+  }
+  try {
+    const info = await stat(path);
+    if (!info.isFile()) {
+      sendText(res, 404, "not found", head);
+      return;
+    }
+  } catch {
+    sendText(res, 404, "not found", head);
+    return;
+  }
+  const probe = await probeMedia(path);
+  const duration = probe?.durationSec ?? null;
+  if (typeof duration !== "number" || !Number.isFinite(duration) || duration <= 0) {
+    sendText(res, 400, "无法读取视频时长，无法转码播放", head);
+    return;
+  }
+  const playlist = buildHlsPlaylist(token, hlsSegmentCount(duration), duration, HLS_SEGMENT_SEC);
+  const body = Buffer.from(playlist, "utf8");
+  res.writeHead(200, {
+    ...LAN_HLS_PLAYLIST_HEADERS,
+    "Content-Length": String(body.byteLength),
+  });
+  res.end(head ? undefined : body);
+}
+
+/**
+ * HLS 分片: `GET /hls/:fileId/seg/:index.ts?token=...`。
+ * 按需用 ffmpeg 现转 4s H.264/AAC MPEG-TS, stdout 流式 pipe 给客户端;
+ * 客户端断开/请求中止立即 kill 子进程; 完成的段写内存 LRU (同一 fileId|size|mtime|index 命中不再起 ffmpeg)。
+ * 并发名额与 /transcode 分开计数 (MAX_CONCURRENT_HLS_SEGMENTS), 避免 HLS 播放把普通转码卡死。
+ */
+async function handleHlsSegmentRequest(
+  rt: Runtime,
+  req: IncomingMessage,
+  res: ServerResponse,
+  fileId: number | null,
+  index: number | null,
+  head: boolean,
+): Promise<void> {
+  if (fileId === null) {
+    sendText(res, 404, "not found", head);
+    return;
+  }
+  if (index === null) {
+    sendText(res, 400, "bad segment index", head);
+    return;
+  }
+  const tools = detectTranscodeTools();
+  if (!tools.ffmpeg) {
+    sendText(res, 503, "电脑端未找到 ffmpeg，无法转码播放", head);
+    return;
+  }
+  const path = resolveRegisteredVideoPath(rt, fileId);
+  if (!path) {
+    sendText(res, 404, "not found", head);
+    return;
+  }
+  let size: number;
+  let mtimeMs: number;
+  try {
+    const info = await stat(path);
+    if (!info.isFile()) {
+      sendText(res, 404, "not found", head);
+      return;
+    }
+    size = info.size;
+    mtimeMs = info.mtimeMs;
+  } catch {
+    sendText(res, 404, "not found", head);
+    return;
+  }
+  const probe = await probeMedia(path);
+  const duration = probe?.durationSec ?? null;
+  if (typeof duration !== "number" || !Number.isFinite(duration) || duration <= 0) {
+    sendText(res, 400, "无法读取视频时长，无法转码播放", head);
+    return;
+  }
+  if (index >= hlsSegmentCount(duration)) {
+    sendText(res, 404, "not found", head);
+    return;
+  }
+  const key = hlsCacheKey(fileId, size, mtimeMs, index);
+  const cached = getCachedHlsSegment(key);
+  if (cached) {
+    res.writeHead(200, {
+      ...LAN_HLS_SEGMENT_HEADERS,
+      "Content-Length": String(cached.byteLength),
+    });
+    res.end(head ? undefined : cached);
+    return;
+  }
+  if (head) {
+    res.writeHead(200, LAN_HLS_SEGMENT_HEADERS);
+    res.end();
+    return;
+  }
+  if (activeHlsSegments >= MAX_CONCURRENT_HLS_SEGMENTS) {
+    sendText(res, 503, "转码任务已满，请稍后重试", head);
+    return;
+  }
+  activeHlsSegments++;
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    activeHlsSegments = Math.max(0, activeHlsSegments - 1);
+  };
+  const args = buildHlsSegmentArgs({ inputPath: path, index });
+  streamFfmpegResponse({
+    req,
+    res,
+    ffmpeg: tools.ffmpeg,
+    args,
+    headers: LAN_HLS_SEGMENT_HEADERS,
+    failureLabel: "分片转码失败",
+    failureMessage: "分片转码失败，请重试或改用外部播放器。",
+    onRelease: release,
+    onComplete: (body) => putCachedHlsSegment(key, body),
+  });
+}
+
 async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const method = (req.method ?? "GET").toUpperCase();
   const head = method === "HEAD";
@@ -2095,6 +2460,14 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
   }
   if (route.name === "transcode") {
     await handleTranscodeRequest(rt, url, req, res, route.id, head);
+    return;
+  }
+  if (route.name === "hls-playlist") {
+    await handleHlsPlaylistRequest(rt, token, res, route.id, head);
+    return;
+  }
+  if (route.name === "hls-segment") {
+    await handleHlsSegmentRequest(rt, req, res, route.id, route.index, head);
     return;
   }
   sendText(res, 404, "not found", head);

@@ -191,4 +191,46 @@ class PlaybackLogicTest {
         assertEquals("重新播放", PlaybackLogic.mainActionLabel(true, null))
         assertEquals("从头播放", PlaybackLogic.mainActionLabel(false, null))
     }
+
+    @Test
+    fun hlsSourceSelectionMatchesServerSemantics() {
+        // 与服务端 /api/item 字段对齐: !directPlay && transcode 才走 HLS 转码
+        assertTrue(PlaybackLogic.preferHls(directPlay = false, transcode = true))
+        assertFalse(PlaybackLogic.preferHls(directPlay = true, transcode = false))
+        assertFalse(PlaybackLogic.preferHls(directPlay = true, transcode = true))
+        // 非直连但服务端没有 ffmpeg (transcode=false): 仍尝试直连 /video/:id
+        assertFalse(PlaybackLogic.preferHls(directPlay = false, transcode = false))
+
+        assertEquals("/hls/42/index.m3u8", PlaybackLogic.playbackPath(42, directPlay = false, transcode = true))
+        assertEquals("/video/42", PlaybackLogic.playbackPath(42, directPlay = true, transcode = false))
+        assertEquals("/video/42", PlaybackLogic.playbackPath(42, directPlay = false, transcode = false))
+
+        assertEquals("自动转码", PlaybackLogic.qualityLabel(usesHls = true))
+        assertEquals("原文件直连", PlaybackLogic.qualityLabel(usesHls = false))
+    }
+
+    @Test
+    fun hlsFileBuildsPlaylistUrlAndDirectFileKeepsVideoUrl() {
+        val hlsFile = file(7, null).copy(directPlay = false, transcode = true, url = "/hls/7/index.m3u8")
+        assertTrue(PlaybackLogic.preferHls(hlsFile))
+        assertEquals("/hls/7/index.m3u8", PlaybackLogic.playbackPath(hlsFile))
+        assertEquals(
+            "http://192.168.1.2:48620/hls/7/index.m3u8?token=tok_1",
+            authUrl("http://192.168.1.2:48620", "tok_1", PlaybackLogic.playbackPath(hlsFile)),
+        )
+
+        // directPlay=true 仍走原文件 /video/:id
+        val directFile = file(8, null)
+        assertFalse(PlaybackLogic.preferHls(directFile))
+        assertEquals("/video/8", PlaybackLogic.playbackPath(directFile))
+        assertEquals(
+            "http://192.168.1.2:48620/video/8?token=tok_1",
+            authUrl("http://192.168.1.2:48620", "tok_1", PlaybackLogic.playbackPath(directFile)),
+        )
+
+        // 非直连 + transcode=false: 退回直连 /video/:id (保持兼容)
+        val noFfmpeg = file(9, null).copy(directPlay = false, transcode = false)
+        assertFalse(PlaybackLogic.preferHls(noFfmpeg))
+        assertEquals("/video/9", PlaybackLogic.playbackPath(noFfmpeg))
+    }
 }

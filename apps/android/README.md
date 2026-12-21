@@ -1,9 +1,9 @@
-# Kura Android（原生 App，v0.6.74）
+# Kura Android（原生 App，v0.6.75）
 
 面向局域网播放的 Kura 原生安卓客户端：**Kotlin + Jetpack Compose + Media3 ExoPlayer**，
 UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色设计，不是 WebView 套壳。
-只复用现有服务端接口（`/api/items`、`/api/facets`、`/api/item`、`/image`、`/video/:id`、`/playback`），
-不新增/修改服务端或网页代码。
+只复用现有服务端接口（`/api/items`、`/api/facets`、`/api/item`、`/image`、`/video/:id`、`/hls/:id/...`、`/playback`）。
+不新增/修改网页代码；服务端 HLS 按需转码见 ADR 0016。
 
 ## 构建环境
 
@@ -22,7 +22,7 @@ UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色
 ```bash
 cd apps/android
 
-./gradlew testDebugUnitTest   # JVM 单元测试（纯逻辑：URL 解析/筛选 query/格式化/进度阈值/scrub 目标）
+./gradlew testDebugUnitTest   # JVM 单元测试（纯逻辑：URL 解析/筛选 query/格式化/进度阈值/scrub 目标/HLS 源选择）
 ./gradlew assembleDebug       # 产出 app/build/outputs/apk/debug/app-debug.apk（debug 签名, 仅开发自用）
 ./gradlew lintDebug           # Android Lint
 
@@ -61,7 +61,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
   $ANDROID_HOME/build-tools/35.0.0/zipalign -c -v 4 app/build/outputs/apk/release/app-release.apk
   ```
 
-- `versionCode` 随版本递增（当前 `674`，对应 `versionName 0.6.74`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
+- `versionCode` 随版本递增（当前 `675`，对应 `versionName 0.6.75`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
 
 APK 信息：包名 `com.kura.remote`，应用名 `Kura`，`minSdk 26`，`compileSdk/targetSdk 35`，
 启动 Activity `com.kura.remote.MainActivity`，无 ActionBar、深色主题、edge-to-edge，
@@ -106,11 +106,19 @@ Manifest 声明 `INTERNET` 与 `usesCleartextTraffic="true"`（局域网 HTTP）
 ### 详情 / 播放
 
 - 顶部返回按钮 + 编号 crumb；视频区 16:9 全宽（横屏全屏时铺满屏幕）。
-- Media3 ExoPlayer 直接播放 `<base>/video/<fileId>?token=...`，UA `KuraAndroid`，依赖系统硬件解码器
-  （MP4/MKV、HEVC Main10 等设备支持即可），**不做网页端 MSE/转码流**。
+- 播放源按 `/api/item` 的 `files[]` 字段选择（与服务端语义一致，ADR 0016）：
+  - **非直连文件**（`directPlay=false && transcode=true`，如 HEVC Main10 / mkv）走服务端 HLS 按需转码：
+    `<base>/hls/<fileId>/index.m3u8?token=...`（4 秒一段的 H.264 High 4.2 + AAC MPEG-TS，短 GOP `-g 48`），
+    由 Media3 `HlsMediaSource` 播放；手机上不再赌 HEVC Main10 弱硬解/长 GOP。
+  - **直连文件**（`directPlay=true`）与转码不可用的文件（`transcode=false`，如电脑端没装 ffmpeg）
+    仍走 `<base>/video/<fileId>?token=...` 原文件 Range 流，依赖系统硬件解码器。
+  - UA `KuraAndroid`；ExoPlayer 缓冲调大：`DefaultLoadControl` min 30s / max 120s / 起播 2s / 重缓冲 4s
+    （与网页端 MSE 120 秒预读接近）；HTTP 读超时 20s（HLS 分片按需现转）。
 - 自绘控制层（`PlayerView` 关闭原生 controller）：
-  - 顶部胶囊：状态（正在播放 / 已暂停 / 缓冲中）+ 绿点 + 右侧「原文件直连」；缓冲中居中提示；
-    播放出错显示错误原因（文件损坏/解码不支持/HTTP/网络），并提供「重试」「外部打开」（`Intent.ACTION_VIEW` 交给 VLC/MX 等）。
+  - 顶部胶囊：状态（正在播放 / 已暂停 / 缓冲中）+ 绿点 + 右侧播放源胶囊（HLS 显示「自动转码」，
+    直连显示「原文件直连」）；缓冲中居中提示；
+    播放出错显示错误原因（文件损坏/解码不支持/HTTP/网络，HLS 404/503 会提示电脑端可能缺 ffmpeg 或文件被移动），
+    并提供「重试」「外部打开」（`Intent.ACTION_VIEW` 交给 VLC/MX 等，直链始终是原文件 `/video/:id`）。
   - 底部：时间轴（已播主色 + 已缓冲浅色 + knob，点击/拖动定位）、播放/暂停、后退 10 秒、前进 10 秒、
     `当前 / 总时长`（≥1h 为 `h:mm:ss`）、倍速循环 `1×→1.25×→1.5×→2×`、全屏/横屏按钮；按钮与触控目标 44dp+。
   - 手势：单击显示/隐藏控制层（播放中 3 秒自动淡出，暂停/缓冲/错误/操作时保持显示）；
@@ -151,7 +159,7 @@ apps/android/
     │   ├── logic/ServerConfig.kt                     # 地址/token 解析、authUrl
     │   ├── logic/Filters.kt                          # 筛选状态 / query 构建 / 类型可见性
     │   ├── logic/Format.kt                           # 时间/大小/编号/进度文案格式化
-    │   ├── logic/PlaybackLogic.kt                    # 进度阈值/续播聚合/scrub 目标/拖动判定
+    │   ├── logic/PlaybackLogic.kt                    # 进度阈值/续播聚合/scrub 目标/拖动判定/HLS 源选择
     │   ├── state/LibraryState.kt                     # 媒体库分页/筛选/facets/错误状态
     │   ├── state/DetailState.kt                      # 详情数据 + 乐观进度更新 + /playback
     │   ├── player/PlayerController.kt                # ExoPlayer、手势、进度节流、全屏、生命周期
@@ -161,19 +169,28 @@ apps/android/
 
 ## 限制 / 未做范围
 
-- **只直连原文件，不做转码**：能不能播取决于设备系统解码器与容器支持（MP4/MKV 常见编码靠硬解；
-  HEVC Main10 视设备 SoC 支持；RMVB/AVI 等 ExoPlayer 不支持的格式会显示清晰错误并提示复制直链或外部打开）。
-- **无离线下载、无缓存下载**：每次播放都从电脑端 `/video/:id` 流式读取（依赖电脑端 Kura 开着且同一局域网）。
+- **非直连文件靠电脑端 HLS 按需转码，直连文件仍靠设备解码**：
+  - 非直连（HEVC Main10 / mkv 等）由电脑端 ffmpeg 现转 4s H.264/AAC 分段（`/hls/:id/...`），
+    电脑端没装 ffmpeg 时 `/api/item` 的 `transcode=false`，App 退回直连原文件（能不能播看设备解码器）。
+  - 直连文件（H.264 8-bit + AAC/MP3 MP4/M4V）仍走 `/video/:id` 原文件，依赖设备解码器；
+    RMVB/AVI 等 ExoPlayer 不支持的格式会显示清晰错误并提示复制直链或外部打开。
+- **不做网页端 MSE/重封装（`/transcode?mode=copy`）**：App 用 HLS TS 分段（Media3 原生支持），
+  不引入 MSE/`MediaSource` 那套客户端合流；服务端 `/transcode` 继续只服务浏览器（ADR 0013/0015）。
+- **无离线下载、无缓存下载**：每次播放都从电脑端流式读取（依赖电脑端 Kura 开着且同一局域网）；
+  HLS 分片由电脑端内存 LRU 缓存（24 段 / 64MB），App 侧不落盘。
 - **无编辑/删除/刮削/收藏切换/进度清理**：只读列表、详情与播放，进度仅通过 `/playback` 写。
 - **无 iOS、无推送、无多用户/账号、无公网访问**；`http://` 明文只用于局域网地址（`usesCleartextTraffic=true`）。
 - **无画中画/字幕/音轨切换 UI**（网页版的 PiP 属浏览器 API，原生 v1 未做）。
-- 未写服务端/网页端任何改动；web 的转码/重封装（ADR 0013/0015）在 App 内不使用。
+- 未写网页端改动；网页的 MSE 转码/重封装（ADR 0013/0015）在 App 内不使用。
 - 上一页/下一页（剧集连续播放）未做，多文件需在文件列表手动选择。
 
 ## 已知未实机验证项
 
 构建环境无连接设备/模拟器（`adb devices` 为空），以下需真机验证：
 - 实际 ExoPlayer 硬解 HEVC Main10 / MKV / MP4 与 HTTP Range 播放表现；
+- 非直连文件 HLS 播放：`HlsMediaSource` 拉 TS 分段的起播时延、并发拉段行为、拖动/续播 seek；
+- 120 秒 `DefaultLoadControl` 下的内存占用与弱网重缓冲；
+- 电脑端缺 ffmpeg / 文件被移动时 HLS 404/503 的 App 内错误提示与重试；
 - 横屏锁定 + 沉浸式系统栏进出、`onStop`/`onStart` 后按原位置恢复；
 - 真机手势（横拖 HUD、双击、自动隐藏 3s）与触控手感；
 - `POST /playback` 对真实电脑端 Kura 的进度落库与回列表卡片刷新；
