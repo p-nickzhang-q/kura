@@ -30,6 +30,7 @@ import {
   parseFileId,
   parseHttpDateSeconds,
   parseLanFilters,
+  parseLanPlaybackPayload,
   parseRangeHeader,
   planLanFileResponse,
   renderLanPlayerPage,
@@ -153,6 +154,8 @@ describe("路由与路径白名单", () => {
     expect(classifyLanRoute("/api/item")).toEqual({ name: "api-item" });
     expect(classifyLanRoute("/api/facets")).toEqual({ name: "api-facets" });
     expect(classifyLanRoute("/api/capabilities")).toEqual({ name: "api-capabilities" });
+    expect(classifyLanRoute("/playback")).toEqual({ name: "playback" });
+    expect(classifyLanRoute("/playback/extra")).toEqual({ name: "not-found" });
     expect(classifyLanRoute("/image")).toEqual({ name: "image" });
     expect(classifyLanRoute("/video/12")).toEqual({ name: "video", id: 12 });
     expect(classifyLanRoute("/video/abc")).toEqual({ name: "video", id: null });
@@ -308,7 +311,7 @@ describe("手机页筛选参数与只读查询", () => {
       },
       paths: { dataDir: "", dbFile: "", logDir: "" },
       dbInfo: { runtime: "node" },
-      schemaVersion: 19,
+      schemaVersion: 20,
       settings: {},
       close: () => {},
     } as never;
@@ -896,6 +899,161 @@ describe("按需转码: 新路由的 token 鉴权", () => {
       expect(body.transcode).toBe(body.ffmpeg);
     } finally {
       await info.close();
+    }
+  });
+});
+
+describe("局域网播放进度 POST /playback (ADR 0014)", () => {
+  test("parseLanPlaybackPayload: 合法对象与非法输入", () => {
+    expect(parseLanPlaybackPayload({ fileId: 7, positionSec: 8, durationSec: 30 })).toEqual({
+      fileId: 7,
+      positionSec: 8,
+      durationSec: 30,
+    });
+    expect(parseLanPlaybackPayload({ fileId: "7", positionSec: 0, durationSec: 12.5, finished: true })).toEqual({
+      fileId: 7,
+      positionSec: 0,
+      durationSec: 12.5,
+      finished: true,
+    });
+    expect(parseLanPlaybackPayload({ fileId: 7, positionSec: 0, durationSec: 12, finished: false })?.finished).toBe(false);
+
+    expect(parseLanPlaybackPayload(null)).toBeNull();
+    expect(parseLanPlaybackPayload([])).toBeNull();
+    expect(parseLanPlaybackPayload({ fileId: 0, positionSec: 1, durationSec: 2 })).toBeNull();
+    expect(parseLanPlaybackPayload({ fileId: -1, positionSec: 1, durationSec: 2 })).toBeNull();
+    expect(parseLanPlaybackPayload({ fileId: 1.5, positionSec: 1, durationSec: 2 })).toBeNull();
+    expect(parseLanPlaybackPayload({ fileId: "abc", positionSec: 1, durationSec: 2 })).toBeNull();
+    expect(parseLanPlaybackPayload({ fileId: 1, positionSec: "1", durationSec: 2 })).toBeNull();
+    expect(parseLanPlaybackPayload({ fileId: 1, positionSec: Number.NaN, durationSec: 2 })).toBeNull();
+    expect(parseLanPlaybackPayload({ fileId: 1, positionSec: 1, durationSec: 0 })).toBeNull();
+    expect(parseLanPlaybackPayload({ fileId: 1, positionSec: 1, durationSec: Number.POSITIVE_INFINITY })).toBeNull();
+    expect(parseLanPlaybackPayload({ fileId: 1, positionSec: 1, durationSec: 2, finished: "true" })).toBeNull();
+  });
+
+  test("POST 保存进度 / method 规则 / 无 token 404 / 非法 body 与 fileId / 列表详情聚合", async () => {
+    const token = generateLanToken();
+    const root = await mkdtemp(join(tmpdir(), "kura-lan-playback-"));
+    const rt = await openRuntime({ dataDir: join(root, "data") });
+    const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+    try {
+      const library = createLibrary(rt.db, { name: "片库", root: join(root, "movies"), domain: "av" });
+      rt.db.run("insert into items (number, content_type, title) values (?, 'censored', '片一')", ["ABC-001"]);
+      rt.db.run(
+        "insert into media_files (path, library_id, number, size, mtime_ms) values (?, ?, ?, ?, ?)",
+        [join(root, "movies", "ABC-001", "ABC-001.mp4"), library.id, "ABC-001", 1024, 1],
+      );
+      const fileId = rt.db.get<{ id: number }>("select rowid as id from media_files where number = 'ABC-001'")!.id;
+      const base = `http://127.0.0.1:${info.port}`;
+      const auth = `token=${encodeURIComponent(token)}`;
+
+      // 鉴权优先: 无/错 token 一律 404, 连 /playback 存在都看不出
+      expect((await fetch(`${base}/playback`, { method: "POST", body: "{}" })).status).toBe(404);
+      expect((await fetch(`${base}/playback?token=wrong`, { method: "POST", body: "{}" })).status).toBe(404);
+      // /playback 只允许 POST
+      const getPlayback = await fetch(`${base}/playback?${auth}`);
+      expect(getPlayback.status).toBe(405);
+      expect(getPlayback.headers.get("allow")).toBe("POST");
+      const headPlayback = await fetch(`${base}/playback?${auth}`, { method: "HEAD" });
+      expect(headPlayback.status).toBe(405);
+      expect(headPlayback.headers.get("allow")).toBe("POST");
+      // 其它路径 POST 仍 405 Allow GET, HEAD (不引入其它写权限)
+      const postVideo = await fetch(`${base}/video/${fileId}?${auth}`, { method: "POST" });
+      expect(postVideo.status).toBe(405);
+      expect(postVideo.headers.get("allow")).toBe("GET, HEAD");
+      const postApi = await fetch(`${base}/api/items?${auth}`, { method: "POST" });
+      expect(postApi.status).toBe(405);
+
+      // 非法 body / 参数 / 未知 fileId / 超大 body
+      const postBody = (body: string, contentType = "application/json") =>
+        fetch(`${base}/playback?${auth}`, { method: "POST", headers: { "Content-Type": contentType }, body });
+      expect((await postBody("not json")).status).toBe(400);
+      expect((await postBody("{}")).status).toBe(400);
+      expect((await postBody(JSON.stringify({ fileId: "abc", positionSec: 1, durationSec: 30 }))).status).toBe(400);
+      expect((await postBody(JSON.stringify({ fileId, positionSec: 1, durationSec: 0 }))).status).toBe(400);
+      // JSON 里 1e400 解析出来是 Infinity, 必须当非法数字拒绝
+      expect((await postBody(`{"fileId":${fileId},"positionSec":1e400,"durationSec":30}`)).status).toBe(400);
+      expect((await postBody(JSON.stringify({ fileId: 999999, positionSec: 1, durationSec: 30 }))).status).toBe(404);
+      expect((await postBody(JSON.stringify({ fileId, positionSec: 1, durationSec: 30 }), "text/plain")).status).toBe(200);
+      const tooLarge = await postBody(JSON.stringify({ fileId, positionSec: 1, durationSec: 30, pad: "x".repeat(5000) }));
+      expect(tooLarge.status).toBe(413);
+      expect(tooLarge.headers.get("cache-control")).toBe("no-store");
+
+      // 正常保存: 200 JSON ok + progress, 不缓存
+      const save = await postBody(JSON.stringify({ fileId, positionSec: 8, durationSec: 30 }));
+      expect(save.status).toBe(200);
+      expect(save.headers.get("cache-control")).toBe("no-store");
+      const saved = (await save.json()) as {
+        ok: boolean;
+        progress: { fileId: number; positionSec: number; durationSec: number; finished: boolean; updatedAt: number };
+      };
+      expect(saved.ok).toBe(true);
+      expect(saved.progress.fileId).toBe(fileId);
+      expect(saved.progress.positionSec).toBe(8);
+      expect(saved.progress.durationSec).toBe(30);
+      expect(saved.progress.finished).toBe(false);
+      expect(typeof saved.progress.updatedAt).toBe("number");
+
+      // 详情 API: files[].progress + 顶层 watched/resume
+      const detailRes = await fetch(`${base}/api/item?key=ABC-001&${auth}`);
+      expect(detailRes.status).toBe(200);
+      const detail = (await detailRes.json()) as {
+        watched: boolean;
+        resume: { fileId: number; positionSec: number; durationSec: number; updatedAt: number } | null;
+        files: { id: number; progress: { positionSec: number; durationSec: number; finished: boolean; updatedAt: number } | null }[];
+      };
+      expect(detail.watched).toBe(false);
+      expect(detail.resume).toEqual({
+        fileId,
+        positionSec: 8,
+        durationSec: 30,
+        updatedAt: saved.progress.updatedAt,
+      });
+      expect(detail.files[0]!.progress).toEqual({
+        positionSec: 8,
+        durationSec: 30,
+        finished: false,
+        updatedAt: saved.progress.updatedAt,
+      });
+
+      // 列表 API: 每个 summary 也带 watched/resume
+      const listRes = await fetch(`${base}/api/items?limit=10&${auth}`);
+      expect(listRes.status).toBe(200);
+      const list = (await listRes.json()) as {
+        items: { key: string; watched: boolean; resume: { fileId: number; positionSec: number } | null }[];
+      };
+      expect(list.items[0]!.key).toBe("ABC-001");
+      expect(list.items[0]!.watched).toBe(false);
+      expect(list.items[0]!.resume?.fileId).toBe(fileId);
+      expect(list.items[0]!.resume?.positionSec).toBe(8);
+
+      // 位置超过 95% 自动 finished, watched 变 true、resume 变 null
+      const finishRes = await postBody(JSON.stringify({ fileId, positionSec: 29, durationSec: 30 }));
+      expect(finishRes.status).toBe(200);
+      expect(((await finishRes.json()) as { progress: { finished: boolean } }).progress.finished).toBe(true);
+      const watchedDetail = (await (await fetch(`${base}/api/item?key=ABC-001&${auth}`)).json()) as {
+        watched: boolean;
+        resume: unknown;
+        files: { progress: { finished: boolean } | null }[];
+      };
+      expect(watchedDetail.watched).toBe(true);
+      expect(watchedDetail.resume).toBeNull();
+      expect(watchedDetail.files[0]!.progress?.finished).toBe(true);
+
+      // 从头重播: 显式 finished=false 且位置 0 → 已看清除
+      const replayRes = await postBody(JSON.stringify({ fileId, positionSec: 0, durationSec: 30, finished: false }));
+      expect(replayRes.status).toBe(200);
+      expect(((await replayRes.json()) as { progress: { finished: boolean } }).progress.finished).toBe(false);
+      const replayDetail = (await (await fetch(`${base}/api/item?key=ABC-001&${auth}`)).json()) as {
+        watched: boolean;
+        files: { progress: { finished: boolean; positionSec: number } | null }[];
+      };
+      expect(replayDetail.watched).toBe(false);
+      expect(replayDetail.files[0]!.progress?.finished).toBe(false);
+    } finally {
+      await info.close();
+      rt.close();
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

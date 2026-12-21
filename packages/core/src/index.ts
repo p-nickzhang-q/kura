@@ -27,6 +27,27 @@ export {
   startLanServer,
 } from "./lan";
 export type { LanImageKind, LanRoute, LanServerInfo, RangeParseResult } from "./lan";
+export {
+  MAX_PLAYBACK_BODY_BYTES,
+  PLAYBACK_FINISHED_RATIO,
+  PLAYBACK_RESUME_MIN_SEC,
+  PLAYBACK_RESUME_TAIL_SEC,
+  clampPlaybackPosition,
+  getFileProgress,
+  getPlaybackMap,
+  isPlaybackFinished,
+  isResumablePosition,
+  recordPlayback,
+  summarizeItemPlayback,
+  summarizeItemsPlayback,
+} from "./playback";
+export type {
+  ItemPlaybackSummary,
+  PlaybackFileEntry,
+  PlaybackProgress,
+  PlaybackResume,
+  RecordPlaybackInput,
+} from "./playback";
 export { resolveLlm, resolveTmdbEnv, translateEnabled } from "./config";
 export { AUTO_PROXY, DEFAULT_SCRAPE_CONCURRENCY, EMPTY_SETTINGS, MAX_SCRAPE_CONCURRENCY, isDmmConfigured, loadSettings, maskSecret, maskSettings, normalizeCookie, normalizeScrapeConcurrency, proxyCandidates, resetProxyCache, resolveDmmEnv, resolveJavdbCookie, resolveProxy, resolveProxyUrl, saveSettings, settingsPath } from "./config";
 export type { ProbeOptions } from "./config";

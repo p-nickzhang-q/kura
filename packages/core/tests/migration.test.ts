@@ -23,7 +23,7 @@ describe("迁移", () => {
     const { db } = await openDb(dbFile);
     try {
       const version = migrate(db);
-      expect(version).toBe(19);
+      expect(version).toBe(20);
 
       const columns = db.all<{ name: string }>("pragma table_info(libraries)").map((row) => row.name);
       expect(columns).toContain("organize_enabled");
@@ -38,6 +38,28 @@ describe("迁移", () => {
       db.run("insert into libraries (name, root) values ('主库', '/media')");
       const row = db.get<{ organize_enabled: number }>("select organize_enabled from libraries");
       expect(row?.organize_enabled).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("v20 播放进度表: 新库有表与 number 索引, 旧库升级补上且 user_version 递增", async () => {
+    const { db } = await openDb(dbFile);
+    try {
+      migrate(db);
+      const tables = db.all<{ name: string }>("select name from sqlite_master where type = 'table'").map((row) => row.name);
+      expect(tables).toContain("playback_progress");
+      const indexes = db.all<{ name: string }>("pragma index_list(playback_progress)").map((row) => row.name);
+      expect(indexes).toContain("idx_playback_progress_number");
+      expect(db.get<{ user_version: number }>("pragma user_version")?.user_version).toBe(20);
+
+      // 模拟 v19 老库升级: 手工退回版本号再 migrate, 表必须补上且可写
+      db.exec("pragma user_version = 19");
+      expect(migrate(db)).toBe(20);
+      db.run(
+        "insert into playback_progress (file_id, number, position_sec, duration_sec, finished, updated_at) values (1, 'ABC-001', 8, 30, 0, 1000)",
+      );
+      expect(db.get<{ position_sec: number }>("select position_sec from playback_progress where file_id = 1")?.position_sec).toBe(8);
     } finally {
       db.close();
     }
@@ -94,7 +116,7 @@ describe("迁移", () => {
       db.run("insert into libraries (name, root) values ('老库', '/old')");
       db.exec("pragma user_version = 3");
 
-      expect(migrate(db)).toBe(19);
+      expect(migrate(db)).toBe(20);
       const row = db.get<{ name: string; organize_enabled: number }>(
         "select name, organize_enabled from libraries",
       );
@@ -120,8 +142,8 @@ describe("迁移", () => {
     const { db } = await openDb(dbFile);
     try {
       migrate(db);
-      expect(migrate(db)).toBe(19);
-      expect(migrate(db)).toBe(19);
+      expect(migrate(db)).toBe(20);
+      expect(migrate(db)).toBe(20);
     } finally {
       db.close();
     }
@@ -191,7 +213,7 @@ describe("迁移", () => {
       db.run("insert into media_files (path, library_id, number, size, mtime_ms) values ('/old/a.mp4', 1, 'SSIS-915', 1, 1)");
       db.exec("pragma user_version = 8");
 
-      expect(migrate(db)).toBe(19);
+      expect(migrate(db)).toBe(20);
 
       // 域列: 老数据全部落在 av 域
       expect(db.get<{ domain: string }>("select domain from libraries")?.domain).toBe("av");

@@ -247,6 +247,24 @@ const MIGRATIONS: string[] = [
   alter table media_files add column cracked integer;
   create index if not exists media_files_cracked on media_files(number) where cracked = 1;
   `,
+
+  // v20 — 局域网播放进度 (ADR 0014): 只记本机 SQLite, 不写 NFO / 不同步 Emby。
+  //
+  // 按 file_id 主键: 一个视频文件一条进度, 覆盖写 (续播只关心最新位置)。
+  // number 冗余存一份是为了列表按条目聚合时不用先 join media_files 才能过滤,
+  // 也方便文件被重新扫描后仍按条目查; 文件被删时这里是垃圾行 (无外键级联:
+  // media_files 主键是 path, 不是 rowid, 而 rowid 可能复用, 见 ADR 0014)。
+  `
+  create table if not exists playback_progress (
+    file_id      integer primary key,
+    number       text not null,
+    position_sec real not null default 0,
+    duration_sec real not null default 0,
+    finished     integer not null default 0,
+    updated_at   integer not null
+  );
+  create index if not exists idx_playback_progress_number on playback_progress(number);
+  `,
 ];
 
 /**

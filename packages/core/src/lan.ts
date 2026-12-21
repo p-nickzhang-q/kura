@@ -19,6 +19,14 @@ import { listLibraries } from "./db/rows";
 import { CONTENT_TYPES, CONTENT_TYPE_LABEL, DOMAIN_LABEL } from "./domain/types";
 import { countItems, getItem, itemFacets, listItems, type ListItemOptions } from "./tasks/scrape";
 import {
+  MAX_PLAYBACK_BODY_BYTES,
+  getPlaybackMap,
+  recordPlayback,
+  summarizeItemPlayback,
+  summarizeItemsPlayback,
+  type PlaybackFileEntry,
+} from "./playback";
+import {
   cachedPanorama,
   cachedPoster,
   cachedWideThumb,
@@ -31,8 +39,10 @@ import {
  *
  * 边界很窄: 只在电脑上开着 Kura 且用户显式打开开关时运行; 只监听局域网 TCP;
  * 所有请求都要带随机 token; 只做 GET/HEAD; 只读库与已登记文件, 不写库。
- * 唯一的例外是按需转码 (ADR 0013): 浏览器吃不下原编码时, 用系统 ffmpeg 现转 H.264/AAC
+ * 唯一的读例外是按需转码 (ADR 0013): 浏览器吃不下原编码时, 用系统 ffmpeg 现转 H.264/AAC
  * 的 fMP4 流式吐出 —— 不落盘、不缓存整段、不做自适应码率。
+ * 唯一的写例外是播放进度 (ADR 0014): POST /playback 只写本机 SQLite playback_progress,
+ * 不写 NFO / 不同步 Emby; 其它路径仍只接受 GET / HEAD。
  * 这里不打印请求日志 —— URL 的 query 里带 token, 打印出来就是明文泄漏。
  */
 
@@ -790,6 +800,7 @@ export type LanRoute =
   | { name: "api-item" }
   | { name: "api-facets" }
   | { name: "api-capabilities" }
+  | { name: "playback" }
   | { name: "image" }
   | { name: "video"; id: number | null }
   | { name: "transcode"; id: number | null }
@@ -802,6 +813,7 @@ export function classifyLanRoute(pathname: string): LanRoute {
   if (pathname === "/api/item") return { name: "api-item" };
   if (pathname === "/api/facets") return { name: "api-facets" };
   if (pathname === "/api/capabilities") return { name: "api-capabilities" };
+  if (pathname === "/playback") return { name: "playback" };
   if (pathname === "/image") return { name: "image" };
   const videoMatch = /^\/video\/([^/]+)$/.exec(pathname);
   if (videoMatch) {
@@ -922,6 +934,116 @@ export function listLanFacets(rt: Runtime, params: URLSearchParams = new URLSear
   return { ...itemFacets(rt, { limit }), limit };
 }
 
+export interface LanPlaybackPayload {
+  fileId: number;
+  positionSec: number;
+  durationSec: number;
+  finished?: boolean;
+}
+
+/**
+ * 解析 POST /playback 的 JSON 体。非法就返回 null (路由层统一回 400)。
+ * fileId 只接受正整数 (数字或纯数字字符串); position/duration 必须是有限数字,
+ * duration 必须 >0; finished 可省略, 给了必须是布尔。
+ */
+export function parseLanPlaybackPayload(value: unknown): LanPlaybackPayload | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const fileId = parseFileId(record.fileId);
+  if (fileId === null) return null;
+  if (typeof record.positionSec !== "number" || !Number.isFinite(record.positionSec)) return null;
+  if (typeof record.durationSec !== "number" || !Number.isFinite(record.durationSec) || record.durationSec <= 0) {
+    return null;
+  }
+  const payload: LanPlaybackPayload = {
+    fileId,
+    positionSec: record.positionSec,
+    durationSec: record.durationSec,
+  };
+  if (record.finished !== undefined) {
+    if (typeof record.finished !== "boolean") return null;
+    payload.finished = record.finished;
+  }
+  return payload;
+}
+
+/** 读取有长度上限的请求体; 超限后停止收集并让路由回 413。 */
+function readBoundedBody(
+  req: IncomingMessage,
+  limit: number,
+): Promise<{ body: Buffer | null; tooLarge: boolean }> {
+  return new Promise((resolveBody) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let settled = false;
+    const finish = (result: { body: Buffer | null; tooLarge: boolean }): void => {
+      if (settled) return;
+      settled = true;
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+      resolveBody(result);
+    };
+    const onData = (chunk: Buffer): void => {
+      size += chunk.byteLength;
+      if (size > limit) {
+        finish({ body: null, tooLarge: true });
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    };
+    const onEnd = (): void => finish({ body: Buffer.concat(chunks), tooLarge: false });
+    const onError = (): void => finish({ body: null, tooLarge: false });
+    const onAborted = (): void => finish({ body: null, tooLarge: false });
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
+  });
+}
+
+async function handlePlaybackPost(rt: Runtime, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const declared = Number(req.headers["content-length"]);
+  if (Number.isFinite(declared) && declared > MAX_PLAYBACK_BODY_BYTES) {
+    req.resume();
+    sendJson(res, 413, { error: "请求体过大" });
+    return;
+  }
+  const read = await readBoundedBody(req, MAX_PLAYBACK_BODY_BYTES);
+  if (!read.body) {
+    sendJson(res, read.tooLarge ? 413 : 400, { error: read.tooLarge ? "请求体过大" : "无法读取请求体" });
+    return;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(read.body.toString("utf8"));
+  } catch {
+    sendJson(res, 400, { error: "请求体不是合法 JSON" });
+    return;
+  }
+  const payload = parseLanPlaybackPayload(raw);
+  if (!payload) {
+    sendJson(res, 400, { error: "参数不合法" });
+    return;
+  }
+  try {
+    const progress = recordPlayback(rt, payload);
+    sendJson(res, 200, { ok: true, progress });
+  } catch (err) {
+    if (err instanceof AppError && err.exitCode === EXIT.NOT_FOUND) {
+      sendJson(res, 404, { error: err.message });
+      return;
+    }
+    if (err instanceof AppError && err.exitCode === EXIT.USAGE) {
+      sendJson(res, 400, { error: err.message });
+      return;
+    }
+    throw err;
+  }
+}
+
 function summaryOf(item: ReturnType<typeof listItems>[number]) {
   const domain = item.domain ?? "av";
   return {
@@ -942,11 +1064,19 @@ function summaryOf(item: ReturnType<typeof listItems>[number]) {
 
 async function listApi(rt: Runtime, url: URL) {
   const result = listLanItems(rt, url.searchParams);
+  // 一页条目一次聚合 (media_files left join playback_progress), 不逐条查 SQL。
+  const playback = summarizeItemsPlayback(
+    rt,
+    result.items.map((item) => item.number ?? item.key),
+  );
   const rows = await Promise.all(
     result.items.map(async (item) => {
       const hasCover = Boolean(await resolveItemImagePath(rt, item.key, "cover"));
+      const summary = playback.get(item.number ?? item.key) ?? { watched: false, resume: null };
       return {
         ...summaryOf(item),
+        watched: summary.watched,
+        resume: summary.resume,
         cover: hasCover ? `/image?key=${encodeURIComponent(item.key)}&kind=cover` : null,
       };
     }),
@@ -971,12 +1101,17 @@ async function itemApi(rt: Runtime, url: URL) {
   const caps = transcodeCapabilities();
   const fallbackDuration =
     typeof item.duration_min === "number" && item.duration_min > 0 ? item.duration_min * 60 : null;
+  const progressMap = getPlaybackMap(
+    rt,
+    files.map((row) => row.id),
+  );
   const fileRows = await Promise.all(
     files.map(async (row) => {
       // 只探测库根内已登记的文件; 脏行不喂给 ffprobe
       const resolved = resolveRegisteredVideoPath(rt, row.id);
       const probe = resolved ? await probeMedia(resolved) : null;
       const directPlay = classifyDirectPlay(probe, resolved ?? row.path);
+      const progress = progressMap.get(row.id) ?? null;
       return {
         id: row.id,
         name: basename(row.path),
@@ -987,11 +1122,32 @@ async function itemApi(rt: Runtime, url: URL) {
         directPlay,
         transcode: !directPlay && caps.transcode,
         durationSec: probe?.durationSec ?? fallbackDuration,
+        progress: progress
+          ? {
+              positionSec: progress.positionSec,
+              durationSec: progress.durationSec,
+              finished: progress.finished,
+              updatedAt: progress.updatedAt,
+            }
+          : null,
       };
     }),
   );
+  const playbackEntries: PlaybackFileEntry[] = files.map((row) => {
+    const progress = progressMap.get(row.id) ?? null;
+    return {
+      fileId: row.id,
+      positionSec: progress?.positionSec ?? null,
+      durationSec: progress?.durationSec ?? null,
+      finished: progress?.finished ?? false,
+      updatedAt: progress?.updatedAt ?? null,
+    };
+  });
+  const playbackSummary = summarizeItemPlayback(playbackEntries);
   return {
     ...summaryOf(item),
+    watched: playbackSummary.watched,
+    resume: playbackSummary.resume,
     titleOriginal: item.titleOriginal ?? "",
     plot: item.plot ?? "",
     duration_min: item.duration_min ?? null,
@@ -1350,6 +1506,16 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
   // 先鉴权再路由: 没带 token 的请求看不到任何库内容, 连路由是否存在也看不出来。
   if (!authorizeLanRequest(url, token)) {
     sendText(res, 404, "not found", head);
+    return;
+  }
+  // ADR 0014 唯一写入口: 只放行 POST /playback; 其它路径任何非 GET/HEAD 仍 405。
+  if (url.pathname === "/playback") {
+    if (method !== "POST") {
+      res.writeHead(405, { Allow: "POST", "Content-Length": "0" });
+      res.end();
+      return;
+    }
+    await handlePlaybackPost(rt, req, res);
     return;
   }
   if (method !== "GET" && method !== "HEAD") {
@@ -1832,7 +1998,11 @@ svg { display: block; flex: none; }
 .art-f { --art-glow: rgba(79, 176, 198, 0.46); }
 .art-g { --art-glow: rgba(217, 199, 163, 0.4); }
 .art-h { --art-glow: rgba(162, 173, 191, 0.4); }
-.poster-top { position: absolute; inset: 12px 12px auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; z-index: 3; }
+.poster-top { position: absolute; inset: 12px 12px auto; display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; z-index: 3; }
+.poster-pills { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.pill-watched { min-height: 22px; padding: 0 8px; font-size: 11px; background: rgba(88, 211, 155, 0.18); border-color: rgba(88, 211, 155, 0.42); color: var(--ok); }
+.poster-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; z-index: 4; background: rgba(9, 11, 15, 0.55); pointer-events: none; }
+.poster-progress > span { display: block; height: 100%; background: var(--accent); border-radius: 0 2px 2px 0; }
 .poster-year { color: rgba(244, 246, 250, 0.7); font-family: var(--font-display); font-size: 12px; font-weight: 600; }
 .poster-num {
   position: absolute;
@@ -2196,6 +2366,8 @@ svg { display: block; flex: none; }
 .file-info { flex: 1; min-width: 0; }
 .file-name { font-size: 14px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-meta { color: var(--faint); font-size: 12px; margin-top: 2px; }
+.file-progress { color: var(--muted); font-size: 12px; margin-top: 4px; }
+.file-progress.is-watched { color: var(--ok); }
 .file-hint { color: var(--warm); font-size: 12px; margin-top: 4px; line-height: 1.45; }
 .file-hint.is-error { color: var(--danger); }
 .file-actions { display: flex; align-items: center; gap: 8px; }
@@ -2762,13 +2934,55 @@ svg { display: block; flex: none; }
     bannerEl.className = warn ? "banner warn" : "banner";
   }
 
+  function posterProgressNode(resume) {
+    if (!resume) return null;
+    var duration = Number(resume.durationSec);
+    var position = Number(resume.positionSec);
+    if (!isFinite(duration) || duration <= 0 || !isFinite(position)) return null;
+    var pct = Math.min(100, Math.max(0, (position / duration) * 100));
+    var bar = el("span", "poster-progress");
+    bar.setAttribute("aria-hidden", "true");
+    var fill = el("span", "");
+    fill.style.width = pct.toFixed(2) + "%";
+    bar.appendChild(fill);
+    return bar;
+  }
+
+  function updatePosterPlayback(poster, info) {
+    if (!poster) return;
+    var watched = Boolean(info && info.watched === true);
+    var top = poster.querySelector(".poster-top");
+    var pills = poster.querySelector(".poster-pills");
+    if (watched) {
+      if (!top) {
+        top = el("span", "poster-top");
+        poster.insertBefore(top, poster.firstChild);
+      }
+      if (!pills) {
+        pills = el("span", "poster-pills");
+        top.insertBefore(pills, top.firstChild);
+      }
+      if (!pills.querySelector(".pill-watched")) pills.appendChild(el("span", "pill pill-watched", "已看"));
+    } else if (pills) {
+      var badge = pills.querySelector(".pill-watched");
+      if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
+    }
+    var oldBar = poster.querySelector(".poster-progress");
+    if (oldBar && oldBar.parentNode) oldBar.parentNode.removeChild(oldBar);
+    var nextBar = posterProgressNode(info && info.resume ? info.resume : null);
+    if (nextBar) poster.appendChild(nextBar);
+  }
+
   function buildPoster(item) {
     var poster = el("span", "poster " + artClass(item));
     var typeText = itemTypeLabel(item);
     var year = parseDateYear(item.release_date);
-    if (typeText || year) {
+    if (typeText || year || (item && item.watched === true)) {
       var top = el("span", "poster-top");
-      if (typeText) top.appendChild(el("span", "pill", typeText));
+      var pills = el("span", "poster-pills");
+      if (typeText) pills.appendChild(el("span", "pill", typeText));
+      if (item && item.watched === true) pills.appendChild(el("span", "pill pill-watched", "已看"));
+      if (pills.firstChild) top.appendChild(pills);
       if (year) top.appendChild(el("span", "poster-year", year));
       poster.appendChild(top);
     }
@@ -2788,13 +3002,27 @@ svg { display: block; flex: none; }
       });
       poster.appendChild(img);
     }
+    var progressBar = posterProgressNode(item && item.resume ? item.resume : null);
+    if (progressBar) poster.appendChild(progressBar);
     return poster;
+  }
+
+  function updateItemCard(key, info) {
+    if (!cardsEl) return;
+    var cards = cardsEl.querySelectorAll(".card");
+    for (var i = 0; i < cards.length; i++) {
+      if (cards[i].getAttribute("data-item-key") === key) {
+        updatePosterPlayback(cards[i].querySelector(".poster"), info);
+        break;
+      }
+    }
   }
 
   function renderCard(item) {
     var card = document.createElement("button");
     card.type = "button";
     card.className = "card";
+    card.setAttribute("data-item-key", item.key);
     card.appendChild(buildPoster(item));
     var info = el("span", "card-info");
     info.appendChild(el("span", "card-title", posterTitle(item)));
@@ -3349,11 +3577,236 @@ svg { display: block; flex: none; }
     lastSeekAt: 0,
     dragWasPlaying: false,
     mode: "direct",
-    offset: 0
+    offset: 0,
+    pendingStartSec: null,
+    pendingAutoPlay: false
   };
   var transcode = { generation: 0, session: null };
   var stageBgSrc = "";
   var detailSeq = 0;
+
+  // 局域网播放进度 (ADR 0014): 阈值/口径与 core/src/playback.ts 保持一致。
+  var PLAYBACK_FINISHED_RATIO = 0.95;
+  var PLAYBACK_RESUME_MIN_SEC = 5;
+  var PLAYBACK_RESUME_TAIL_SEC = 10;
+  var PLAYBACK_SAVE_INTERVAL_MS = 5000;
+  var PLAYBACK_SAVE_MIN_DELTA_SEC = 2;
+  var PLAYBACK_SEEK_SAVE_DELAY_MS = 400;
+  var detailInfo = { key: "", item: null, files: [], actionSig: "" };
+  var playbackState = {
+    file: null,
+    active: false,
+    ready: false,
+    lastSavedPos: null,
+    lastSavedFinished: null,
+    lastSaveAt: 0,
+    seekTimer: null,
+    resetFinishedOnStart: false
+  };
+
+  function isResumableProgress(progress) {
+    if (!progress || progress.finished === true) return false;
+    var duration = Number(progress.durationSec);
+    var position = Number(progress.positionSec);
+    if (!isFinite(duration) || duration <= 0 || !isFinite(position)) return false;
+    return position >= PLAYBACK_RESUME_MIN_SEC && position < duration - PLAYBACK_RESUME_TAIL_SEC;
+  }
+
+  /** 与 core summarizeItemPlayback 同口径: 全部文件 finished 才算 watched, resume 取最新未看完。 */
+  function computePlaybackSummary(files) {
+    if (!files || files.length === 0) return { watched: false, resume: null };
+    var watched = true;
+    for (var i = 0; i < files.length; i++) {
+      var file = files[i];
+      if (!file || !file.progress || file.progress.finished !== true) { watched = false; break; }
+    }
+    var resume = null;
+    for (var j = 0; j < files.length; j++) {
+      var entry = files[j];
+      var progress = entry && entry.progress;
+      if (!isResumableProgress(progress)) continue;
+      var updated = Number(progress.updatedAt) || 0;
+      var resumeUpdated = resume ? Number(resume.updatedAt) || 0 : -1;
+      if (!resume || updated > resumeUpdated || (updated === resumeUpdated && Number(entry.id) > Number(resume.fileId))) {
+        resume = {
+          fileId: entry.id,
+          positionSec: Number(progress.positionSec),
+          durationSec: Number(progress.durationSec),
+          updatedAt: updated
+        };
+      }
+    }
+    return { watched: watched, resume: resume };
+  }
+
+  function applyProgressLocal(fileId, progress) {
+    if (!progress || !detailInfo.item || !detailInfo.files) return;
+    var matched = null;
+    detailInfo.files.forEach(function (file) {
+      if (Number(file.id) !== Number(fileId)) return;
+      var incomingUpdated = Number(progress.updatedAt) || Date.now();
+      if (file.progress && Number(file.progress.updatedAt) > incomingUpdated) return;
+      file.progress = {
+        positionSec: Number(progress.positionSec),
+        durationSec: Number(progress.durationSec),
+        finished: progress.finished === true,
+        updatedAt: incomingUpdated
+      };
+      matched = file;
+    });
+    if (!matched) return;
+    var summary = computePlaybackSummary(detailInfo.files);
+    detailInfo.item.watched = summary.watched;
+    detailInfo.item.resume = summary.resume;
+    updateDetailPlaybackUi();
+    updateItemCard(detailInfo.key, summary);
+    var detailPoster = detailBody.querySelector(".watch-poster .poster");
+    if (detailPoster) updatePosterPlayback(detailPoster, summary);
+  }
+
+  function buildPlaybackPayload(file, positionSec, durationSec, finished) {
+    if (!file) return null;
+    var duration = Number(durationSec);
+    var position = Number(positionSec);
+    if (!isFinite(duration) || duration <= 0 || !isFinite(position)) return null;
+    position = Math.min(duration, Math.max(0, position));
+    return {
+      fileId: file.id,
+      positionSec: position,
+      durationSec: duration,
+      finished: finished === true
+    };
+  }
+
+  function postPlayback(file, positionSec, durationSec, finished, options) {
+    var payload = buildPlaybackPayload(file, positionSec, durationSec, finished);
+    if (!payload) return;
+    var body = JSON.stringify(payload);
+    // 先乐观更新本地状态 (回列表/清已看徽标立刻生效), 成功后用服务端返回的 updatedAt 校准。
+    applyProgressLocal(payload.fileId, {
+      positionSec: payload.positionSec,
+      durationSec: payload.durationSec,
+      finished: payload.finished,
+      updatedAt: Date.now()
+    });
+    var beacon = options && options.beacon === true;
+    if (beacon && navigator.sendBeacon) {
+      try {
+        var blob = new Blob([body], { type: "application/json" });
+        if (navigator.sendBeacon(authUrl("/playback"), blob)) return;
+      } catch (err) {}
+    }
+    try {
+      // 失败/404/无 token 一律静默忽略: 不能打断播放, 也不刷 console。
+      fetch(authUrl("/playback"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: body,
+        keepalive: true
+      }).then(function (res) {
+        if (!res || !res.ok) return null;
+        return res.json().then(function (data) {
+          if (data && data.ok && data.progress) applyProgressLocal(data.progress.fileId, data.progress);
+        });
+      }).catch(function () {});
+    } catch (err) {}
+  }
+
+  function stopProgressTracking() {
+    if (playbackState.seekTimer) {
+      clearTimeout(playbackState.seekTimer);
+      playbackState.seekTimer = null;
+    }
+    playbackState.file = null;
+    playbackState.active = false;
+    playbackState.ready = false;
+    playbackState.lastSavedPos = null;
+    playbackState.lastSavedFinished = null;
+    playbackState.lastSaveAt = 0;
+    playbackState.resetFinishedOnStart = false;
+  }
+
+  function beginProgressTracking(file, startSec) {
+    stopProgressTracking();
+    playbackState.file = file;
+    playbackState.active = true;
+    playbackState.ready = false;
+    playbackState.lastSaveAt = Date.now();
+    playbackState.resetFinishedOnStart = Boolean(
+      file && file.progress && file.progress.finished === true && !(Number(startSec) > 0)
+    );
+  }
+
+  function currentPlaybackDuration() {
+    var duration = Number(playerState.duration);
+    if (isFinite(duration) && duration > 0) return duration;
+    var file = playbackState.file;
+    var fallback = file ? Number(file.durationSec) : 0;
+    return isFinite(fallback) && fallback > 0 ? fallback : 0;
+  }
+
+  function saveCurrentProgress(options) {
+    var file = playbackState.file;
+    if (!file || !playbackState.active || !playbackState.ready) return false;
+    var duration = currentPlaybackDuration();
+    if (!isFinite(duration) || duration <= 0) return false;
+    var position = absCurrentTime();
+    if (!isFinite(position) || position < 0) position = 0;
+    position = Math.min(duration, position);
+    var force = Boolean(options && options.force);
+    var finished = options && options.finished === true
+      ? true
+      : position >= duration * PLAYBACK_FINISHED_RATIO;
+    if (!force) {
+      var sameFinished = playbackState.lastSavedFinished === finished;
+      var smallDelta = playbackState.lastSavedPos !== null &&
+        Math.abs(position - playbackState.lastSavedPos) < PLAYBACK_SAVE_MIN_DELTA_SEC;
+      if (sameFinished && smallDelta) return false;
+    }
+    playbackState.lastSavedPos = position;
+    playbackState.lastSavedFinished = finished;
+    playbackState.lastSaveAt = Date.now();
+    postPlayback(file, position, duration, finished, { beacon: Boolean(options && options.beacon) });
+    return true;
+  }
+
+  function flushProgress(options) {
+    if (!playbackState.active || !playbackState.file || !playbackState.ready) return false;
+    if (playbackState.seekTimer) {
+      clearTimeout(playbackState.seekTimer);
+      playbackState.seekTimer = null;
+    }
+    var ended = playerState.mode === "transcode" || playerState.mode === "direct" ? player.ended === true : false;
+    return saveCurrentProgress({
+      force: true,
+      finished: ended || (options && options.finished === true),
+      beacon: Boolean(options && options.beacon)
+    });
+  }
+
+  function maybeResetFinishedOnStart() {
+    if (!playbackState.active || !playbackState.resetFinishedOnStart || !playbackState.file) return;
+    if (!playbackState.ready) return;
+    var duration = currentPlaybackDuration();
+    if (!isFinite(duration) || duration <= 0) return;
+    playbackState.resetFinishedOnStart = false;
+    playbackState.lastSavedPos = 0;
+    playbackState.lastSavedFinished = false;
+    playbackState.lastSaveAt = Date.now();
+    // 从头重播已看文件: 立刻把 finished 置回 false, 否则刷新后已看徽标会复活。
+    postPlayback(playbackState.file, 0, duration, false);
+  }
+
+  function scheduleSeekSave() {
+    if (!playbackState.active || !playbackState.ready) return;
+    if (playbackState.seekTimer) clearTimeout(playbackState.seekTimer);
+    playbackState.seekTimer = setTimeout(function () {
+      playbackState.seekTimer = null;
+      if (!playbackState.active || !playbackState.ready) return;
+      if (playerState.dragging) return;
+      saveCurrentProgress({ force: true });
+    }, PLAYBACK_SEEK_SAVE_DELAY_MS);
+  }
 
   function loadCapabilities() {
     if (capabilitiesState.promise) return capabilitiesState.promise;
@@ -3474,6 +3927,7 @@ svg { display: block; flex: none; }
     if (!playerState.dragging) setTimeline(current, duration, computeBuffered());
   }
   function cleanupPlayer() {
+    stopProgressTracking();
     stopTranscode();
     playerState.mode = "direct";
     playerState.offset = 0;
@@ -3482,6 +3936,8 @@ svg { display: block; flex: none; }
     playerState.lastSeekTarget = null;
     playerState.dragWasPlaying = false;
     playerState.duration = 0;
+    playerState.pendingStartSec = null;
+    playerState.pendingAutoPlay = false;
     try { player.pause(); } catch (err) {}
     player.removeAttribute("src");
     try { player.load(); } catch (err) {}
@@ -3498,8 +3954,11 @@ svg { display: block; flex: none; }
   /* ---------- MSE 按需转码播放 ---------- */
   function failSession(session, message) {
     if (!isCurrentSession(session)) return;
+    stopProgressTracking();
     stopTranscode();
     playerState.mode = "direct";
+    playerState.pendingStartSec = null;
+    playerState.pendingAutoPlay = false;
     playerState.offset = 0;
     playerState.hasSrc = false;
     playerState.dragging = false;
@@ -3695,6 +4154,8 @@ svg { display: block; flex: none; }
     playerState.dragWasPlaying = false;
     playerState.offset = start;
     playerState.duration = totalSec;
+    playerState.pendingStartSec = null;
+    playerState.pendingAutoPlay = false;
     setError("");
     try { player.pause(); } catch (err) {}
     player.removeAttribute("src");
@@ -3723,6 +4184,10 @@ svg { display: block; flex: none; }
       resolveAppend: null
     };
     transcode.session = session;
+    if (playbackState.file === file) {
+      playbackState.ready = true;
+      maybeResetFinishedOnStart();
+    }
 
     mediaSource.addEventListener("sourceopen", function () {
       if (!isCurrentSession(session)) return;
@@ -3748,19 +4213,24 @@ svg { display: block; flex: none; }
     updatePlayUi();
   }
 
-  function playFile(file) {
+  function playFile(file, startSec) {
     if (!file) return;
+    var start = isFinite(Number(startSec)) && Number(startSec) > 0 ? Number(startSec) : 0;
+    // 切换文件/重播前先把上一条进度落下去, 避免丢失最后一次位置。
+    flushProgress();
+    stopProgressTracking();
     if (fileNeedsTranscode(file)) {
       if (!capabilitiesState.loaded) {
         // 能力还没探回来: 先拉一次再决定, 不直接报错
         playerState.lastFile = file;
         setBuffering(true);
         loadCapabilities().then(function () {
-          if (playerState.lastFile === file) playFile(file);
+          if (playerState.lastFile === file) playFile(file, start);
         });
         return;
       }
-      startTranscode(file, 0, true);
+      beginProgressTracking(file, start);
+      startTranscode(file, start, true);
       window.scrollTo({ top: 0, behavior: "smooth" });
       return;
     }
@@ -3772,6 +4242,8 @@ svg { display: block; flex: none; }
     playerState.dragging = false;
     playerState.lastSeekTarget = null;
     playerState.duration = 0;
+    playerState.pendingStartSec = start > 0 ? start : null;
+    playerState.pendingAutoPlay = start > 0;
     setQualityLabel();
     setError("");
     try { player.pause(); } catch (err) {}
@@ -3779,15 +4251,20 @@ svg { display: block; flex: none; }
     try { player.load(); } catch (err) {}
     playerBox.classList.add("has-src");
     setBuffering(true);
-    timeCurrent.textContent = "00:00";
+    timeCurrent.textContent = formatTime(start);
     timeTotal.textContent = "/ --:--";
-    setTimeline(0, 0, 0);
+    setTimeline(start, 0, 0);
     player.src = authUrl(file.url);
-    try { player.currentTime = 0; } catch (err) {}
+    if (start <= 0) {
+      try { player.currentTime = 0; } catch (err) {}
+    }
     player.playbackRate = playerState.rate;
     try { player.load(); } catch (err) {}
-    var attempt = player.play();
-    if (attempt && attempt.catch) attempt.catch(function () {});
+    beginProgressTracking(file, start);
+    if (start <= 0) {
+      var attempt = player.play();
+      if (attempt && attempt.catch) attempt.catch(function () {});
+    }
     updatePlayUi();
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -3864,6 +4341,7 @@ svg { display: block; flex: none; }
         }
         syncTimeUi();
         updatePlayUi();
+        scheduleSeekSave();
         return;
       }
       // 目标不在已缓冲区间内 (往回跳到本次转码起点之前 / 往前超出缓冲): 从目标秒重建会话
@@ -3871,10 +4349,12 @@ svg { display: block; flex: none; }
       playerState.lastSeekTarget = null;
       playerState.dragWasPlaying = false;
       startTranscode(playerState.lastFile, clamped, resume);
+      scheduleSeekSave();
       return;
     }
     try { player.currentTime = clamped; } catch (err) {}
     syncTimeUi();
+    scheduleSeekSave();
   }
   function timelineRatio(clientX) {
     var rect = timeline.getBoundingClientRect();
@@ -3976,6 +4456,8 @@ svg { display: block; flex: none; }
     player.addEventListener(name, function () {
       if (name === "playing") updatePlayUi();
       setBuffering(false);
+      if (name === "pause") flushProgress();
+      if (name === "seeked" && !playerState.dragging) scheduleSeekSave();
     });
   });
   player.addEventListener("error", function () {
@@ -3985,14 +4467,41 @@ svg { display: block; flex: none; }
       if (transcode.session) failSession(transcode.session, "转码播放中断，请重试或复制直链用 VLC / MX。");
       return;
     }
+    // 失败源不记录虚构进度: 停掉跟踪/节流, 不把 0 或错误位置写进库。
+    stopProgressTracking();
     setError("无法播放这个文件，可能文件损坏或浏览器不支持该格式。");
     updatePlayUi();
   });
-  player.addEventListener("loadedmetadata", onDuration);
+  function onPlayerLoadedMetadata() {
+    if (playerState.mode === "direct") {
+      playbackState.ready = true;
+      var pending = playerState.pendingStartSec;
+      if (pending !== null) {
+        // loadedmetadata 一次性把 currentTime 设置到续播点 (clamp 到 duration-0.5) 再播放。
+        playerState.pendingStartSec = null;
+        var mediaDuration = isFinite(player.duration) && player.duration > 0 ? player.duration : 0;
+        var target = Math.max(0, Number(pending) || 0);
+        if (mediaDuration > 0) target = Math.min(target, Math.max(0, mediaDuration - 0.5));
+        try { player.currentTime = target; } catch (err) {}
+        if (playerState.pendingAutoPlay) {
+          playerState.pendingAutoPlay = false;
+          var attempt = player.play();
+          if (attempt && attempt.catch) attempt.catch(function () {});
+        }
+      }
+    }
+    onDuration();
+    maybeResetFinishedOnStart();
+  }
+  player.addEventListener("loadedmetadata", onPlayerLoadedMetadata);
   player.addEventListener("durationchange", onDuration);
   player.addEventListener("timeupdate", function () {
     if (playerState.dragging) return;
     syncTimeUi();
+    if (!playbackState.active || !playbackState.ready) return;
+    if (player.paused || player.ended) return;
+    if (Date.now() - playbackState.lastSaveAt < PLAYBACK_SAVE_INTERVAL_MS) return;
+    saveCurrentProgress();
   });
   player.addEventListener("progress", function () {
     if (playerState.dragging) return;
@@ -4004,6 +4513,8 @@ svg { display: block; flex: none; }
   player.addEventListener("playing", updatePlayUi);
   player.addEventListener("ended", function () {
     setBuffering(false);
+    // 播放结束: 记 finished=true (即使当前绝对时间略低于 duration)。
+    flushProgress({ finished: true });
     if (playerState.mode === "transcode") {
       // 转码会话已 endOfStream: 保留会话与已缓冲数据, 让后退/时间轴还能在缓冲内跳回去;
       // 真正释放留给切文件/返回列表 (cleanupPlayer)。
@@ -4018,17 +4529,26 @@ svg { display: block; flex: none; }
       // 转码模式下 video.duration 是相对本次起点的; 已知总时长时不能被它覆盖
       if (playerState.duration > 0) {
         syncTimeUi();
+        maybeResetFinishedOnStart();
         return;
       }
       if (isFinite(d) && d > 0) playerState.duration = playerState.offset + d;
       syncTimeUi();
+      maybeResetFinishedOnStart();
       return;
     }
     playerState.duration = isFinite(d) && d > 0 ? d : 0;
     syncTimeUi();
+    maybeResetFinishedOnStart();
   }
-  // 关页/退后台时主动断掉转码会话, 服务端随之杀掉 ffmpeg
-  window.addEventListener("pagehide", function () { stopTranscode(); });
+  // 关页/退后台时主动断掉转码会话, 服务端随之杀掉 ffmpeg; 顺便用 beacon 落下最后进度。
+  window.addEventListener("pagehide", function () {
+    flushProgress({ beacon: true });
+    stopTranscode();
+  });
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "hidden") flushProgress({ beacon: true });
+  });
 
   if (!document.pictureInPictureEnabled || typeof player.requestPictureInPicture !== "function") {
     pipBtn.hidden = true;
@@ -4117,8 +4637,111 @@ svg { display: block; flex: none; }
     }
   }
 
+  function progressSummaryText(progress) {
+    if (!progress) return "";
+    var duration = Number(progress.durationSec);
+    if (progress.finished === true) {
+      return duration > 0 ? "已看 · 共 " + formatTime(duration) : "已看";
+    }
+    var position = Number(progress.positionSec);
+    if (!isFinite(position) || position < 1) return "";
+    if (!isFinite(duration) || duration <= 0) return "看到 " + formatTime(position);
+    var pct = Math.min(100, Math.max(0, Math.round((position / duration) * 100)));
+    return "看到 " + formatTime(position) + " / " + pct + "% · 共 " + formatTime(duration);
+  }
+
+  function fileRowButtonLabel(file) {
+    var progress = file && file.progress;
+    if (progress && progress.finished === true) return "重新播放";
+    if (isResumableProgress(progress)) return "继续";
+    return "播放";
+  }
+
+  function fileStartSec(file) {
+    var progress = file && file.progress;
+    return isResumableProgress(progress) ? Number(progress.positionSec) : 0;
+  }
+
+  function updateDetailPlaybackUi() {
+    if (!detailInfo.item || !detailInfo.files) return;
+    var rows = detailBody.querySelectorAll(".file-row");
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      var fileId = Number(row.getAttribute("data-file-id"));
+      var file = null;
+      for (var j = 0; j < detailInfo.files.length; j++) {
+        if (Number(detailInfo.files[j].id) === fileId) { file = detailInfo.files[j]; break; }
+      }
+      if (!file) continue;
+      var progressNode = row.querySelector(".file-progress");
+      if (progressNode) {
+        var text = progressSummaryText(file.progress);
+        progressNode.textContent = text;
+        progressNode.hidden = !text;
+        progressNode.className = "file-progress" + (file.progress && file.progress.finished === true ? " is-watched" : "");
+      }
+      var label = row.querySelector(".file-play-btn .btn-label");
+      if (label) label.textContent = fileRowButtonLabel(file);
+    }
+    renderWatchActions();
+  }
+
+  function renderWatchActions() {
+    var item = detailInfo.item;
+    var files = detailInfo.files;
+    var box = document.getElementById("watch-actions");
+    if (!box || !item || !files || files.length === 0) return;
+    var resume = item.resume || null;
+    var resumeFile = null;
+    if (resume) {
+      for (var i = 0; i < files.length; i++) {
+        if (Number(files[i].id) === Number(resume.fileId)) { resumeFile = files[i]; break; }
+      }
+      if (!resumeFile) resume = null;
+    }
+    var watched = item.watched === true;
+    var mode = resume ? "resume" : (watched ? "watched" : "start");
+    var sig = mode + ":" + (resume ? (resume.fileId + "@" + Math.floor(Number(resume.positionSec) || 0)) : files[0].id);
+    if (detailInfo.actionSig === sig) return;
+    detailInfo.actionSig = sig;
+    clear(box);
+    function actionButton(className, label, onClick) {
+      var button = el("button", className);
+      button.type = "button";
+      button.appendChild(svgIcon("play"));
+      button.appendChild(el("span", "btn-label", label));
+      button.addEventListener("click", onClick);
+      return button;
+    }
+    if (resume && resumeFile) {
+      box.appendChild(actionButton("btn btn-primary", "继续播放 " + formatTime(resume.positionSec), function () {
+        playFile(resumeFile, Number(resume.positionSec));
+      }));
+      box.appendChild(actionButton("btn btn-ghost", "从头播放", function () {
+        playFile(resumeFile, 0);
+      }));
+    } else if (watched) {
+      box.appendChild(actionButton("btn btn-primary", "重新播放", function () {
+        playFile(files[0], 0);
+      }));
+    } else {
+      box.appendChild(actionButton("btn btn-primary", "从头播放", function () {
+        playFile(files[0], 0);
+      }));
+    }
+    var copyAllBtn = el("button", "btn btn-ghost");
+    copyAllBtn.type = "button";
+    copyAllBtn.appendChild(svgIcon("link"));
+    copyAllBtn.appendChild(el("span", "btn-label", "复制直链给 VLC / MX"));
+    copyAllBtn.addEventListener("click", function () {
+      copyText(location.origin + authUrl(files[0].url), copyAllBtn);
+    });
+    box.appendChild(copyAllBtn);
+  }
+
   function renderFileRow(file) {
     var row = el("div", "file-row");
+    row.setAttribute("data-file-id", String(file.id));
     var ico = el("span", "file-ico");
     ico.setAttribute("aria-hidden", "true");
     ico.appendChild(svgIcon("film"));
@@ -4135,6 +4758,10 @@ svg { display: block; flex: none; }
     if (needsTranscode) bits.push(capabilitiesState.transcode ? "浏览器转码播放" : "需转码（未找到 ffmpeg）");
     else bits.push("直连播放");
     info.appendChild(el("div", "file-meta", bits.join(" · ")));
+    var progressText = progressSummaryText(file.progress);
+    var progressNode = el("div", "file-progress" + (file.progress && file.progress.finished === true ? " is-watched" : ""), progressText);
+    progressNode.hidden = !progressText;
+    info.appendChild(progressNode);
     if (needsTranscode) {
       if (capabilitiesState.transcode) {
         info.appendChild(el("div", "file-hint", "浏览器不支持原编码，播放时自动转码；VLC / MX 可直接用直链。"));
@@ -4145,11 +4772,11 @@ svg { display: block; flex: none; }
     row.appendChild(info);
 
     var actions = el("div", "file-actions");
-    var playBtn = el("button", "btn btn-primary");
+    var playBtn = el("button", "btn btn-primary file-play-btn");
     playBtn.type = "button";
     playBtn.appendChild(svgIcon("play"));
-    playBtn.appendChild(el("span", "btn-label", "播放"));
-    playBtn.addEventListener("click", function () { playFile(file); });
+    playBtn.appendChild(el("span", "btn-label", fileRowButtonLabel(file)));
+    playBtn.addEventListener("click", function () { playFile(file, fileStartSec(file)); });
     var copyBtn = el("button", "btn btn-ghost");
     copyBtn.type = "button";
     copyBtn.appendChild(svgIcon("link"));
@@ -4188,20 +4815,7 @@ svg { display: block; flex: none; }
 
     if (files.length > 0) {
       var actions = el("div", "watch-actions");
-      var playAllBtn = el("button", "btn btn-primary");
-      playAllBtn.type = "button";
-      playAllBtn.appendChild(svgIcon("play"));
-      playAllBtn.appendChild(el("span", "btn-label", "从头播放"));
-      playAllBtn.addEventListener("click", function () { playFile(files[0]); });
-      var copyAllBtn = el("button", "btn btn-ghost");
-      copyAllBtn.type = "button";
-      copyAllBtn.appendChild(svgIcon("link"));
-      copyAllBtn.appendChild(el("span", "btn-label", "复制直链给 VLC / MX"));
-      copyAllBtn.addEventListener("click", function () {
-        copyText(location.origin + authUrl(files[0].url), copyAllBtn);
-      });
-      actions.appendChild(playAllBtn);
-      actions.appendChild(copyAllBtn);
+      actions.id = "watch-actions";
       main.appendChild(actions);
     }
 
@@ -4245,10 +4859,13 @@ svg { display: block; flex: none; }
 
     detailBody.appendChild(posterWrap);
     detailBody.appendChild(main);
+    renderWatchActions();
   }
 
   function openDetail(key) {
     var seq = ++detailSeq;
+    flushProgress();
+    detailInfo = { key: key, item: null, files: [], actionSig: "" };
     cleanupPlayer();
     playerState.lastFile = null;
     updatePlayUi();
@@ -4268,6 +4885,12 @@ svg { display: block; flex: none; }
         stageTitle.textContent = posterTitle(item);
         setStageBg(item.panorama || item.cover);
         var files = item.files || [];
+        files.forEach(function (file) {
+          if (!file.progress || typeof file.progress !== "object") file.progress = null;
+        });
+        item.watched = item.watched === true;
+        item.resume = item.resume || null;
+        detailInfo = { key: key, item: item, files: files, actionSig: "" };
         playerState.lastFile = files.length > 0 ? files[0] : null;
         updatePlayUi();
         renderDetail(item, files);
@@ -4298,6 +4921,7 @@ svg { display: block; flex: none; }
       window.scrollTo(0, 0);
     } else {
       if (!detailView.hidden) {
+        flushProgress();
         detailSeq++;
         cleanupPlayer();
         playerState.lastFile = null;
