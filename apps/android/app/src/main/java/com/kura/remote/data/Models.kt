@@ -1,0 +1,122 @@
+package com.kura.remote.data
+
+/** 服务器连接配置 (SharedPreferences 私有存储; token 不进日志/崩溃文案)。 */
+data class ServerConfig(
+    val baseUrl: String,
+    val token: String,
+)
+
+/** 单个文件的播放进度, 对应服务端 playback_progress 与 /api/item 的 files[].progress。 */
+data class PlaybackProgress(
+    val positionSec: Double,
+    val durationSec: Double,
+    val finished: Boolean,
+    val updatedAt: Long,
+)
+
+/** 条目级续播点, 对应 /api/items 与 /api/item 的 resume。 */
+data class ResumeInfo(
+    val fileId: Int,
+    val positionSec: Double,
+    val durationSec: Double,
+    val updatedAt: Long,
+)
+
+data class PlaybackSummary(
+    val watched: Boolean,
+    val resume: ResumeInfo?,
+)
+
+data class Facet(
+    val value: String,
+    val count: Int,
+)
+
+data class Facets(
+    val type: List<Facet>,
+    val tags: List<Facet>,
+    val actors: List<Facet>,
+    val studios: List<Facet>,
+    val labels: List<Facet>,
+    val series: List<Facet>,
+    val directors: List<Facet>,
+    val unscraped: Int,
+    val scraped: Int,
+    val exhausted: Int,
+    val favorites: Int,
+    val missingPoster: Int,
+    val cracked: Int,
+)
+
+data class ItemSummary(
+    val key: String,
+    val number: String,
+    val title: String,
+    val contentType: String,
+    val contentTypeLabel: String,
+    val domain: String,
+    val domainLabel: String,
+    val releaseDate: String,
+    val studio: String,
+    val actors: List<String>,
+    val tags: List<String>,
+    val cracked: Boolean,
+    val watched: Boolean,
+    val resume: ResumeInfo?,
+    val cover: String?,
+)
+
+data class ItemsPage(
+    val items: List<ItemSummary>,
+    val total: Int,
+    val limit: Int,
+    val offset: Int,
+)
+
+data class MediaFile(
+    val id: Int,
+    val name: String,
+    val size: Long,
+    val season: Int?,
+    val episode: Int?,
+    val url: String,
+    val directPlay: Boolean,
+    val copyCodecs: String?,
+    val transcode: Boolean,
+    val durationSec: Double?,
+    val progress: PlaybackProgress?,
+)
+
+data class ItemDetail(
+    val key: String,
+    val number: String,
+    val title: String,
+    val titleOriginal: String,
+    val contentType: String,
+    val contentTypeLabel: String,
+    val domain: String,
+    val domainLabel: String,
+    val releaseDate: String,
+    val studio: String,
+    val label: String,
+    val series: String,
+    val directors: List<String>,
+    val actors: List<String>,
+    val tags: List<String>,
+    val cracked: Boolean,
+    val plot: String,
+    val durationMin: Int?,
+    val cover: String?,
+    val panorama: String?,
+    val watched: Boolean,
+    val resume: ResumeInfo?,
+    val files: List<MediaFile>,
+)
+
+/** POST /playback 的请求体, 与 packages/core/src/lan.ts 的 LanPlaybackPayload 同字段。 */
+data class PlaybackPayload(
+    val fileId: Int,
+    val positionSec: Double,
+    val durationSec: Double,
+    val finished: Boolean,
+)

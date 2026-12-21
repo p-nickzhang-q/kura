@@ -1,0 +1,147 @@
+# Kura Android（原生 App，v0.6.74）
+
+面向局域网播放的 Kura 原生安卓客户端：**Kotlin + Jetpack Compose + Media3 ExoPlayer**，
+UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色设计，不是 WebView 套壳。
+只复用现有服务端接口（`/api/items`、`/api/facets`、`/api/item`、`/image`、`/video/:id`、`/playback`），
+不新增/修改服务端或网页代码。
+
+## 构建环境
+
+- JDK 17
+- Android SDK：`platforms/android-35`、`build-tools/35.0.0`
+- Gradle 8.13（仓库内已带 wrapper）
+- 参考环境里 SDK 在 `/home/nickzhang/.local/share/xiaoya-android-sdk`。首次构建前在
+  `apps/android/local.properties` 写（**不要提交**，已在 `.gitignore` 忽略）：
+
+  ```properties
+  sdk.dir=/home/nickzhang/.local/share/xiaoya-android-sdk
+  ```
+
+## 构建 / 测试 / 安装
+
+```bash
+cd apps/android
+
+./gradlew testDebugUnitTest   # JVM 单元测试（纯逻辑：URL 解析/筛选 query/格式化/进度阈值/scrub 目标）
+./gradlew assembleDebug       # 产出 app/build/outputs/apk/debug/app-debug.apk
+./gradlew lintDebug           # Android Lint
+
+# 安装到已连接设备/模拟器（需打开 USB 调试）
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+APK 信息：包名 `com.kura.remote`，应用名 `Kura`，`minSdk 26`，`compileSdk/targetSdk 35`，
+启动 Activity `com.kura.remote.MainActivity`，无 ActionBar、深色主题、edge-to-edge，
+Manifest 声明 `INTERNET` 与 `usesCleartextTraffic="true"`（局域网 HTTP）。
+
+## 首次启动 / 服务器设置
+
+1. 电脑端 Kura 设置里打开「手机播放（局域网）」，复制形如
+   `http://192.168.31.243:48620/?token=xxx` 的完整播放地址。
+2. 手机与电脑连接同一 Wi-Fi，打开 Kura App：首次无配置会直接显示设置页。
+3. 粘贴完整地址点「连接」，或分开填「服务器地址」+ `token`。
+4. 连接时请求 `/api/facets?limit=1` 校验：
+   - 成功：保存到应用私有 SharedPreferences（不写日志、不进系统备份）并进入媒体库；
+   - 失败：区分连接失败 / 超时 / token 错误或地址不对（HTTP 404）/ 非 Kura 响应，并给出可读提示。
+5. 之后可在媒体库顶栏的齿轮按钮重新打开设置修改服务器、查看当前主机与连接状态，或「清空重填」。
+   token 输入框默认掩码，可点「显示」查看；页面/错误提示里不会显示 token。
+
+## 功能
+
+### 媒体库
+
+- 顶栏：蓝色 K 标志 + Kura + 连接状态（局域网已连接 / 连接中 / 连接断开）+ 设置 + 刷新。
+- 搜索框（搜番号 / 标题 / 演员 / 标签，键盘搜索提交 `q`）；「筛选」按钮带已选条件数徽标。
+- 横向快捷 chips：全部 / 收藏 / 破解 / 缺封面 / 类型（有码、无码、FC2、国产、素人、欧美、动漫、UGC（本地）、影视）。
+  计数来自 `/api/facets`，0 条的类型按网页逻辑隐藏（已选中的仍显示以便取消）。
+- 标题行（全部影片 / 收藏 / 破解版 / 缺封面 / 类型 / 状态 / 单标签…）+ 共 N 部；已选条件 chips 可单个移除或清空筛选。
+- 2 列海报网格：封面 `/image?key=...&kind=cover&token=...`（Coil），加载失败/无封面时保留深色渐变 + 序号占位；
+  2:3 圆角 14dp；左上类型胶囊 + 右上年轻；底部渐变 + 编号/标题；破解条目标题上方暖色「破解」胶囊；
+  已看绿色「已看」徽标；有 resume 时海报底部显示细进度条；卡片下方标题 + `年份 · 片商`。
+- 分页每页 24 条：底部「加载更多」按钮，滚到底自动加载；显示「已显示 X / 共 N 部」；
+  加载中骨架屏、空库/空筛选提示、断网可重试错误条。
+- 返回列表保留筛选/搜索/已加载分页/滚动位置；详情里保存进度后本地同步当前卡片（已看/续播条）。
+
+### 筛选抽屉（暗色 ModalBottomSheet）
+
+- 快捷：收藏 / 破解 / 缺封面；状态：全部 / 未刮削 / 已刮削 / 抓取失败；
+  类型：全部 + 有码/无码/FC2/国产/素人/欧美/动漫/UGC（本地）+ 影视（`type=__untyped__`），带计数。
+- 「搜候选」输入框实时过滤片商/厂牌/系列/导演/标签/演员候选。
+- 片商/厂牌/系列/导演单选带条数；标签多选 AND（`tags=a&tags=b`）；演员多选 OR（`actors=x&actors=y`），多选上限 30。
+- 底部固定「清空全部」「完成」；点「完成」应用并重新加载列表，chips 同步。
+
+### 详情 / 播放
+
+- 顶部返回按钮 + 编号 crumb；视频区 16:9 全宽（横屏全屏时铺满屏幕）。
+- Media3 ExoPlayer 直接播放 `<base>/video/<fileId>?token=...`，UA `KuraAndroid`，依赖系统硬件解码器
+  （MP4/MKV、HEVC Main10 等设备支持即可），**不做网页端 MSE/转码流**。
+- 自绘控制层（`PlayerView` 关闭原生 controller）：
+  - 顶部胶囊：状态（正在播放 / 已暂停 / 缓冲中）+ 绿点 + 右侧「原文件直连」；缓冲中居中提示；
+    播放出错显示错误原因（文件损坏/解码不支持/HTTP/网络），并提供「重试」「外部打开」（`Intent.ACTION_VIEW` 交给 VLC/MX 等）。
+  - 底部：时间轴（已播主色 + 已缓冲浅色 + knob，点击/拖动定位）、播放/暂停、后退 10 秒、前进 10 秒、
+    `当前 / 总时长`（≥1h 为 `h:mm:ss`）、倍速循环 `1×→1.25×→1.5×→2×`、全屏/横屏按钮；按钮与触控目标 44dp+。
+  - 手势：单击显示/隐藏控制层（播放中 3 秒自动淡出，暂停/缓冲/错误/操作时保持显示）；
+    双击暂停/继续；画面内横向拖动 scrub（竖向滑动忽略；横移 >10dp 且横向主导；
+    `span = min(duration, 180s)`，短片全宽=全片；松手 `seekTo` 并保持原播放态；
+    HUD 显示目标时间 / 总时长 + 「快进 +mm:ss / 快退 -mm:ss」差值，松手后 250ms 淡出）。
+  - 全屏：Activity 锁定横屏 + 沉浸式隐藏系统栏；退出恢复竖屏并显示系统栏；返回键先退出全屏再回列表。
+- 播放进度/已看（与 ADR 0014 / 网页版同口径）：
+  - `POST /playback?token=` JSON `{fileId, positionSec, durationSec, finished}`；
+    约每 5s（位置变化 ≥2s 才发）、暂停、seek 后 400ms 去抖、播完、离开详情、`onStop` 时保存；
+    失败/超时/404 一律静默，不影响播放。
+  - 已看：显式 `finished=true` 或位置 ≥95%；续播窗口：未看完且 `5s ≤ position < duration - 10s`。
+    从头重播已看文件时在可播放后立刻保存 `position=0, finished=false` 清除「已看」。
+  - `onStop`/销毁时保存进度并 `release()` ExoPlayer；`onStart` 在刚释放过时按原位置重建。
+- 详情内容（视频下方竖向滚动）：破解胶囊 + 类型/年份/时长 eyebrow、标题、编号 · 片商、简介；
+  主按钮「继续播放 mm:ss / 从头播放 / 重新播放」+ 次按钮「从头播放」+「复制直链给 VLC / MX」；
+  元信息 2 列（片商/厂牌/系列/导演/演员/标签/发行日期/时长/原名，有值才显示）；
+  文件列表（文件名、扩展名、大小、S/E、直连/设备解码信息、每文件进度「看到 mm:ss / % · 共 mm:ss」或「已看 · 共 mm:ss」、
+  播放/继续/重新播放、复制直链）；多文件各自保存进度，切换文件先保存前一个并重置播放器。
+
+## 代码结构
+
+```
+apps/android/
+├── settings.gradle.kts / build.gradle.kts / gradle.properties
+├── gradlew / gradlew.bat / gradle/wrapper/         # Gradle 8.13 wrapper
+├── local.properties                                 # 本机 SDK 路径，已忽略，不提交
+├── app/build.gradle.kts
+└── app/src/
+    ├── main/AndroidManifest.xml
+    ├── main/res/values/{strings,colors,themes}.xml
+    ├── main/res/mipmap-xxxhdpi/ic_launcher.png      # 复用 desktop 胶卷盘图标
+    ├── main/java/com/kura/remote/
+    │   ├── KuraApp.kt / MainActivity.kt              # Application 级状态、edge-to-edge 宿主
+    │   ├── data/Models.kt                            # 纯数据模型（无 Android 依赖）
+    │   ├── data/Api.kt                               # HttpURLConnection 客户端 + org.json 解析 + 错误分类
+    │   ├── data/SettingsStore.kt                     # SharedPreferences 私有存储
+    │   ├── logic/ServerConfig.kt                     # 地址/token 解析、authUrl
+    │   ├── logic/Filters.kt                          # 筛选状态 / query 构建 / 类型可见性
+    │   ├── logic/Format.kt                           # 时间/大小/编号/进度文案格式化
+    │   ├── logic/PlaybackLogic.kt                    # 进度阈值/续播聚合/scrub 目标/拖动判定
+    │   ├── state/LibraryState.kt                     # 媒体库分页/筛选/facets/错误状态
+    │   ├── state/DetailState.kt                      # 详情数据 + 乐观进度更新 + /playback
+    │   ├── player/PlayerController.kt                # ExoPlayer、手势、进度节流、全屏、生命周期
+    │   └── ui/                                       # Theme / Icons / Components / Settings / Library / FilterSheet / Detail / PlayerStage
+    └── test/java/com/kura/remote/logic/              # JVM 单元测试
+```
+
+## 限制 / 未做范围
+
+- **只直连原文件，不做转码**：能不能播取决于设备系统解码器与容器支持（MP4/MKV 常见编码靠硬解；
+  HEVC Main10 视设备 SoC 支持；RMVB/AVI 等 ExoPlayer 不支持的格式会显示清晰错误并提示复制直链或外部打开）。
+- **无离线下载、无缓存下载**：每次播放都从电脑端 `/video/:id` 流式读取（依赖电脑端 Kura 开着且同一局域网）。
+- **无编辑/删除/刮削/收藏切换/进度清理**：只读列表、详情与播放，进度仅通过 `/playback` 写。
+- **无 iOS、无推送、无多用户/账号、无公网访问**；`http://` 明文只用于局域网地址（`usesCleartextTraffic=true`）。
+- **无画中画/字幕/音轨切换 UI**（网页版的 PiP 属浏览器 API，原生 v1 未做）。
+- 未写服务端/网页端任何改动；web 的转码/重封装（ADR 0013/0015）在 App 内不使用。
+- 上一页/下一页（剧集连续播放）未做，多文件需在文件列表手动选择。
+
+## 已知未实机验证项
+
+构建环境无连接设备/模拟器（`adb devices` 为空），以下需真机验证：
+- 实际 ExoPlayer 硬解 HEVC Main10 / MKV / MP4 与 HTTP Range 播放表现；
+- 横屏锁定 + 沉浸式系统栏进出、`onStop`/`onStart` 后按原位置恢复；
+- 真机手势（横拖 HUD、双击、自动隐藏 3s）与触控手感；
+- `POST /playback` 对真实电脑端 Kura 的进度落库与回列表卡片刷新；
+- 首次设置页对真实服务端各错误分支（404/非 Kura/断网）的提示文案。

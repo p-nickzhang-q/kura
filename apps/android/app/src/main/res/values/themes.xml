@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 深色无 ActionBar; 真正的界面由 Jetpack Compose 绘制, 这里只定窗口底色与系统栏。 -->
+    <style name="Theme.Kura" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/kura_bg</item>
+        <item name="android:colorBackground">@color/kura_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+    </style>
+</resources>
