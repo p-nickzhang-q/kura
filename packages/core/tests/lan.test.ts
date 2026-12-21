@@ -3,19 +3,27 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  LAN_FILE_CACHE_CONTROL,
   authorizeLanRequest,
+  buildLanEtag,
   buildLanUrls,
   classifyLanRoute,
   contentTypeForPath,
   generateLanToken,
+  ifRangeMatches,
+  isNotModified,
   isPathWithinRoot,
   isValidLanToken,
+  lanResourceValidators,
   listLanFacets,
   listLanItems,
   localIPv4Addresses,
+  matchesIfNoneMatch,
   parseFileId,
+  parseHttpDateSeconds,
   parseLanFilters,
   parseRangeHeader,
+  planLanFileResponse,
   resolveRegisteredVideoPath,
 } from "../src/lan";
 import { loadSettings, maskSettings, saveSettings } from "../src/config";
@@ -380,5 +388,182 @@ describe("局域网地址与内容类型", () => {
     expect(contentTypeForPath("/a/b.mkv")).toBe("video/x-matroska");
     expect(contentTypeForPath("/a/b.jpg")).toBe("image/jpeg");
     expect(contentTypeForPath("/a/b.unknown")).toBe("application/octet-stream");
+  });
+});
+
+describe("文件缓存与条件请求", () => {
+  const mtimeMs = Date.UTC(2026, 0, 2, 3, 4, 5) + 678;
+  const size = 4096;
+  const validators = lanResourceValidators(size, mtimeMs);
+  const lastModified = new Date(mtimeMs).toUTCString();
+
+  test("ETag 由 size 与 mtime 十六进制组成, Last-Modified 是 HTTP-date", () => {
+    expect(buildLanEtag(4096, 0x1a2b3c)).toBe('"1000-1a2b3c"');
+    expect(validators.etag).toBe(`"${size.toString(16)}-${mtimeMs.toString(16)}"`);
+    expect(validators.etag.startsWith('"')).toBe(true);
+    expect(validators.etag.startsWith("W/")).toBe(false);
+    expect(validators.lastModified).toBe(lastModified);
+    expect(validators.lastModified).toMatch(/GMT$/);
+    // 大小或 mtime 任一变化都会换 ETag
+    expect(buildLanEtag(size + 1, mtimeMs)).not.toBe(validators.etag);
+    expect(buildLanEtag(size, mtimeMs + 1)).not.toBe(validators.etag);
+  });
+
+  test("If-None-Match 支持弱比较、逗号列表与 *", () => {
+    expect(matchesIfNoneMatch(validators.etag, validators.etag)).toBe(true);
+    expect(matchesIfNoneMatch(`W/${validators.etag}`, validators.etag)).toBe(true);
+    expect(matchesIfNoneMatch(`"other", ${validators.etag}`, validators.etag)).toBe(true);
+    expect(matchesIfNoneMatch(`"a,b", ${validators.etag}`, validators.etag)).toBe(true);
+    expect(matchesIfNoneMatch("*", validators.etag)).toBe(true);
+    expect(matchesIfNoneMatch('"other"', validators.etag)).toBe(false);
+    expect(matchesIfNoneMatch("", validators.etag)).toBe(false);
+    expect(matchesIfNoneMatch(undefined, validators.etag)).toBe(false);
+  });
+
+  test("If-Modified-Since 按秒级比较; 有 If-None-Match 时不看它", () => {
+    expect(parseHttpDateSeconds(lastModified)).toBe(Math.floor(mtimeMs / 1000));
+    expect(parseHttpDateSeconds("not a date")).toBeNull();
+
+    // mtime 带毫秒 .678, 与去掉毫秒的 Last-Modified 比较仍算未修改
+    expect(isNotModified(validators, { ifModifiedSince: lastModified })).toBe(true);
+    expect(isNotModified(validators, { ifModifiedSince: new Date(mtimeMs - 1000).toUTCString() })).toBe(false);
+    expect(isNotModified(validators, { ifModifiedSince: new Date(mtimeMs + 60_000).toUTCString() })).toBe(true);
+    expect(isNotModified(validators, { ifModifiedSince: "garbage" })).toBe(false);
+
+    // If-None-Match 优先: 不匹配时即使 IMS 命中也不是 304
+    expect(isNotModified(validators, { ifNoneMatch: '"other"', ifModifiedSince: lastModified })).toBe(false);
+    // 匹配时即使 IMS 很旧也是 304
+    expect(isNotModified(validators, { ifNoneMatch: validators.etag, ifModifiedSince: new Date(0).toUTCString() })).toBe(true);
+  });
+
+  test("If-Range 用强比较: ETag 精确匹配或日期秒级相等", () => {
+    expect(ifRangeMatches(validators, validators.etag)).toBe(true);
+    expect(ifRangeMatches(validators, `W/${validators.etag}`)).toBe(false);
+    expect(ifRangeMatches(validators, '"stale"')).toBe(false);
+    expect(ifRangeMatches(validators, lastModified)).toBe(true);
+    expect(ifRangeMatches(validators, new Date(mtimeMs - 1000).toUTCString())).toBe(false);
+    expect(ifRangeMatches(validators, "garbage")).toBe(false);
+    expect(ifRangeMatches(validators, undefined)).toBe(false);
+  });
+
+  test("plan: 200/206/304/416 与响应头", () => {
+    const base = { size, mtimeMs, contentType: "video/mp4", allowRanges: true };
+    const full = planLanFileResponse({ ...base, headers: {} });
+    expect(full.status).toBe(200);
+    expect(full.range).toBeUndefined();
+    expect(full.headers["ETag"]).toBe(validators.etag);
+    expect(full.headers["Last-Modified"]).toBe(lastModified);
+    expect(full.headers["Cache-Control"]).toBe(LAN_FILE_CACHE_CONTROL);
+    expect(full.headers["Cache-Control"]).toBe("private, max-age=3600");
+    expect(full.headers["Cache-Control"]).not.toContain("no-store");
+    expect(full.headers["Accept-Ranges"]).toBe("bytes");
+    expect(full.headers["Content-Type"]).toBe("video/mp4");
+    expect(full.headers["Content-Length"]).toBe(String(size));
+
+    const range = planLanFileResponse({ ...base, headers: { range: "bytes=0-99" } });
+    expect(range.status).toBe(206);
+    expect(range.range).toEqual({ start: 0, end: 99 });
+    expect(range.headers["Content-Range"]).toBe(`bytes 0-99/${size}`);
+    expect(range.headers["Content-Length"]).toBe("100");
+    expect(range.headers["ETag"]).toBe(validators.etag);
+
+    const suffix = planLanFileResponse({ ...base, headers: { range: "bytes=-50" } });
+    expect(suffix.status).toBe(206);
+    expect(suffix.range).toEqual({ start: size - 50, end: size - 1 });
+
+    const badRange = planLanFileResponse({ ...base, headers: { range: "bytes=5000-6000" } });
+    expect(badRange.status).toBe(416);
+    expect(badRange.headers["Content-Range"]).toBe(`bytes */${size}`);
+    expect(badRange.headers["Content-Length"]).toBe("0");
+    expect(badRange.headers["ETag"]).toBe(validators.etag);
+  });
+
+  test("plan: 304 优先于 Range, 304 不带实体头/body 长度", () => {
+    const byEtag = planLanFileResponse({
+      size,
+      mtimeMs,
+      contentType: "video/mp4",
+      allowRanges: true,
+      headers: { ifNoneMatch: validators.etag, range: "bytes=0-99" },
+    });
+    expect(byEtag.status).toBe(304);
+    expect(byEtag.headers["ETag"]).toBe(validators.etag);
+    expect(byEtag.headers["Last-Modified"]).toBe(lastModified);
+    expect(byEtag.headers["Cache-Control"]).toBe(LAN_FILE_CACHE_CONTROL);
+    expect(byEtag.headers["Content-Type"]).toBeUndefined();
+    expect(byEtag.headers["Content-Length"]).toBeUndefined();
+    expect(byEtag.range).toBeUndefined();
+
+    const byDate = planLanFileResponse({
+      size,
+      mtimeMs,
+      contentType: "image/jpeg",
+      allowRanges: false,
+      headers: { ifModifiedSince: lastModified },
+    });
+    expect(byDate.status).toBe(304);
+
+    const notModifiedMiss = planLanFileResponse({
+      size,
+      mtimeMs,
+      contentType: "video/mp4",
+      allowRanges: true,
+      headers: { ifNoneMatch: '"other"', range: "bytes=0-99" },
+    });
+    expect(notModifiedMiss.status).toBe(206);
+  });
+
+  test("plan: If-Range 匹配给 206, 不匹配忽略 Range 给完整 200", () => {
+    const base = { size, mtimeMs, contentType: "video/mp4", allowRanges: true };
+    const fresh = planLanFileResponse({
+      ...base,
+      headers: { range: "bytes=100-199", ifRange: validators.etag },
+    });
+    expect(fresh.status).toBe(206);
+    expect(fresh.range).toEqual({ start: 100, end: 199 });
+
+    const byDate = planLanFileResponse({
+      ...base,
+      headers: { range: "bytes=100-199", ifRange: lastModified },
+    });
+    expect(byDate.status).toBe(206);
+
+    const stale = planLanFileResponse({
+      ...base,
+      headers: { range: "bytes=100-199", ifRange: '"stale"' },
+    });
+    expect(stale.status).toBe(200);
+    expect(stale.range).toBeUndefined();
+    expect(stale.headers["Content-Range"]).toBeUndefined();
+    expect(stale.headers["Content-Length"]).toBe(String(size));
+
+    // If-Range 不匹配时连非法 Range 也一并忽略, 回退完整 200
+    const staleBadRange = planLanFileResponse({
+      ...base,
+      headers: { range: "bytes=9999-", ifRange: '"stale"' },
+    });
+    expect(staleBadRange.status).toBe(200);
+
+    // 弱 If-Range 不匹配强 ETag
+    const weak = planLanFileResponse({
+      ...base,
+      headers: { range: "bytes=0-9", ifRange: `W/${validators.etag}` },
+    });
+    expect(weak.status).toBe(200);
+  });
+
+  test("plan: 图片保留 Accept-Ranges: none, 忽略 Range 但支持条件缓存", () => {
+    const image = planLanFileResponse({
+      size: 1234,
+      mtimeMs,
+      contentType: "image/jpeg",
+      allowRanges: false,
+      headers: { range: "bytes=0-99" },
+    });
+    expect(image.status).toBe(200);
+    expect(image.headers["Accept-Ranges"]).toBe("none");
+    expect(image.headers["Content-Length"]).toBe("1234");
+    expect(image.headers["Cache-Control"]).toBe("private, max-age=3600");
+    expect(image.headers["ETag"]).toBe(buildLanEtag(1234, mtimeMs));
   });
 });

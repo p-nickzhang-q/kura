@@ -88,6 +88,190 @@ export function parseRangeHeader(header: string | undefined, size: number): Rang
   return { kind: "range", start, end: Math.min(end, size - 1) };
 }
 
+/** 文件响应缓存策略: 私有缓存 1 小时。token 在 query 里, 所以禁止共享代理缓存。 */
+export const LAN_FILE_CACHE_CONTROL = "private, max-age=3600";
+
+export interface LanResourceValidators {
+  size: number;
+  mtimeMs: number;
+  etag: string;
+  lastModified: string;
+}
+
+export interface LanConditionalHeaders {
+  ifNoneMatch?: string;
+  ifModifiedSince?: string;
+  ifRange?: string;
+  range?: string;
+}
+
+function nonNegativeInt(value: number): number {
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+/** 强 ETag: `"<size hex>-<mtimeMs hex>"`。只依赖 stat 结果, 每次请求现算。 */
+export function buildLanEtag(size: number, mtimeMs: number): string {
+  return `"${nonNegativeInt(size).toString(16)}-${nonNegativeInt(mtimeMs).toString(16)}"`;
+}
+
+export function lanResourceValidators(size: number, mtimeMs: number): LanResourceValidators {
+  const normalizedSize = nonNegativeInt(size);
+  const normalizedMtime = nonNegativeInt(mtimeMs);
+  return {
+    size: normalizedSize,
+    mtimeMs: normalizedMtime,
+    etag: buildLanEtag(normalizedSize, normalizedMtime),
+    lastModified: new Date(normalizedMtime).toUTCString(),
+  };
+}
+
+/** 按逗号拆 If-None-Match, 尊重引号内的逗号。 */
+function splitEntityTagList(header: string): string[] {
+  const tokens: string[] = [];
+  let index = 0;
+  while (index < header.length) {
+    while (index < header.length && (header[index] === " " || header[index] === "\t" || header[index] === ",")) index++;
+    if (index >= header.length) break;
+    const start = index;
+    let inQuote = false;
+    while (index < header.length) {
+      const ch = header[index];
+      if (ch === '"') inQuote = !inQuote;
+      if (ch === "," && !inQuote) break;
+      index++;
+    }
+    const token = header.slice(start, index).trim();
+    if (token) tokens.push(token);
+    if (header[index] === ",") index++;
+  }
+  return tokens;
+}
+
+function weakTagValue(tag: string): string {
+  const trimmed = tag.trim();
+  if (trimmed.startsWith("W/") || trimmed.startsWith("w/")) return trimmed.slice(2).trim();
+  return trimmed;
+}
+
+/** If-None-Match 用弱比较; 支持 `*` 与逗号列表。 */
+export function matchesIfNoneMatch(header: string | undefined, etag: string): boolean {
+  if (!header || !header.trim()) return false;
+  const current = weakTagValue(etag);
+  for (const token of splitEntityTagList(header)) {
+    if (token === "*") return true;
+    if (weakTagValue(token) === current) return true;
+  }
+  return false;
+}
+
+/** 解析 HTTP-date 到秒; 非法值返回 null (条件头非法时按不匹配处理, 不报错)。 */
+export function parseHttpDateSeconds(value: string | undefined): number | null {
+  if (!value) return null;
+  const parsed = Date.parse(value.trim());
+  if (Number.isNaN(parsed)) return null;
+  return Math.floor(parsed / 1000);
+}
+
+/**
+ * GET/HEAD 的条件判断: If-None-Match 优先 (弱比较), 仅在其缺席时看 If-Modified-Since。
+ * If-Modified-Since 按秒级比较, 资源 mtime <= 客户端时间则视为未修改。
+ */
+export function isNotModified(
+  validators: LanResourceValidators,
+  headers: Pick<LanConditionalHeaders, "ifNoneMatch" | "ifModifiedSince">,
+): boolean {
+  const ifNoneMatch = headers.ifNoneMatch?.trim();
+  if (ifNoneMatch) return matchesIfNoneMatch(ifNoneMatch, validators.etag);
+  const sinceSeconds = parseHttpDateSeconds(headers.ifModifiedSince);
+  if (sinceSeconds === null) return false;
+  return Math.floor(validators.mtimeMs / 1000) <= sinceSeconds;
+}
+
+/** If-Range: entity-tag 用强比较 (弱标签不匹配), 日期与 Last-Modified 秒级相等才算匹配。 */
+export function ifRangeMatches(
+  validators: LanResourceValidators,
+  ifRange: string | undefined,
+): boolean {
+  if (!ifRange) return false;
+  const trimmed = ifRange.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("W/") || trimmed.startsWith("w/")) return false;
+  if (trimmed.startsWith('"')) return trimmed === validators.etag;
+  const dateSeconds = parseHttpDateSeconds(trimmed);
+  if (dateSeconds === null) return false;
+  return Math.floor(validators.mtimeMs / 1000) === dateSeconds;
+}
+
+export interface LanFilePlan {
+  status: 200 | 206 | 304 | 416;
+  headers: Record<string, string>;
+  range?: { start: number; end: number };
+}
+
+/**
+ * 文件响应规划 (纯函数): 条件请求 → Range/If-Range → 200/206/304/416。
+ * 顺序: 304 优先于 Range; If-Range 不匹配时忽略 Range 返回完整 200。
+ * 图片 (allowRanges=false) 不处理 Range/If-Range, 但仍支持 304。
+ */
+export function planLanFileResponse(input: {
+  size: number;
+  mtimeMs: number;
+  contentType: string;
+  headers: LanConditionalHeaders;
+  allowRanges: boolean;
+}): LanFilePlan {
+  const validators = lanResourceValidators(input.size, input.mtimeMs);
+  const baseHeaders: Record<string, string> = {
+    "Cache-Control": LAN_FILE_CACHE_CONTROL,
+    "ETag": validators.etag,
+    "Last-Modified": validators.lastModified,
+    "Accept-Ranges": input.allowRanges ? "bytes" : "none",
+  };
+  if (isNotModified(validators, input.headers)) {
+    return { status: 304, headers: baseHeaders };
+  }
+  const fullHeaders = (): Record<string, string> => ({
+    ...baseHeaders,
+    "Content-Type": input.contentType,
+    "Content-Length": String(validators.size),
+  });
+  if (!input.allowRanges) {
+    return { status: 200, headers: fullHeaders() };
+  }
+  const rangeHeader = input.headers.range;
+  if (rangeHeader !== undefined && rangeHeader.trim() !== "") {
+    const ifRange = input.headers.ifRange?.trim();
+    const skipRange = Boolean(ifRange) && !ifRangeMatches(validators, ifRange);
+    if (!skipRange) {
+      const range = parseRangeHeader(rangeHeader, validators.size);
+      if (range.kind === "invalid") {
+        return {
+          status: 416,
+          headers: {
+            ...baseHeaders,
+            "Content-Range": `bytes */${validators.size}`,
+            "Content-Length": "0",
+          },
+        };
+      }
+      if (range.kind === "range") {
+        const length = range.end - range.start + 1;
+        return {
+          status: 206,
+          headers: {
+            ...baseHeaders,
+            "Content-Type": input.contentType,
+            "Content-Length": String(length),
+            "Content-Range": `bytes ${range.start}-${range.end}/${validators.size}`,
+          },
+          range: { start: range.start, end: range.end },
+        };
+      }
+    }
+  }
+  return { status: 200, headers: fullHeaders() };
+}
+
 const MIME_BY_EXTENSION: Record<string, string> = {
   ".mp4": "video/mp4",
   ".m4v": "video/mp4",
@@ -192,20 +376,20 @@ export function resolveRegisteredVideoPath(rt: Runtime, fileId: unknown): string
 
 export type LanImageKind = "cover" | "panorama";
 
-async function validateImagePath(rt: Runtime, path: string): Promise<{ path: string; size: number; contentType: string } | null> {
+async function validateImagePath(rt: Runtime, path: string): Promise<{ path: string; size: number; mtimeMs: number; contentType: string } | null> {
   const target = resolve(path);
   if (!isAllowedImagePath(rt, target)) return null;
   try {
     const info = await stat(target);
     if (!info.isFile()) return null;
-    return { path: target, size: info.size, contentType: contentTypeForPath(target) };
+    return { path: target, size: info.size, mtimeMs: info.mtimeMs, contentType: contentTypeForPath(target) };
   } catch {
     return null;
   }
 }
 
 /** 复用现有封面查找: 裁好的/原图缓存 → 视频旁现成图; 展开图按域取。 */
-export async function resolveItemImagePath(rt: Runtime, key: string, kind: LanImageKind): Promise<{ path: string; size: number; contentType: string } | null> {
+export async function resolveItemImagePath(rt: Runtime, key: string, kind: LanImageKind): Promise<{ path: string; size: number; mtimeMs: number; contentType: string } | null> {
   const item = getItem(rt, key);
   if (!item) return null;
   let path: string | null = null;
@@ -528,13 +712,35 @@ function sendHtml(res: ServerResponse, html: string, head = false): void {
   res.end(head ? undefined : body);
 }
 
+/** 流式读块大小: 256KB–1MB 之间, 兼顾并发内存与拖动时的吞吐。 */
+const STREAM_HIGH_WATER_MARK = 512 * 1024;
+
+function headerText(value: string | string[] | undefined): string | undefined {
+  if (Array.isArray(value)) return value.join(", ");
+  return value;
+}
+
+function conditionalHeadersFromRequest(req: IncomingMessage): LanConditionalHeaders {
+  return {
+    ifNoneMatch: headerText(req.headers["if-none-match"]),
+    ifModifiedSince: headerText(req.headers["if-modified-since"]),
+    ifRange: headerText(req.headers["if-range"]),
+    range: headerText(req.headers.range),
+  };
+}
+
 async function streamFile(
   res: ServerResponse,
   path: string,
   start?: number,
   end?: number,
 ): Promise<void> {
-  const stream = start === undefined ? createReadStream(path) : createReadStream(path, { start, end });
+  // 先把 headers 推出去并关掉 Nagle, 避免小包等待与浏览器/播放器迟迟不开始拉流。
+  res.socket?.setNoDelay(true);
+  res.flushHeaders();
+  const stream = start === undefined
+    ? createReadStream(path, { highWaterMark: STREAM_HIGH_WATER_MARK })
+    : createReadStream(path, { start, end, highWaterMark: STREAM_HIGH_WATER_MARK });
   const destroy = (): void => {
     stream.destroy();
   };
@@ -601,13 +807,15 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
       sendText(res, 404, "not found", head);
       return;
     }
-    res.writeHead(200, {
-      "Content-Type": found.contentType,
-      "Content-Length": String(found.size),
-      "Cache-Control": "no-store",
-      "Accept-Ranges": "none",
+    const plan = planLanFileResponse({
+      size: found.size,
+      mtimeMs: found.mtimeMs,
+      contentType: found.contentType,
+      headers: conditionalHeadersFromRequest(req),
+      allowRanges: false,
     });
-    if (head) {
+    res.writeHead(plan.status, plan.headers);
+    if (head || plan.status === 304 || plan.status === 416) {
       res.end();
       return;
     }
@@ -621,6 +829,7 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
       return;
     }
     let size: number;
+    let mtimeMs: number;
     try {
       const info = await stat(path);
       if (!info.isFile()) {
@@ -628,46 +837,25 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
         return;
       }
       size = info.size;
+      mtimeMs = info.mtimeMs;
     } catch {
       sendText(res, 404, "not found", head);
       return;
     }
-    const contentType = contentTypeForPath(path);
-    const range = parseRangeHeader(req.headers.range, size);
-    if (range.kind === "invalid") {
-      res.writeHead(416, {
-        "Content-Range": `bytes */${size}`,
-        "Accept-Ranges": "bytes",
-        "Content-Length": "0",
-        "Cache-Control": "no-store",
-      });
-      res.end();
-      return;
-    }
-    if (range.kind === "range") {
-      const length = range.end - range.start + 1;
-      res.writeHead(206, {
-        "Content-Type": contentType,
-        "Content-Length": String(length),
-        "Content-Range": `bytes ${range.start}-${range.end}/${size}`,
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "no-store",
-      });
-      if (head) {
-        res.end();
-        return;
-      }
-      await streamFile(res, path, range.start, range.end);
-      return;
-    }
-    res.writeHead(200, {
-      "Content-Type": contentType,
-      "Content-Length": String(size),
-      "Accept-Ranges": "bytes",
-      "Cache-Control": "no-store",
+    const plan = planLanFileResponse({
+      size,
+      mtimeMs,
+      contentType: contentTypeForPath(path),
+      headers: conditionalHeadersFromRequest(req),
+      allowRanges: true,
     });
-    if (head) {
+    res.writeHead(plan.status, plan.headers);
+    if (head || plan.status === 304 || plan.status === 416) {
       res.end();
+      return;
+    }
+    if (plan.status === 206 && plan.range) {
+      await streamFile(res, path, plan.range.start, plan.range.end);
       return;
     }
     await streamFile(res, path);
@@ -726,6 +914,7 @@ input[type=search]:focus { border-color:var(--accent); }
 .more { width:100%; margin-top:14px; }
 .player { position:sticky; top:0; z-index:2; background:var(--bg); padding:8px 0 10px; border-bottom:1px solid var(--line); margin-bottom:10px; }
 .player video { width:100%; max-height:56vh; background:#000; border-radius:10px; display:block; }
+.player-buffer { position:absolute; top:18px; right:10px; z-index:1; padding:4px 9px; border-radius:999px; background:rgba(0,0,0,.65); color:#fff; font-size:12px; line-height:1.3; pointer-events:none; }
 .player-bar { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:8px; }
 .player-name { color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
 .detail { padding-top:4px; }
@@ -793,7 +982,8 @@ input[type=search]:focus { border-color:var(--accent); }
       <span id="detail-crumb" class="crumb"></span>
     </header>
     <div id="player-box" class="player" hidden>
-      <video id="player" controls playsinline preload="metadata"></video>
+      <video id="player" controls playsinline preload="auto"></video>
+      <div id="player-buffer" class="player-buffer" hidden>缓冲中…</div>
       <div class="player-bar">
         <span id="player-name" class="player-name"></span>
         <button id="close-player" class="ghost" type="button">收起</button>
@@ -930,6 +1120,7 @@ input[type=search]:focus { border-color:var(--accent); }
   var detailCrumb = document.getElementById("detail-crumb");
   var playerBox = document.getElementById("player-box");
   var player = document.getElementById("player");
+  var playerBuffer = document.getElementById("player-buffer");
   var playerName = document.getElementById("player-name");
 
   function authUrl(path) {
@@ -1383,9 +1574,14 @@ input[type=search]:focus { border-color:var(--accent); }
     }
   }
 
+  function setBuffering(visible) {
+    playerBuffer.hidden = !visible;
+  }
+
   function playFile(file) {
     playerBox.hidden = false;
     playerName.textContent = file.name;
+    setBuffering(true);
     player.src = authUrl(file.url);
     player.load();
     var attempt = player.play();
@@ -1495,6 +1691,7 @@ input[type=search]:focus { border-color:var(--accent); }
       player.pause();
       player.removeAttribute("src");
       player.load();
+      setBuffering(false);
       playerBox.hidden = true;
       if (!state.listLoaded) {
         loadItems(true);
@@ -1522,7 +1719,16 @@ input[type=search]:focus { border-color:var(--accent); }
   });
   document.getElementById("close-player").addEventListener("click", function () {
     player.pause();
+    setBuffering(false);
     playerBox.hidden = true;
+  });
+
+  // 拖动/开头缓冲时给个轻提示; 可播放或播放恢复后收起。不拦截点击, 不遮挡视频控制条。
+  ["loadstart", "waiting", "seeking"].forEach(function (name) {
+    player.addEventListener(name, function () { setBuffering(true); });
+  });
+  ["playing", "canplay", "seeked", "error", "emptied"].forEach(function (name) {
+    player.addEventListener(name, function () { setBuffering(false); });
   });
 
   filterOpenBtn.addEventListener("click", openFilterPanel);
