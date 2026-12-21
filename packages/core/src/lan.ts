@@ -2374,8 +2374,57 @@ svg { display: block; flex: none; }
 .file-actions .btn { min-height: 44px; }
 #detail-body > .empty { grid-column: 1 / -1; }
 
-.stage:fullscreen { width: 100vw; height: 100vh; aspect-ratio: auto; border-radius: 0; border: 0; margin: 0; }
-.stage:-webkit-full-screen { width: 100vw; height: 100vh; aspect-ratio: auto; border-radius: 0; border: 0; margin: 0; }
+.player-hint {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 6;
+  max-width: min(82%, 320px);
+  padding: 10px 16px;
+  border-radius: 12px;
+  background: rgba(9, 11, 15, 0.86);
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: center;
+  pointer-events: none;
+  backdrop-filter: blur(8px);
+}
+#landscape-btn { display: none; }
+#landscape-btn.is-active { background: rgba(244, 246, 250, 0.16); }
+.stage:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  aspect-ratio: auto;
+  border-radius: 0;
+  border: 0;
+  margin: 0;
+  background: #000;
+}
+.stage:-webkit-full-screen {
+  width: 100vw;
+  height: 100vh;
+  aspect-ratio: auto;
+  border-radius: 0;
+  border: 0;
+  margin: 0;
+  background: #000;
+}
+.stage:fullscreen video, .stage:-webkit-full-screen video { object-fit: contain; background: #000; }
+.stage:fullscreen .stage-top, .stage:-webkit-full-screen .stage-top {
+  inset: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) auto max(12px, env(safe-area-inset-left));
+}
+.stage:fullscreen .controls, .stage:-webkit-full-screen .controls {
+  padding: 0 max(12px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+}
+.stage:fullscreen .player-buffer, .stage:-webkit-full-screen .player-buffer {
+  top: max(12px, env(safe-area-inset-top));
+}
+.stage:fullscreen .player-error, .stage:-webkit-full-screen .player-error {
+  top: calc(max(12px, env(safe-area-inset-top)) + 44px);
+}
 
 /* ---------- responsive ---------- */
 @media (min-width: 901px) {
@@ -2454,6 +2503,7 @@ svg { display: block; flex: none; }
   .time { font-size: 12px; margin-left: 4px; }
   .ctrl-row { gap: 4px; }
   .ctrl { width: 44px; }
+  #landscape-btn { display: inline-flex; }
   .speed { min-width: 44px; padding: 0 8px; }
   .player-buffer { top: 12px; }
   .player-error { top: 52px; }
@@ -2473,8 +2523,13 @@ svg { display: block; flex: none; }
    390px 下放不下画中画按钮; 手机浏览器本来也没有画中画 API, 窄屏直接隐藏它。 */
 @media (max-width: 480px) {
   #pip-btn { display: none; }
-  .ctrl-group { gap: 2px; }
-  .time { margin-left: 2px; letter-spacing: -0.01em; }
+  .controls { padding: 0 8px 8px; }
+  .ctrl-row { gap: 0; }
+  .ctrl-group { gap: 0; }
+  .time { margin-left: 0; font-size: 11px; letter-spacing: -0.03em; }
+}
+@media (max-width: 380px) {
+  .time { font-size: 10px; }
 }
 /* 作为独立 App (display-mode: standalone) 打开时页面延伸到状态栏与底部手势条之下,
    内容要自己避让安全区; 浏览器标签页里打开时不命中, 原布局不变。 */
@@ -2578,6 +2633,7 @@ svg { display: block; flex: none; }
       </div>
       <div id="player-buffer" class="player-buffer" hidden><span class="spinner" aria-hidden="true"></span>缓冲中…</div>
       <div id="player-error" class="player-error" hidden></div>
+      <div id="player-hint" class="player-hint" role="status" aria-live="polite" hidden></div>
       <button id="center-play" class="center-play" type="button" aria-label="播放">
         <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>
       </button>
@@ -2606,6 +2662,9 @@ svg { display: block; flex: none; }
             <button id="speed-btn" class="speed" type="button" aria-label="播放速度">1×</button>
             <button id="pip-btn" class="ctrl" type="button" aria-label="画中画">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="6" height="4" rx="1"/></svg>
+            </button>
+            <button id="landscape-btn" class="ctrl" type="button" aria-label="横屏播放" aria-pressed="false" title="横屏播放">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M10 6h4"/><path d="M3 10a9 9 0 0 1 4-4"/><path d="M21 14a9 9 0 0 1-4 4"/></svg>
             </button>
             <button id="fs-btn" class="ctrl" type="button" aria-label="全屏">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
@@ -2795,6 +2854,8 @@ svg { display: block; flex: none; }
   var speedBtn = document.getElementById("speed-btn");
   var pipBtn = document.getElementById("pip-btn");
   var fsBtn = document.getElementById("fs-btn");
+  var landscapeBtn = document.getElementById("landscape-btn");
+  var playerHint = document.getElementById("player-hint");
   var qualityLabel = document.getElementById("quality-label");
 
   function authUrl(path) {
@@ -4565,20 +4626,132 @@ svg { display: block; flex: none; }
       }
     });
   }
+  var landscapeMode = false;
+  var landscapePending = false;
+  var landscapeHintTimer = 0;
+  var LANDSCAPE_HINT = "浏览器无法锁定横屏，请开启自动旋转后横置手机";
+
+  function fullscreenElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+  }
+  function showPlayerHint(text) {
+    if (!playerHint) return;
+    playerHint.textContent = text;
+    playerHint.hidden = false;
+    if (landscapeHintTimer) clearTimeout(landscapeHintTimer);
+    landscapeHintTimer = setTimeout(function () {
+      landscapeHintTimer = 0;
+      playerHint.hidden = true;
+    }, 2600);
+  }
+  function hidePlayerHint() {
+    if (landscapeHintTimer) {
+      clearTimeout(landscapeHintTimer);
+      landscapeHintTimer = 0;
+    }
+    if (playerHint) playerHint.hidden = true;
+  }
+  function unlockOrientation() {
+    try {
+      if (screen.orientation && typeof screen.orientation.unlock === "function") {
+        screen.orientation.unlock();
+      }
+    } catch (err) {}
+  }
+  function lockLandscape() {
+    return new Promise(function (resolve) {
+      var orientation = screen.orientation;
+      if (!orientation || typeof orientation.lock !== "function") {
+        showPlayerHint(LANDSCAPE_HINT);
+        resolve(false);
+        return;
+      }
+      var result;
+      try {
+        result = orientation.lock("landscape");
+      } catch (err) {
+        showPlayerHint(LANDSCAPE_HINT);
+        resolve(false);
+        return;
+      }
+      if (result && typeof result.then === "function") {
+        result.then(
+          function () { resolve(true); },
+          function () {
+            showPlayerHint(LANDSCAPE_HINT);
+            resolve(false);
+          }
+        );
+        return;
+      }
+      resolve(true);
+    });
+  }
+  function syncLandscapeUi() {
+    if (!landscapeBtn) return;
+    var active = !!fullscreenElement();
+    var label = active && landscapeMode ? "退出横屏" : active ? "锁定横屏播放" : "横屏播放";
+    landscapeBtn.setAttribute("aria-label", label);
+    landscapeBtn.title = label;
+    landscapeBtn.setAttribute("aria-pressed", landscapeMode ? "true" : "false");
+    landscapeBtn.classList.toggle("is-active", active && landscapeMode);
+  }
+  function applyLandscapeLock() {
+    return lockLandscape().then(function (ok) {
+      if (ok && fullscreenElement()) landscapeMode = true;
+      syncLandscapeUi();
+      return ok;
+    });
+  }
+  function exitStageFullscreen() {
+    unlockOrientation();
+    landscapeMode = false;
+    landscapePending = false;
+    hidePlayerHint();
+    syncLandscapeUi();
+    if (document.exitFullscreen) {
+      var exitAttempt = document.exitFullscreen();
+      if (exitAttempt && exitAttempt.catch) exitAttempt.catch(function () {});
+    } else if (document.webkitExitFullscreen) {
+      try { document.webkitExitFullscreen(); } catch (err) {}
+    }
+  }
+  function onFullscreenChange() {
+    var active = !!fullscreenElement();
+    if (!active) {
+      unlockOrientation();
+      landscapeMode = false;
+      landscapePending = false;
+      hidePlayerHint();
+    } else if (landscapePending) {
+      landscapePending = false;
+      applyLandscapeLock();
+    }
+    syncLandscapeUi();
+  }
+  document.addEventListener("fullscreenchange", onFullscreenChange);
+  document.addEventListener("webkitfullscreenchange", onFullscreenChange);
+  syncLandscapeUi();
+
   fsBtn.addEventListener("click", function () {
-    var active = document.fullscreenElement || document.webkitFullscreenElement;
+    var active = fullscreenElement();
     if (active) {
+      if (landscapeMode) unlockOrientation();
+      landscapeMode = false;
+      landscapePending = false;
+      syncLandscapeUi();
       if (document.exitFullscreen) {
         var exitAttempt = document.exitFullscreen();
         if (exitAttempt && exitAttempt.catch) exitAttempt.catch(function () {});
       } else if (document.webkitExitFullscreen) {
-        document.webkitExitFullscreen();
+        try { document.webkitExitFullscreen(); } catch (err) {}
       }
       return;
     }
     var request = playerBox.requestFullscreen || playerBox.webkitRequestFullscreen;
     if (request) {
-      var fsAttempt = request.call(playerBox);
+      var fsAttempt;
+      try { fsAttempt = request.call(playerBox); } catch (err) { return; }
       if (fsAttempt && fsAttempt.catch) fsAttempt.catch(function () {});
       return;
     }
@@ -4586,6 +4759,45 @@ svg { display: block; flex: none; }
       try { player.webkitEnterFullscreen(); } catch (err) {}
     }
   });
+
+  if (landscapeBtn) {
+    landscapeBtn.addEventListener("click", function () {
+      var active = fullscreenElement();
+      if (active && landscapeMode) {
+        exitStageFullscreen();
+        return;
+      }
+      if (active) {
+        // 已是普通全屏: 只补锁横屏, 不退出全屏
+        applyLandscapeLock();
+        return;
+      }
+      var request = playerBox.requestFullscreen || playerBox.webkitRequestFullscreen;
+      if (!request) {
+        showPlayerHint(LANDSCAPE_HINT);
+        return;
+      }
+      var attempt;
+      try {
+        attempt = request.call(playerBox);
+      } catch (err) {
+        showPlayerHint(LANDSCAPE_HINT);
+        return;
+      }
+      if (attempt && typeof attempt.then === "function") {
+        attempt.then(
+          function () { applyLandscapeLock(); },
+          function () {}
+        );
+      } else {
+        landscapePending = true;
+        if (fullscreenElement()) {
+          landscapePending = false;
+          applyLandscapeLock();
+        }
+      }
+    });
+  }
 
   /* ---------- 详情 ---------- */
   function setStageBg(url) {

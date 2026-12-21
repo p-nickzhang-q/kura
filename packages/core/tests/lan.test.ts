@@ -1165,6 +1165,23 @@ describe("PWA: 图标、manifest 与公开静态路由", () => {
     expect(escaped).toContain('href="/manifest.webmanifest?token=a%22b%26c"');
   });
 
+  test("手机播放器含横屏按钮与提示胶囊, 桌面隐藏、手机显示", () => {
+    const html = renderLanPlayerPage("tok");
+    expect(html).toContain('id="landscape-btn"');
+    expect(html).toContain('aria-label="横屏播放"');
+    expect(html).toContain('id="fs-btn"');
+    expect(html).toContain('id="player-hint"');
+    // 桌面默认隐藏, 900px 以下以 inline-flex 出现
+    expect(html).toContain("#landscape-btn { display: none; }");
+    expect(html).toContain("#landscape-btn { display: inline-flex; }");
+    // 全屏与横屏提示逻辑: 锁定失败有提示、退出全屏解锁
+    expect(html).toContain("LANDSCAPE_HINT");
+    expect(html).toContain("screen.orientation.unlock");
+    expect(html).toContain("fullscreenchange");
+    expect(html).toContain("webkitfullscreenchange");
+    expect(html).toContain("env(safe-area-inset-bottom)");
+  });
+
   test("本地 HTTP 静态资产无 token 可达, manifest 与其它路由仍要求 token", async () => {
     const token = generateLanToken();
     // 这些请求要么只碰固定常量, 要么在鉴权阶段被挡下, 不会碰 DB, 用最小桩即可
