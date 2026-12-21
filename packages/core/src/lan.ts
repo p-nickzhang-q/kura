@@ -1,8 +1,9 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
-import { basename, extname, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { networkInterfaces } from "node:os";
 import { pipeline } from "node:stream/promises";
 import { AppError, EXIT } from "./exit";
@@ -22,7 +23,9 @@ import {
  * 手机局域网播放 (ADR 0012) 的内嵌只读 HTTP 服务。
  *
  * 边界很窄: 只在电脑上开着 Kura 且用户显式打开开关时运行; 只监听局域网 TCP;
- * 所有请求都要带随机 token; 只做 GET/HEAD; 只读库与已登记文件, 不写库、不转码。
+ * 所有请求都要带随机 token; 只做 GET/HEAD; 只读库与已登记文件, 不写库。
+ * 唯一的例外是按需转码 (ADR 0013): 浏览器吃不下原编码时, 用系统 ffmpeg 现转 H.264/AAC
+ * 的 fMP4 流式吐出 —— 不落盘、不缓存整段、不做自适应码率。
  * 这里不打印请求日志 —— URL 的 query 里带 token, 打印出来就是明文泄漏。
  */
 
@@ -413,13 +416,328 @@ export async function resolveItemImagePath(rt: Runtime, key: string, kind: LanIm
   return path ? validateImagePath(rt, path) : null;
 }
 
+/* ---------------- 浏览器按需转码 (ADR 0013) ---------------- */
+
+/** 探测 ffmpeg/ffprobe 是否存在的超时; 正常机器上 `-version` 几十毫秒就返回。 */
+const BINARY_PROBE_TIMEOUT_MS = 4000;
+const FFPROBE_TIMEOUT_MS = 8000;
+/** 探测结果缓存条数上限 (按 path|size|mtimeMs 区分, 防大库无限增长)。 */
+const PROBE_CACHE_MAX = 400;
+/** 同时活着的转码会话上限: 每个 x264 veryfast 吃 1~2 核, 桌面机留点余量。 */
+export const MAX_CONCURRENT_TRANSCODES = 3;
+/** 客户端侧建议的预读上限 (秒), 也用于服务端参数之外的可读文档。 */
+export const TRANSCODE_MAX_BUFFER_SEC = 30;
+
+export const LAN_TRANSCODE_HEADERS: Record<string, string> = {
+  "Content-Type": "video/mp4",
+  "Cache-Control": "no-store",
+  "Accept-Ranges": "none",
+};
+
+export interface LanTranscodeCapabilities {
+  ffmpeg: boolean;
+  ffprobe: boolean;
+  transcode: boolean;
+}
+
+export interface MediaProbeInfo {
+  durationSec: number | null;
+  videoCodec: string | null;
+  pixFmt: string | null;
+  width: number | null;
+  height: number | null;
+  audioCodec: string | null;
+}
+
+interface TranscodeTools {
+  ffmpeg: string | null;
+  ffprobe: string | null;
+}
+
+let cachedTranscodeTools: TranscodeTools | null = null;
+const probeCache = new Map<string, MediaProbeInfo | null>();
+let activeTranscodes = 0;
+
+/** ffmpeg 同目录下的 ffprobe (Windows 上是 ffmpeg.exe → ffprobe.exe)。 */
+export function siblingProbeBinary(ffmpegPath: string): string {
+  return join(dirname(ffmpegPath), `ffprobe${extname(ffmpegPath)}`);
+}
+
+function binaryWorks(bin: string): boolean {
+  try {
+    const result = spawnSync(bin, ["-version"], {
+      timeout: BINARY_PROBE_TIMEOUT_MS,
+      windowsHide: true,
+      stdio: "ignore",
+    });
+    return !result.error && result.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+function looksLikePath(bin: string): boolean {
+  return bin.includes("/") || bin.includes("\\") || /^[A-Za-z]:/.test(bin);
+}
+
+/**
+ * 解析 ffmpeg / ffprobe 路径 (结果缓存一次)。
+ * `KURA_FFMPEG` 可指定 ffmpeg 绝对路径, ffprobe 优先在它同目录找; 否则都走 PATH。
+ * 不新增 npm 依赖: 编解码能力全交给系统 ffmpeg。
+ */
+function detectTranscodeTools(): TranscodeTools {
+  if (cachedTranscodeTools) return cachedTranscodeTools;
+  const override = (process.env.KURA_FFMPEG ?? "").trim();
+  let ffmpeg: string | null = null;
+  if (override && binaryWorks(override)) ffmpeg = override;
+  if (!ffmpeg && binaryWorks("ffmpeg")) ffmpeg = "ffmpeg";
+
+  const candidates: string[] = [];
+  if (override) candidates.push(siblingProbeBinary(override));
+  if (ffmpeg && looksLikePath(ffmpeg)) candidates.push(siblingProbeBinary(ffmpeg));
+  candidates.push("ffprobe");
+  let ffprobe: string | null = null;
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    if (binaryWorks(candidate)) {
+      ffprobe = candidate;
+      break;
+    }
+  }
+
+  cachedTranscodeTools = { ffmpeg, ffprobe };
+  return cachedTranscodeTools;
+}
+
+/** 清掉二进制探测与 ffprobe 结果缓存 (测试/手动验证用)。 */
+export function resetLanTranscodeCache(): void {
+  cachedTranscodeTools = null;
+  probeCache.clear();
+}
+
+/** 只告诉调用方 ffmpeg/ffprobe 在不在, 不泄露具体路径。 */
+export function transcodeCapabilities(): LanTranscodeCapabilities {
+  const tools = detectTranscodeTools();
+  return {
+    ffmpeg: tools.ffmpeg !== null,
+    ffprobe: tools.ffprobe !== null,
+    transcode: tools.ffmpeg !== null,
+  };
+}
+
+function toPositiveInt(value: unknown): number | null {
+  const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+}
+
+/** 解析 `ffprobe -print_format json -show_format -show_streams` 的输出 (纯函数)。 */
+export function parseFfprobeJson(text: string): MediaProbeInfo | null {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== "object") return null;
+  const root = data as { format?: { duration?: unknown }; streams?: unknown };
+  const streams = Array.isArray(root.streams) ? (root.streams as Array<Record<string, unknown>>) : [];
+  let video: Record<string, unknown> | undefined;
+  let audio: Record<string, unknown> | undefined;
+  for (const stream of streams) {
+    if (!stream || typeof stream !== "object") continue;
+    const type = typeof stream.codec_type === "string" ? stream.codec_type : "";
+    if (type === "video" && !video) {
+      // mp4 里的封面图也是一条 video 流 (attached_pic), 不能当主视频编码
+      const disposition = stream.disposition as Record<string, unknown> | undefined;
+      if (disposition && disposition.attached_pic === 1) continue;
+      video = stream;
+    } else if (type === "audio" && !audio) {
+      audio = stream;
+    }
+  }
+  const durationRaw = Number(root.format?.duration ?? video?.duration);
+  const durationSec = Number.isFinite(durationRaw) && durationRaw > 0 ? Number(durationRaw.toFixed(3)) : null;
+  if (!video && !audio && durationSec === null) return null;
+  return {
+    durationSec,
+    videoCodec: typeof video?.codec_name === "string" ? video.codec_name.toLowerCase() : null,
+    pixFmt: typeof video?.pix_fmt === "string" ? video.pix_fmt.toLowerCase() : null,
+    width: toPositiveInt(video?.width),
+    height: toPositiveInt(video?.height),
+    audioCodec: typeof audio?.codec_name === "string" ? audio.codec_name.toLowerCase() : null,
+  };
+}
+
+/**
+ * 是否让浏览器直连原文件 (不转码)。
+ * 只有 `.mp4`/`.m4v` + H.264 8-bit + AAC/MP3/无音频 才是各浏览器都能硬解的形态;
+ * hevc(尤其 Main10)、mkv/rmvb/avi/flv 等一律需要转码。
+ * ffprobe 不可用/失败时退回旧行为: `.mp4`/`.m4v` 默认直连, 其它一律转码。
+ */
+export function classifyDirectPlay(probe: MediaProbeInfo | null, path: string): boolean {
+  const ext = extname(path).toLowerCase();
+  if (ext !== ".mp4" && ext !== ".m4v") return false;
+  if (!probe) return true;
+  if (probe.videoCodec !== "h264") return false;
+  if (probe.pixFmt !== "yuv420p" && probe.pixFmt !== "yuvj420p") return false;
+  const audio = probe.audioCodec;
+  if (audio && audio !== "aac" && audio !== "mp3") return false;
+  return true;
+}
+
+function rememberProbe(key: string, value: MediaProbeInfo | null): void {
+  if (probeCache.size >= PROBE_CACHE_MAX) {
+    const oldest = probeCache.keys().next();
+    if (!oldest.done) probeCache.delete(oldest.value);
+  }
+  probeCache.set(key, value);
+}
+
+function runFfprobe(bin: string, path: string): Promise<MediaProbeInfo | null> {
+  return new Promise((resolveProbe) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (value: MediaProbeInfo | null): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolveProbe(value);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(
+        bin,
+        ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+        { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+      );
+    } catch {
+      finish(null);
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // 已退出
+      }
+      finish(null);
+    }, FFPROBE_TIMEOUT_MS);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      total += chunk.byteLength;
+      if (total > 4 * 1024 * 1024) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // 已退出
+        }
+        finish(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.on("error", () => finish(null));
+    child.on("close", (code) => {
+      if (code !== 0) {
+        finish(null);
+        return;
+      }
+      finish(parseFfprobeJson(Buffer.concat(chunks).toString("utf8")));
+    });
+  });
+}
+
+/**
+ * 探测一个本地媒体的真实编码 (仅用于详情页与转码起点, 列表页不调)。
+ * 失败/超时/没 ffprobe 一律返回 null, 不抛; 结果按 path|size|mtimeMs 缓存。
+ * 只吃本地路径, 不含 token, 日志里也不会出现任何 URL。
+ */
+export async function probeMedia(path: string): Promise<MediaProbeInfo | null> {
+  const tools = detectTranscodeTools();
+  if (!tools.ffprobe) return null;
+  let size: number;
+  let mtimeMs: number;
+  try {
+    const info = await stat(path);
+    if (!info.isFile()) return null;
+    size = info.size;
+    mtimeMs = info.mtimeMs;
+  } catch {
+    return null;
+  }
+  const key = `${path}|${size}|${Math.round(mtimeMs)}`;
+  if (probeCache.has(key)) return probeCache.get(key) ?? null;
+  const value = await runFfprobe(tools.ffprobe, path);
+  rememberProbe(key, value);
+  return value;
+}
+
+/** 解析请求里的 `start=<seconds>`: 非负有限数, 钳制到 [0, duration-0.5]; 非法回退 0。 */
+export function clampTranscodeStart(value: unknown, durationSec: number | null): number {
+  const text = typeof value === "number" ? String(value) : typeof value === "string" ? value.trim() : "";
+  if (!text) return 0;
+  const n = Number(text);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  // 服务端认不得真实时长时只拦一个离谱上界, 避免传进 ffmpeg 的垃圾参数
+  const maxStart = durationSec !== null && Number.isFinite(durationSec) && durationSec > 0
+    ? Math.max(0, durationSec - 0.5)
+    : 24 * 3600;
+  return Number(Math.min(n, maxStart).toFixed(3));
+}
+
+export interface TranscodeArgsInput {
+  inputPath: string;
+  startSec: number;
+  width?: number | null;
+  maxWidth?: number;
+}
+
+/**
+ * 构建 ffmpeg 转码参数 (数组传参, 不经 shell, 参数里可能出现任意文件名)。
+ * `-ss` 放在 `-i` 前: 转码输出时间戳从 ~0 开始, MSE 可以直接 append。
+ * 输出 fMP4 (frag_keyframe+empty_moov+default_base_moof) → 可流式 pipe。
+ */
+export function buildTranscodeArgs(input: TranscodeArgsInput): string[] {
+  const start = Number.isFinite(input.startSec) && input.startSec > 0 ? input.startSec : 0;
+  const args: string[] = ["-hide_banner", "-loglevel", "error", "-nostdin"];
+  args.push("-ss", start.toFixed(3), "-i", input.inputPath);
+  const maxWidth = input.maxWidth ?? 1920;
+  // 4K 源降到 1080p 能明显减负; 用探测到的宽度, 没探测结果就不加滤镜
+  if (typeof input.width === "number" && input.width > maxWidth) args.push("-vf", `scale=${maxWidth}:-2`);
+  args.push(
+    "-map", "0:v:0?",
+    "-map", "0:a:0?",
+    "-c:v", "libx264",
+    "-preset", "veryfast",
+    "-crf", "23",
+    "-pix_fmt", "yuv420p",
+    "-profile:v", "high",
+    "-level:v", "4.2",
+    "-g", "48",
+    "-keyint_min", "48",
+    "-sc_threshold", "0",
+    "-c:a", "aac",
+    "-b:a", "128k",
+    "-ac", "2",
+    "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+    "-f", "mp4",
+    "pipe:1",
+  );
+  return args;
+}
+
 export type LanRoute =
   | { name: "page" }
   | { name: "api-items" }
   | { name: "api-item" }
   | { name: "api-facets" }
+  | { name: "api-capabilities" }
   | { name: "image" }
   | { name: "video"; id: number | null }
+  | { name: "transcode"; id: number | null }
   | { name: "not-found" };
 
 export function classifyLanRoute(pathname: string): LanRoute {
@@ -427,16 +745,27 @@ export function classifyLanRoute(pathname: string): LanRoute {
   if (pathname === "/api/items") return { name: "api-items" };
   if (pathname === "/api/item") return { name: "api-item" };
   if (pathname === "/api/facets") return { name: "api-facets" };
+  if (pathname === "/api/capabilities") return { name: "api-capabilities" };
   if (pathname === "/image") return { name: "image" };
-  const match = /^\/video\/([^/]+)$/.exec(pathname);
-  if (match) {
+  const videoMatch = /^\/video\/([^/]+)$/.exec(pathname);
+  if (videoMatch) {
     let raw: string;
     try {
-      raw = decodeURIComponent(match[1]!);
+      raw = decodeURIComponent(videoMatch[1]!);
     } catch {
       return { name: "video", id: null };
     }
     return { name: "video", id: parseFileId(raw) };
+  }
+  const transcodeMatch = /^\/transcode\/([^/]+)$/.exec(pathname);
+  if (transcodeMatch) {
+    let raw: string;
+    try {
+      raw = decodeURIComponent(transcodeMatch[1]!);
+    } catch {
+      return { name: "transcode", id: null };
+    }
+    return { name: "transcode", id: parseFileId(raw) };
   }
   return { name: "not-found" };
 }
@@ -577,6 +906,29 @@ async function itemApi(rt: Runtime, url: URL) {
     resolveItemImagePath(rt, key, "cover"),
     resolveItemImagePath(rt, key, "panorama"),
   ]);
+  // 只在详情页探测真实编码 (列表页不探测, 避免大库首屏变慢)。
+  const caps = transcodeCapabilities();
+  const fallbackDuration =
+    typeof item.duration_min === "number" && item.duration_min > 0 ? item.duration_min * 60 : null;
+  const fileRows = await Promise.all(
+    files.map(async (row) => {
+      // 只探测库根内已登记的文件; 脏行不喂给 ffprobe
+      const resolved = resolveRegisteredVideoPath(rt, row.id);
+      const probe = resolved ? await probeMedia(resolved) : null;
+      const directPlay = classifyDirectPlay(probe, resolved ?? row.path);
+      return {
+        id: row.id,
+        name: basename(row.path),
+        size: row.size,
+        season: row.season ?? null,
+        episode: row.episode ?? null,
+        url: `/video/${row.id}`,
+        directPlay,
+        transcode: !directPlay && caps.transcode,
+        durationSec: probe?.durationSec ?? fallbackDuration,
+      };
+    }),
+  );
   return {
     ...summaryOf(item),
     titleOriginal: item.titleOriginal ?? "",
@@ -589,14 +941,7 @@ async function itemApi(rt: Runtime, url: URL) {
     tags: item.tags ?? [],
     cover: cover ? `/image?key=${encodeURIComponent(key)}&kind=cover` : null,
     panorama: panorama ? `/image?key=${encodeURIComponent(key)}&kind=panorama` : null,
-    files: files.map((row) => ({
-      id: row.id,
-      name: basename(row.path),
-      size: row.size,
-      season: row.season ?? null,
-      episode: row.episode ?? null,
-      url: `/video/${row.id}`,
-    })),
+    files: fileRows,
   };
 }
 
@@ -629,6 +974,8 @@ export async function startLanServer(
   options: { token: string; port?: number; portAttempts?: number; host?: string },
 ): Promise<LanServerInfo> {
   if (!options.token) throw new AppError("手机播放缺少访问 token", EXIT.INTERNAL);
+  // 先把 ffmpeg/ffprobe 探测一遍 (同步最多几秒), 别把首屏请求卡在探测上。
+  detectTranscodeTools();
   const startPort = options.port ?? DEFAULT_LAN_PORT;
   const attempts = options.portAttempts ?? LAN_PORT_ATTEMPTS;
   const host = options.host ?? "0.0.0.0";
@@ -707,7 +1054,8 @@ function sendHtml(res: ServerResponse, html: string, head = false): void {
     "Content-Length": String(body.byteLength),
     "Cache-Control": "no-store",
     "Content-Security-Policy":
-      "default-src 'self'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+      // media-src 要允许 blob: —— MSE 转码播放把 MediaSource 挂成 blob URL 喂给 <video>
+      "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
   });
   res.end(head ? undefined : body);
 }
@@ -755,6 +1103,159 @@ async function streamFile(
   }
 }
 
+/** ffmpeg 退出前 stderr 的最后一行 (截短), 用于 500 文本诊断。 */
+function lastStderrLine(tail: string): string {
+  const lines = tail.trim().split(/\r?\n/).filter((line) => line.trim() !== "");
+  const last = lines.length > 0 ? lines[lines.length - 1]! : "";
+  return last.trim().slice(-180);
+}
+
+/**
+ * 按需转码流: 用系统 ffmpeg 现转 H.264/AAC fMP4 并流式 pipe 给客户端。
+ * - 不落盘、不缓存整段; 客户端断开/请求中止时立刻杀子进程 (避免僵尸 ffmpeg 空转 CPU)。
+ * - 并发上限 MAX_CONCURRENT_TRANSCODES, 超出 503。
+ * - 没向客户端写过任何字节前失败 → 还能回干净的 503/500 文本; 写过就只能 end。
+ */
+async function handleTranscodeRequest(
+  rt: Runtime,
+  url: URL,
+  req: IncomingMessage,
+  res: ServerResponse,
+  fileId: number | null,
+  head: boolean,
+): Promise<void> {
+  const tools = detectTranscodeTools();
+  if (!tools.ffmpeg) {
+    sendText(res, 503, "电脑端未找到 ffmpeg，无法转码播放", head);
+    return;
+  }
+  const path = fileId === null ? null : resolveRegisteredVideoPath(rt, fileId);
+  if (!path) {
+    sendText(res, 404, "not found", head);
+    return;
+  }
+  try {
+    const info = await stat(path);
+    if (!info.isFile()) {
+      sendText(res, 404, "not found", head);
+      return;
+    }
+  } catch {
+    sendText(res, 404, "not found", head);
+    return;
+  }
+  if (head) {
+    res.writeHead(200, LAN_TRANSCODE_HEADERS);
+    res.end();
+    return;
+  }
+  if (activeTranscodes >= MAX_CONCURRENT_TRANSCODES) {
+    sendText(res, 503, "转码任务已满，请稍后重试", head);
+    return;
+  }
+  // 先占坑再 await: 否则并发请求会在探测阶段全部越过上限检查
+  activeTranscodes++;
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    activeTranscodes = Math.max(0, activeTranscodes - 1);
+  };
+
+  let child: ReturnType<typeof spawn>;
+  try {
+    const probe = await probeMedia(path);
+    const startSec = clampTranscodeStart(url.searchParams.get("start"), probe?.durationSec ?? null);
+    const args = buildTranscodeArgs({
+      inputPath: path,
+      startSec,
+      width: probe?.width ?? null,
+    });
+    child = spawn(tools.ffmpeg, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  } catch {
+    release();
+    if (!res.headersSent) sendText(res, 503, "无法启动 ffmpeg", false);
+    else res.destroy();
+    return;
+  }
+
+  let headersWritten = false;
+  let bytesWritten = 0;
+  let stderrTail = "";
+  let finished = false;
+
+  const killChild = (): void => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // 已退出
+    }
+  };
+  // 客户端断开 / 取消 / 响应出错: 杀掉 ffmpeg, 不留下空转的转码进程
+  const onResponseClose = (): void => {
+    if (!res.writableEnded) killChild();
+  };
+  const onDrain = (): void => {
+    child.stdout?.resume();
+  };
+  res.on("close", onResponseClose);
+  res.on("error", killChild);
+  res.on("drain", onDrain);
+  req.on("aborted", killChild);
+
+  const cleanup = (): void => {
+    res.off("close", onResponseClose);
+    res.off("error", killChild);
+    res.off("drain", onDrain);
+    req.off("aborted", killChild);
+  };
+
+  child.stdout?.on("data", (chunk: Buffer) => {
+    if (res.destroyed) {
+      killChild();
+      return;
+    }
+    bytesWritten += chunk.byteLength;
+    if (!headersWritten) {
+      headersWritten = true;
+      res.socket?.setNoDelay(true);
+      res.writeHead(200, LAN_TRANSCODE_HEADERS);
+    }
+    // 写不进去就暂停读 ffmpeg stdout, 靠 backpressure 压住编码速度
+    if (!res.write(chunk)) child.stdout?.pause();
+  });
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-800);
+  });
+  child.on("error", () => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    release();
+    if (!headersWritten) sendText(res, 503, "无法启动 ffmpeg", false);
+    else if (!res.writableEnded) res.end();
+  });
+  child.on("close", (code) => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    release();
+    if (!headersWritten) {
+      if (code === 0 && bytesWritten === 0) {
+        // 起点落在文件末尾之类: 没有可播内容, 回空 200 让客户端自行收尾
+        res.writeHead(200, LAN_TRANSCODE_HEADERS);
+        res.end();
+        return;
+      }
+      const tail = lastStderrLine(stderrTail);
+      sendText(res, 500, tail ? `转码失败: ${tail}` : "转码失败，请重试或改用外部播放器。", false);
+      return;
+    }
+    if (!res.writableEnded) res.end();
+  });
+}
+
 async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const method = (req.method ?? "GET").toUpperCase();
   const head = method === "HEAD";
@@ -797,6 +1298,10 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
   }
   if (route.name === "api-facets") {
     sendJson(res, 200, listLanFacets(rt, url.searchParams), head);
+    return;
+  }
+  if (route.name === "api-capabilities") {
+    sendJson(res, 200, transcodeCapabilities(), head);
     return;
   }
   if (route.name === "image") {
@@ -859,6 +1364,10 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
       return;
     }
     await streamFile(res, path);
+    return;
+  }
+  if (route.name === "transcode") {
+    await handleTranscodeRequest(rt, url, req, res, route.id, head);
     return;
   }
   sendText(res, 404, "not found", head);
@@ -1575,6 +2084,8 @@ svg { display: block; flex: none; }
 .file-info { flex: 1; min-width: 0; }
 .file-name { font-size: 14px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .file-meta { color: var(--faint); font-size: 12px; margin-top: 2px; }
+.file-hint { color: var(--warm); font-size: 12px; margin-top: 4px; line-height: 1.45; }
+.file-hint.is-error { color: var(--danger); }
 .file-actions { display: flex; align-items: center; gap: 8px; }
 .file-actions .btn { min-height: 44px; }
 #detail-body > .empty { grid-column: 1 / -1; }
@@ -1761,7 +2272,7 @@ svg { display: block; flex: none; }
       <video id="player" playsinline webkit-playsinline preload="auto"></video>
       <div class="stage-top">
         <span class="live-pill"><span class="pulse" aria-hidden="true"></span><span id="player-state-text">已暂停</span></span>
-        <span class="quality">原文件直连</span>
+        <span id="quality-label" class="quality">原文件直连</span>
       </div>
       <div id="player-buffer" class="player-buffer" hidden><span class="spinner" aria-hidden="true"></span>缓冲中…</div>
       <div id="player-error" class="player-error" hidden></div>
@@ -1975,6 +2486,7 @@ svg { display: block; flex: none; }
   var speedBtn = document.getElementById("speed-btn");
   var pipBtn = document.getElementById("pip-btn");
   var fsBtn = document.getElementById("fs-btn");
+  var qualityLabel = document.getElementById("quality-label");
 
   function authUrl(path) {
     return path + (path.indexOf("?") >= 0 ? "&" : "?") + "token=" + encodeURIComponent(token);
@@ -2655,6 +3167,11 @@ svg { display: block; flex: none; }
   }
 
   /* ---------- 播放器 ---------- */
+  // MSE 转码播放 (ADR 0013): H.264 High 4.2 + AAC-LC, 与服务端 ffmpeg 参数对应。
+  var MSE_MIME = 'video/mp4; codecs="avc1.64002A, mp4a.40.2"';
+  // 预读上限 (秒): 缓冲区已经跑在播放点前面这么多时就暂停读网络, 防 OOM。
+  var TRANSCODE_BUFFER_AHEAD = 30;
+  var capabilitiesState = { loaded: false, promise: null, transcode: false, ffmpeg: false, ffprobe: false };
   var playerState = {
     lastFile: null,
     duration: 0,
@@ -2662,10 +3179,70 @@ svg { display: block; flex: none; }
     hasSrc: false,
     dragging: false,
     lastSeekTarget: null,
-    lastSeekAt: 0
+    lastSeekAt: 0,
+    dragWasPlaying: false,
+    mode: "direct",
+    offset: 0
   };
+  var transcode = { generation: 0, session: null };
   var stageBgSrc = "";
   var detailSeq = 0;
+
+  function loadCapabilities() {
+    if (capabilitiesState.promise) return capabilitiesState.promise;
+    capabilitiesState.promise = fetchApi("/api/capabilities").then(function (data) {
+      capabilitiesState.transcode = Boolean(data && data.transcode);
+      capabilitiesState.ffmpeg = Boolean(data && data.ffmpeg);
+      capabilitiesState.ffprobe = Boolean(data && data.ffprobe);
+      capabilitiesState.loaded = true;
+      return capabilitiesState;
+    }).catch(function () {
+      // 能力接口拿不到时按「不能转码」降级, 直连文件不受影响
+      capabilitiesState.loaded = true;
+      return capabilitiesState;
+    });
+    return capabilitiesState.promise;
+  }
+  function fileNeedsTranscode(file) {
+    return Boolean(file) && file.directPlay === false;
+  }
+  function isCurrentSession(session) {
+    return Boolean(session) && transcode.session === session && session.generation === transcode.generation;
+  }
+  function absCurrentTime() {
+    var current = isFinite(player.currentTime) ? player.currentTime : 0;
+    return playerState.mode === "transcode" ? playerState.offset + current : current;
+  }
+  function setQualityLabel() {
+    qualityLabel.textContent = playerState.mode === "transcode" ? "自动转码" : "原文件直连";
+  }
+
+  /**
+   * 停掉当前转码会话: 中止 fetch、释放 MediaSource/objectURL、清定时器。
+   * 先 bump generation, 旧会话的所有回调从此失效, 不会污染新状态。
+   */
+  function stopTranscode() {
+    transcode.generation++;
+    var session = transcode.session;
+    transcode.session = null;
+    playerState.offset = 0;
+    if (!session) return;
+    session.aborted = true;
+    if (session.roomTimer) { clearTimeout(session.roomTimer); session.roomTimer = null; }
+    if (session.roomResolve) { try { session.roomResolve(); } catch (err) {} }
+    if (session.resolveAppend) { try { session.resolveAppend(); } catch (err) {} }
+    try { session.controller.abort(); } catch (err) {}
+    if (session.reader && session.reader.cancel) {
+      try {
+        var canceled = session.reader.cancel();
+        if (canceled && canceled.catch) canceled.catch(function () {});
+      } catch (err) {}
+    }
+    try {
+      if (session.mediaSource && session.mediaSource.readyState === "open") session.mediaSource.endOfStream();
+    } catch (err) {}
+    try { URL.revokeObjectURL(session.objectUrl); } catch (err) {}
+  }
 
   function setBuffering(visible) {
     playerBuffer.hidden = !visible;
@@ -2706,7 +3283,9 @@ svg { display: block; flex: none; }
     if (!duration || !isFinite(duration) || duration <= 0) return 0;
     var ranges = player.buffered;
     if (!ranges || !ranges.length) return 0;
-    var current = player.currentTime || 0;
+    // 转码模式下 video.currentTime / buffered 都是相对本次转码起点的, 要加上 offset 才是绝对时间
+    var offset = playerState.mode === "transcode" ? playerState.offset : 0;
+    var current = isFinite(player.currentTime) ? player.currentTime : 0;
     var best = 0;
     for (var i = 0; i < ranges.length; i++) {
       var start = ranges.start(i);
@@ -2718,16 +3297,43 @@ svg { display: block; flex: none; }
         if (ranges.start(j) >= current) { best = ranges.end(j); break; }
       }
     }
-    return Math.min(1, best / duration);
+    return Math.min(1, (best + offset) / duration);
   }
   function syncTimeUi() {
     var duration = playerState.duration;
-    var current = isFinite(player.currentTime) ? player.currentTime : 0;
+    var current = absCurrentTime();
     timeCurrent.textContent = formatTime(current);
     timeTotal.textContent = "/ " + (duration > 0 ? formatTime(duration) : "--:--");
     if (!playerState.dragging) setTimeline(current, duration, computeBuffered());
   }
   function cleanupPlayer() {
+    stopTranscode();
+    playerState.mode = "direct";
+    playerState.offset = 0;
+    playerState.hasSrc = false;
+    playerState.dragging = false;
+    playerState.lastSeekTarget = null;
+    playerState.dragWasPlaying = false;
+    playerState.duration = 0;
+    try { player.pause(); } catch (err) {}
+    player.removeAttribute("src");
+    try { player.load(); } catch (err) {}
+    playerBox.classList.remove("has-src");
+    setQualityLabel();
+    setBuffering(false);
+    setError("");
+    timeCurrent.textContent = "00:00";
+    timeTotal.textContent = "/ --:--";
+    setTimeline(0, 0, 0);
+    updatePlayUi();
+  }
+
+  /* ---------- MSE 按需转码播放 ---------- */
+  function failSession(session, message) {
+    if (!isCurrentSession(session)) return;
+    stopTranscode();
+    playerState.mode = "direct";
+    playerState.offset = 0;
     playerState.hasSrc = false;
     playerState.dragging = false;
     playerState.lastSeekTarget = null;
@@ -2736,20 +3342,270 @@ svg { display: block; flex: none; }
     player.removeAttribute("src");
     try { player.load(); } catch (err) {}
     playerBox.classList.remove("has-src");
+    setQualityLabel();
     setBuffering(false);
-    setError("");
+    setError(message);
     timeCurrent.textContent = "00:00";
     timeTotal.textContent = "/ --:--";
     setTimeline(0, 0, 0);
     updatePlayUi();
   }
+  function bufferAheadSec() {
+    var ranges = player.buffered;
+    if (!ranges || !ranges.length) return 0;
+    var current = isFinite(player.currentTime) ? player.currentTime : 0;
+    for (var i = 0; i < ranges.length; i++) {
+      if (current >= ranges.start(i) - 0.25 && current <= ranges.end(i) + 0.25) {
+        return Math.max(0, ranges.end(i) - current);
+      }
+    }
+    return 0;
+  }
+  /** 缓冲区已经领先播放点足够多 (或会话已结束) 时才放行下一次读网络。 */
+  function waitForBufferRoom(session) {
+    return new Promise(function (resolve) {
+      var settle = function () {
+        if (session.roomTimer) { clearTimeout(session.roomTimer); session.roomTimer = null; }
+        session.roomResolve = null;
+        resolve();
+      };
+      session.roomResolve = settle;
+      var check = function () {
+        if (!isCurrentSession(session)) { settle(); return; }
+        if (bufferAheadSec() >= TRANSCODE_BUFFER_AHEAD) {
+          session.roomTimer = setTimeout(check, 400);
+          return;
+        }
+        settle();
+      };
+      check();
+    });
+  }
+  /** 把一块 fMP4 数据 append 进 SourceBuffer: 等 updateend, 处理 updating/QuotaExceeded。 */
+  function appendTranscodeChunk(session, chunk) {
+    return new Promise(function (resolve) {
+      if (!isCurrentSession(session) || !session.sourceBuffer) { resolve(); return; }
+      var sb = session.sourceBuffer;
+      var settled = false;
+      var finish = function () {
+        if (settled) return;
+        settled = true;
+        if (session.resolveAppend === finish) session.resolveAppend = null;
+        resolve();
+      };
+      session.resolveAppend = finish;
+      var write = function () {
+        if (!isCurrentSession(session) || !session.sourceBuffer) { finish(); return; }
+        try {
+          sb.appendBuffer(chunk);
+        } catch (err) {
+          if (err && err.name === "QuotaExceededError") {
+            var ct = isFinite(player.currentTime) ? player.currentTime : 0;
+            if (ct > 30) {
+              try {
+                sb.remove(0, ct - 10);
+                sb.addEventListener("updateend", write, { once: true });
+                return;
+              } catch (err2) {}
+            }
+            failSession(session, "浏览器播放缓冲已满，无法继续转码播放。");
+            finish();
+            return;
+          }
+          failSession(session, "转码数据写入失败：" + ((err && err.message) || "未知错误"));
+          finish();
+          return;
+        }
+        sb.addEventListener("updateend", function () { finish(); }, { once: true });
+      };
+      if (sb.updating) {
+        // 上一次 append 还没结束: 排队等 updateend 再写
+        sb.addEventListener("updateend", write, { once: true });
+      } else {
+        write();
+      }
+    });
+  }
+  /** 逐 chunk 读转码流并追加: 每块等 append 完成 + 预读够 30s 才读下一块 (自然背压)。 */
+  function pumpTranscode(session) {
+    if (!isCurrentSession(session) || !session.reader) return Promise.resolve();
+    return session.reader.read().then(function (result) {
+      if (!isCurrentSession(session)) return;
+      if (result.done) {
+        finishSession(session);
+        return;
+      }
+      var chunk = result.value;
+      if (!chunk || !chunk.byteLength) return pumpTranscode(session);
+      return appendTranscodeChunk(session, chunk).then(function () {
+        if (!isCurrentSession(session)) return;
+        return waitForBufferRoom(session).then(function () {
+          return pumpTranscode(session);
+        });
+      });
+    });
+  }
+  function finishSession(session) {
+    if (!isCurrentSession(session)) return;
+    session.ended = true;
+    setBuffering(false);
+    var sb = session.sourceBuffer;
+    var ms = session.mediaSource;
+    var tryEnd = function () {
+      if (!isCurrentSession(session)) return;
+      try {
+        if (ms.readyState === "open" && (!sb || !sb.updating)) ms.endOfStream();
+      } catch (err) {}
+      if (playerState.duration <= 0) {
+        // 服务端没给时长时, 用 MSE 算出的相对时长补上绝对总时长
+        var d = player.duration;
+        if (isFinite(d) && d > 0) {
+          playerState.duration = playerState.offset + d;
+          syncTimeUi();
+        }
+      }
+    };
+    if (sb && sb.updating) sb.addEventListener("updateend", tryEnd, { once: true });
+    else tryEnd();
+  }
+  function startTranscodeFetch(session, file, startSec) {
+    var url = authUrl("/transcode/" + encodeURIComponent(String(file.id)) + "?start=" + Math.max(0, startSec).toFixed(3));
+    fetch(url, { signal: session.controller.signal, cache: "no-store" }).then(function (res) {
+      if (!isCurrentSession(session)) return;
+      if (!res.ok) {
+        return res.text().then(function (text) {
+          var message = "转码播放失败 (" + res.status + ")";
+          if (text && text.length < 160 && text.indexOf("<") < 0) message += " " + text.trim();
+          throw new Error(message);
+        });
+      }
+      if (!res.body || typeof res.body.getReader !== "function") {
+        throw new Error("该浏览器不支持流式读取转码数据，无法转码播放。");
+      }
+      session.reader = res.body.getReader();
+      return pumpTranscode(session);
+    }).catch(function (err) {
+      if (!isCurrentSession(session)) return;
+      if (err && (err.name === "AbortError" || session.aborted)) return;
+      failSession(session, (err && err.message) ? err.message : "转码播放失败，请重试或改用外部播放器。");
+    });
+  }
+  /**
+   * 从 startSec (绝对秒) 重建 MediaSource + fetch 转码流。
+   * MSE 里的时间轴是相对的 (~0 开始), 用 playerState.offset = startSec 换算回绝对时间。
+   */
+  function startTranscode(file, startSec, autoPlay) {
+    if (!file) return;
+    var MS = window.MediaSource || window.WebKitMediaSource;
+    var typeOk = false;
+    if (MS && typeof MS.isTypeSupported === "function") {
+      try { typeOk = Boolean(MS.isTypeSupported(MSE_MIME)); } catch (err) { typeOk = false; }
+    }
+    if (!capabilitiesState.loaded || !capabilitiesState.transcode || !MS || !typeOk) {
+      var reason = !capabilitiesState.transcode
+        ? "电脑端未找到 ffmpeg，无法转码播放；可复制直链用 VLC / MX。"
+        : "当前浏览器不支持 MSE 转码播放；可复制直链用 VLC / MX。";
+      cleanupPlayer();
+      playerState.lastFile = file;
+      playerBox.classList.add("has-src");
+      setBuffering(false);
+      setError(reason);
+      updatePlayUi();
+      return;
+    }
+    var totalSec = Number(file.durationSec);
+    if (!isFinite(totalSec) || totalSec <= 0) totalSec = 0;
+    var start = isFinite(startSec) && startSec > 0 ? startSec : 0;
+    if (totalSec > 0) start = Math.min(start, Math.max(0, totalSec - 0.5));
+
+    stopTranscode();
+    var generation = ++transcode.generation;
+    playerState.lastFile = file;
+    playerState.mode = "transcode";
+    playerState.hasSrc = true;
+    playerState.dragging = false;
+    playerState.lastSeekTarget = null;
+    playerState.dragWasPlaying = false;
+    playerState.offset = start;
+    playerState.duration = totalSec;
+    setError("");
+    try { player.pause(); } catch (err) {}
+    player.removeAttribute("src");
+    try { player.load(); } catch (err) {}
+    playerBox.classList.add("has-src");
+    setQualityLabel();
+    setBuffering(true);
+    timeCurrent.textContent = formatTime(start);
+    timeTotal.textContent = "/ " + (totalSec > 0 ? formatTime(totalSec) : "--:--");
+    setTimeline(start, totalSec, 0);
+
+    var mediaSource = new MS();
+    var objectUrl = URL.createObjectURL(mediaSource);
+    var session = {
+      generation: generation,
+      mediaSource: mediaSource,
+      objectUrl: objectUrl,
+      controller: new AbortController(),
+      reader: null,
+      sourceBuffer: null,
+      autoPlay: Boolean(autoPlay),
+      ended: false,
+      aborted: false,
+      roomTimer: null,
+      roomResolve: null,
+      resolveAppend: null
+    };
+    transcode.session = session;
+
+    mediaSource.addEventListener("sourceopen", function () {
+      if (!isCurrentSession(session)) return;
+      if (playerState.duration > 0) {
+        try { mediaSource.duration = Math.max(0.1, playerState.duration - playerState.offset); } catch (err) {}
+      }
+      try {
+        session.sourceBuffer = mediaSource.addSourceBuffer(MSE_MIME);
+      } catch (err) {
+        failSession(session, "无法创建 MSE 播放缓冲（浏览器不支持 H.264 High / AAC 解码）。");
+        return;
+      }
+      startTranscodeFetch(session, file, playerState.offset);
+    });
+
+    player.src = objectUrl;
+    player.playbackRate = playerState.rate;
+    try { player.load(); } catch (err) {}
+    if (session.autoPlay) {
+      var attempt = player.play();
+      if (attempt && attempt.catch) attempt.catch(function () {});
+    }
+    updatePlayUi();
+  }
+
   function playFile(file) {
     if (!file) return;
+    if (fileNeedsTranscode(file)) {
+      if (!capabilitiesState.loaded) {
+        // 能力还没探回来: 先拉一次再决定, 不直接报错
+        playerState.lastFile = file;
+        setBuffering(true);
+        loadCapabilities().then(function () {
+          if (playerState.lastFile === file) playFile(file);
+        });
+        return;
+      }
+      startTranscode(file, 0, true);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
+    stopTranscode();
     playerState.lastFile = file;
+    playerState.mode = "direct";
+    playerState.offset = 0;
     playerState.hasSrc = true;
     playerState.dragging = false;
     playerState.lastSeekTarget = null;
     playerState.duration = 0;
+    setQualityLabel();
     setError("");
     try { player.pause(); } catch (err) {}
     player.removeAttribute("src");
@@ -2783,6 +3639,14 @@ svg { display: block; flex: none; }
   function setCurrentTime(target) {
     if (!playerState.duration || playerState.duration <= 0) return;
     var clamped = Math.min(playerState.duration, Math.max(0, target));
+    if (playerState.mode === "transcode") {
+      // 转码模式没法在已下载的流里跳: 从目标秒重建一个转码会话
+      var wasPlaying = !player.paused && !player.ended;
+      playerState.dragging = false;
+      playerState.lastSeekTarget = null;
+      startTranscode(playerState.lastFile, clamped, wasPlaying);
+      return;
+    }
     try { player.currentTime = clamped; } catch (err) {}
     syncTimeUi();
   }
@@ -2805,10 +3669,16 @@ svg { display: block; flex: none; }
     playerState.dragging = false;
     var target = playerState.lastSeekTarget;
     playerState.lastSeekTarget = null;
+    var wasPlaying = playerState.dragWasPlaying;
+    playerState.dragWasPlaying = false;
+    try { timeline.releasePointerCapture(event.pointerId); } catch (err) {}
     if (target !== null && playerState.duration > 0) {
+      if (playerState.mode === "transcode") {
+        startTranscode(playerState.lastFile, target, wasPlaying);
+        return;
+      }
       try { player.currentTime = target; } catch (err) {}
     }
-    try { timeline.releasePointerCapture(event.pointerId); } catch (err) {}
     syncTimeUi();
   }
 
@@ -2817,7 +3687,7 @@ svg { display: block; flex: none; }
   playToggleBtn.addEventListener("click", togglePlay);
   back10Btn.addEventListener("click", function () {
     if (!playerState.hasSrc) return;
-    setCurrentTime((player.currentTime || 0) - 10);
+    setCurrentTime(absCurrentTime() - 10);
   });
   speedBtn.addEventListener("click", function () {
     var idx = RATES.indexOf(playerState.rate);
@@ -2831,6 +3701,7 @@ svg { display: block; flex: none; }
     if (!playerState.duration || playerState.duration <= 0) return;
     event.preventDefault();
     playerState.dragging = true;
+    playerState.dragWasPlaying = !player.paused && !player.ended;
     try { timeline.setPointerCapture(event.pointerId); } catch (err) {}
     previewSeek(timelineRatio(event.clientX));
   });
@@ -2838,6 +3709,8 @@ svg { display: block; flex: none; }
     if (!playerState.dragging) return;
     event.preventDefault();
     previewSeek(timelineRatio(event.clientX));
+    // 转码模式不能在已下载的流里直接 currentTime 跳: 松手时才重建会话, 拖动中只预览
+    if (playerState.mode === "transcode") return;
     var now = Date.now();
     if (now - playerState.lastSeekAt > 80 && playerState.lastSeekTarget !== null) {
       playerState.lastSeekAt = now;
@@ -2848,8 +3721,8 @@ svg { display: block; flex: none; }
   timeline.addEventListener("pointercancel", endTimelineDrag);
   timeline.addEventListener("keydown", function (event) {
     if (!playerState.duration || playerState.duration <= 0) return;
-    if (event.key === "ArrowLeft") { event.preventDefault(); setCurrentTime((player.currentTime || 0) - 5); }
-    else if (event.key === "ArrowRight") { event.preventDefault(); setCurrentTime((player.currentTime || 0) + 5); }
+    if (event.key === "ArrowLeft") { event.preventDefault(); setCurrentTime(absCurrentTime() - 5); }
+    else if (event.key === "ArrowRight") { event.preventDefault(); setCurrentTime(absCurrentTime() + 5); }
     else if (event.key === "Home") { event.preventDefault(); setCurrentTime(0); }
     else if (event.key === "End") { event.preventDefault(); setCurrentTime(playerState.duration - 0.1); }
   });
@@ -2870,6 +3743,10 @@ svg { display: block; flex: none; }
   player.addEventListener("error", function () {
     setBuffering(false);
     if (!playerState.hasSrc) return;
+    if (playerState.mode === "transcode") {
+      if (transcode.session) failSession(transcode.session, "转码播放中断，请重试或复制直链用 VLC / MX。");
+      return;
+    }
     setError("无法播放这个文件，可能文件损坏或浏览器不支持该格式。");
     updatePlayUi();
   });
@@ -2882,7 +3759,7 @@ svg { display: block; flex: none; }
   player.addEventListener("progress", function () {
     if (playerState.dragging) return;
     if (!playerState.duration) return;
-    setTimeline(player.currentTime || 0, playerState.duration, computeBuffered());
+    setTimeline(absCurrentTime(), playerState.duration, computeBuffered());
   });
   player.addEventListener("play", updatePlayUi);
   player.addEventListener("pause", updatePlayUi);
@@ -2893,9 +3770,21 @@ svg { display: block; flex: none; }
   });
   function onDuration() {
     var d = player.duration;
+    if (playerState.mode === "transcode") {
+      // 转码模式下 video.duration 是相对本次起点的; 已知总时长时不能被它覆盖
+      if (playerState.duration > 0) {
+        syncTimeUi();
+        return;
+      }
+      if (isFinite(d) && d > 0) playerState.duration = playerState.offset + d;
+      syncTimeUi();
+      return;
+    }
     playerState.duration = isFinite(d) && d > 0 ? d : 0;
     syncTimeUi();
   }
+  // 关页/退后台时主动断掉转码会话, 服务端随之杀掉 ffmpeg
+  window.addEventListener("pagehide", function () { stopTranscode(); });
 
   if (!document.pictureInPictureEnabled || typeof player.requestPictureInPicture !== "function") {
     pipBtn.hidden = true;
@@ -2998,8 +3887,17 @@ svg { display: block; flex: none; }
     bits.push(formatSize(file.size));
     if (file.season !== null && file.season !== undefined) bits.push("S" + pad2(file.season));
     if (file.episode !== null && file.episode !== undefined) bits.push("E" + pad2(file.episode));
-    bits.push("直连播放");
+    var needsTranscode = file.directPlay === false;
+    if (needsTranscode) bits.push(capabilitiesState.transcode ? "浏览器转码播放" : "需转码（未找到 ffmpeg）");
+    else bits.push("直连播放");
     info.appendChild(el("div", "file-meta", bits.join(" · ")));
+    if (needsTranscode) {
+      if (capabilitiesState.transcode) {
+        info.appendChild(el("div", "file-hint", "浏览器不支持原编码，播放时自动转码；VLC / MX 可直接用直链。"));
+      } else {
+        info.appendChild(el("div", "file-hint is-error", "电脑端未找到 ffmpeg，无法转码播放；可复制直链用 VLC / MX。"));
+      }
+    }
     row.appendChild(info);
 
     var actions = el("div", "file-actions");
@@ -3117,14 +4015,18 @@ svg { display: block; flex: none; }
     detailBody.appendChild(el("div", "empty", "加载中…"));
     fetchApi("/api/item?key=" + encodeURIComponent(key)).then(function (item) {
       if (seq !== detailSeq) return;
-      detailCrumb.textContent = item.number || key;
-      stageNum.textContent = posterNumText(item);
-      stageTitle.textContent = posterTitle(item);
-      setStageBg(item.panorama || item.cover);
-      var files = item.files || [];
-      playerState.lastFile = files.length > 0 ? files[0] : null;
-      updatePlayUi();
-      renderDetail(item, files);
+      // 等能力接口回来再渲染文件行, 才能准确显示「自动转码 / 未找到 ffmpeg」
+      return loadCapabilities().then(function () {
+        if (seq !== detailSeq) return;
+        detailCrumb.textContent = item.number || key;
+        stageNum.textContent = posterNumText(item);
+        stageTitle.textContent = posterTitle(item);
+        setStageBg(item.panorama || item.cover);
+        var files = item.files || [];
+        playerState.lastFile = files.length > 0 ? files[0] : null;
+        updatePlayUi();
+        renderDetail(item, files);
+      });
     }).catch(function (err) {
       if (seq !== detailSeq) return;
       clear(detailBody);
@@ -3223,6 +4125,7 @@ svg { display: block; flex: none; }
 
   updateFilterButton();
   updatePlayUi();
+  loadCapabilities();
   renderNav();
   renderQuickChips();
   updateHeader();

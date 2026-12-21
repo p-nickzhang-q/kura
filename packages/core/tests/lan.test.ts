@@ -4,9 +4,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   LAN_FILE_CACHE_CONTROL,
+  LAN_TRANSCODE_HEADERS,
   authorizeLanRequest,
   buildLanEtag,
   buildLanUrls,
+  buildTranscodeArgs,
+  clampTranscodeStart,
+  classifyDirectPlay,
   classifyLanRoute,
   contentTypeForPath,
   generateLanToken,
@@ -19,12 +23,16 @@ import {
   listLanItems,
   localIPv4Addresses,
   matchesIfNoneMatch,
+  parseFfprobeJson,
   parseFileId,
   parseHttpDateSeconds,
   parseLanFilters,
   parseRangeHeader,
   planLanFileResponse,
   resolveRegisteredVideoPath,
+  siblingProbeBinary,
+  startLanServer,
+  type MediaProbeInfo,
 } from "../src/lan";
 import { loadSettings, maskSettings, saveSettings } from "../src/config";
 import { openRuntime } from "../src/runtime";
@@ -118,12 +126,17 @@ describe("路由与路径白名单", () => {
     expect(classifyLanRoute("/api/items")).toEqual({ name: "api-items" });
     expect(classifyLanRoute("/api/item")).toEqual({ name: "api-item" });
     expect(classifyLanRoute("/api/facets")).toEqual({ name: "api-facets" });
+    expect(classifyLanRoute("/api/capabilities")).toEqual({ name: "api-capabilities" });
     expect(classifyLanRoute("/image")).toEqual({ name: "image" });
     expect(classifyLanRoute("/video/12")).toEqual({ name: "video", id: 12 });
     expect(classifyLanRoute("/video/abc")).toEqual({ name: "video", id: null });
     expect(classifyLanRoute("/video/0")).toEqual({ name: "video", id: null });
     expect(classifyLanRoute("/video/12/extra")).toEqual({ name: "not-found" });
     expect(classifyLanRoute("/video/..%2F..%2Fetc%2Fpasswd")).toEqual({ name: "video", id: null });
+    expect(classifyLanRoute("/transcode/12")).toEqual({ name: "transcode", id: 12 });
+    expect(classifyLanRoute("/transcode/abc")).toEqual({ name: "transcode", id: null });
+    expect(classifyLanRoute("/transcode/12/extra")).toEqual({ name: "not-found" });
+    expect(classifyLanRoute("/transcode/..%2F..%2Fetc%2Fpasswd")).toEqual({ name: "transcode", id: null });
     expect(classifyLanRoute("/etc/passwd")).toEqual({ name: "not-found" });
     expect(parseFileId("7")).toBe(7);
     expect(parseFileId("-1")).toBeNull();
@@ -565,5 +578,182 @@ describe("文件缓存与条件请求", () => {
     expect(image.headers["Content-Length"]).toBe("1234");
     expect(image.headers["Cache-Control"]).toBe("private, max-age=3600");
     expect(image.headers["ETag"]).toBe(buildLanEtag(1234, mtimeMs));
+  });
+});
+
+describe("按需转码: 直连判定与 ffprobe 解析", () => {
+  const h264Aac: MediaProbeInfo = {
+    durationSec: 600,
+    videoCodec: "h264",
+    pixFmt: "yuv420p",
+    width: 1920,
+    height: 1080,
+    audioCodec: "aac",
+  };
+
+  test("mp4/m4v + h264 8-bit + aac/mp3/无音频 才直连", () => {
+    expect(classifyDirectPlay(h264Aac, "/movies/ABC-123/ABC-123.mp4")).toBe(true);
+    expect(classifyDirectPlay(h264Aac, "/movies/ABC-123/ABC-123.M4V")).toBe(true);
+    expect(classifyDirectPlay(h264Aac, "/movies/ABC-123/ABC-123.MP4")).toBe(true);
+    expect(classifyDirectPlay({ ...h264Aac, pixFmt: "yuvj420p" }, "a.mp4")).toBe(true);
+    expect(classifyDirectPlay({ ...h264Aac, audioCodec: "mp3" }, "a.mp4")).toBe(true);
+    expect(classifyDirectPlay({ ...h264Aac, audioCodec: null }, "a.mp4")).toBe(true);
+  });
+
+  test("hevc / 10-bit / 非 aac 音频 / 非 mp4 容器 一律不直连", () => {
+    // SNOS-503.mp4 这类: hev1 + yuv420p10le
+    const hevc10 = { ...h264Aac, videoCodec: "hevc", pixFmt: "yuv420p10le" };
+    expect(classifyDirectPlay(hevc10, "SNOS-503.mp4")).toBe(false);
+    expect(classifyDirectPlay({ ...h264Aac, pixFmt: "yuv420p10le" }, "a.mp4")).toBe(false);
+    expect(classifyDirectPlay({ ...h264Aac, pixFmt: null }, "a.mp4")).toBe(false);
+    expect(classifyDirectPlay({ ...h264Aac, videoCodec: "vp9" }, "a.mp4")).toBe(false);
+    expect(classifyDirectPlay({ ...h264Aac, audioCodec: "ac3" }, "a.mp4")).toBe(false);
+    expect(classifyDirectPlay({ ...h264Aac, audioCodec: "flac" }, "a.mp4")).toBe(false);
+    expect(classifyDirectPlay(h264Aac, "a.mkv")).toBe(false);
+    expect(classifyDirectPlay(h264Aac, "a.rmvb")).toBe(false);
+    expect(classifyDirectPlay(h264Aac, "a.avi")).toBe(false);
+    expect(classifyDirectPlay(h264Aac, "a.flv")).toBe(false);
+    expect(classifyDirectPlay(h264Aac, "a.webm")).toBe(false);
+    expect(classifyDirectPlay(h264Aac, "noext")).toBe(false);
+  });
+
+  test("ffprobe 不可用/失败时回退旧行为: mp4/m4v 直连, 其它转码", () => {
+    expect(classifyDirectPlay(null, "a.mp4")).toBe(true);
+    expect(classifyDirectPlay(null, "a.m4v")).toBe(true);
+    expect(classifyDirectPlay(null, "a.mkv")).toBe(false);
+    expect(classifyDirectPlay(null, "a.avi")).toBe(false);
+    expect(classifyDirectPlay(null, "a.rmvb")).toBe(false);
+  });
+
+  test("parseFfprobeJson: 取主视频流(跳过 attached_pic)、音频流与时长", () => {
+    const json = JSON.stringify({
+      format: { duration: "600.123" },
+      streams: [
+        { codec_type: "video", codec_name: "mjpeg", width: 600, height: 800, disposition: { attached_pic: 1 } },
+        { codec_type: "video", codec_name: "hevc", pix_fmt: "yuv420p10le", width: 1920, height: 1080 },
+        { codec_type: "audio", codec_name: "AAC", channels: 2 },
+      ],
+    });
+    const parsed = parseFfprobeJson(json);
+    expect(parsed).toEqual({
+      durationSec: 600.123,
+      videoCodec: "hevc",
+      pixFmt: "yuv420p10le",
+      width: 1920,
+      height: 1080,
+      audioCodec: "aac",
+    });
+    expect(classifyDirectPlay(parsed, "SNOS-503.mp4")).toBe(false);
+
+    // 无音频流 / 时长缺失 / 非 JSON / 空对象
+    const noAudio = parseFfprobeJson(
+      JSON.stringify({ streams: [{ codec_type: "video", codec_name: "h264", pix_fmt: "yuv420p", width: 1280, height: 720 }] }),
+    );
+    expect(noAudio?.audioCodec).toBeNull();
+    expect(noAudio?.durationSec).toBeNull();
+    expect(classifyDirectPlay(noAudio, "a.mp4")).toBe(true);
+    expect(parseFfprobeJson("not json")).toBeNull();
+    expect(parseFfprobeJson("{}")).toBeNull();
+    expect(parseFfprobeJson("[]")).toBeNull();
+  });
+});
+
+describe("按需转码: start 解析与 ffmpeg 参数", () => {
+  test("start 非负数字, 钳制到 [0, duration-0.5], 非法回退 0", () => {
+    expect(clampTranscodeStart(null, 600)).toBe(0);
+    expect(clampTranscodeStart("", 600)).toBe(0);
+    expect(clampTranscodeStart("abc", 600)).toBe(0);
+    expect(clampTranscodeStart("-5", 600)).toBe(0);
+    expect(clampTranscodeStart("0", 600)).toBe(0);
+    expect(clampTranscodeStart("NaN", 600)).toBe(0);
+    expect(clampTranscodeStart("Infinity", 600)).toBe(0);
+    expect(clampTranscodeStart("12.5", 600)).toBe(12.5);
+    expect(clampTranscodeStart(30, 600)).toBe(30);
+    expect(clampTranscodeStart("700", 600)).toBe(599.5);
+    expect(clampTranscodeStart("1", 0.2)).toBe(0);
+    // 服务端不知道时长时只拦一个离谱上界
+    expect(clampTranscodeStart("999999", null)).toBe(24 * 3600);
+    expect(clampTranscodeStart("12.345", null)).toBe(12.345);
+  });
+
+  test("buildTranscodeArgs: -ss 在 -i 前, 输出 fMP4 到 pipe:1", () => {
+    const args = buildTranscodeArgs({ inputPath: "/movies/A B/SNOS-503.mp4", startSec: 12.5, width: 1920 });
+    expect(Array.isArray(args)).toBe(true);
+    // 数组传参: 带空格/引号的路径仍是单个 argv 元素, 不经 shell
+    expect(args).toContain("/movies/A B/SNOS-503.mp4");
+    const ssIndex = args.indexOf("-ss");
+    const inputIndex = args.indexOf("-i");
+    expect(ssIndex).toBeGreaterThan(-1);
+    expect(inputIndex).toBeGreaterThan(ssIndex);
+    expect(args[ssIndex + 1]).toBe("12.500");
+    expect(args[inputIndex + 1]).toBe("/movies/A B/SNOS-503.mp4");
+
+    const joined = args.join(" ");
+    expect(joined).toContain("-hide_banner -loglevel error -nostdin");
+    expect(joined).toContain("-map 0:v:0? -map 0:a:0?");
+    expect(joined).toContain("-c:v libx264 -preset veryfast -crf 23 -pix_fmt yuv420p -profile:v high -level:v 4.2");
+    expect(joined).toContain("-g 48 -keyint_min 48 -sc_threshold 0");
+    expect(joined).toContain("-c:a aac -b:a 128k -ac 2");
+    expect(joined).toContain("-movflags frag_keyframe+empty_moov+default_base_moof");
+    expect(args.slice(-3)).toEqual(["-f", "mp4", "pipe:1"]);
+    // 1080p 及以下不加缩放滤镜
+    expect(args).not.toContain("-vf");
+    expect(args[args.indexOf("-ss") + 1]).not.toContain("NaN");
+  });
+
+  test("start 为 0 输出 0.000; 4K 源降 1080p", () => {
+    const args = buildTranscodeArgs({ inputPath: "a.mkv", startSec: 0, width: 3840 });
+    expect(args[args.indexOf("-ss") + 1]).toBe("0.000");
+    expect(args[args.indexOf("-vf") + 1]).toBe("scale=1920:-2");
+    // 非法 start 当作 0
+    const bad = buildTranscodeArgs({ inputPath: "a.mkv", startSec: Number.NaN });
+    expect(bad[bad.indexOf("-ss") + 1]).toBe("0.000");
+    // 探测不到宽度时不加滤镜
+    expect(buildTranscodeArgs({ inputPath: "a.mkv", startSec: 0 })).not.toContain("-vf");
+  });
+
+  test("转码响应头与 ffprobe 兄弟路径", () => {
+    expect(LAN_TRANSCODE_HEADERS).toEqual({
+      "Content-Type": "video/mp4",
+      "Cache-Control": "no-store",
+      "Accept-Ranges": "none",
+    });
+    expect(siblingProbeBinary("/usr/bin/ffmpeg")).toBe("/usr/bin/ffprobe");
+    expect(siblingProbeBinary("/opt/ffmpeg/bin/ffmpeg.exe")).toBe("/opt/ffmpeg/bin/ffprobe.exe");
+  });
+});
+
+describe("按需转码: 新路由的 token 鉴权", () => {
+  test("authorizeLanRequest 覆盖 /api/capabilities 与 /transcode/:id", () => {
+    const token = generateLanToken();
+    expect(authorizeLanRequest(`/api/capabilities?token=${encodeURIComponent(token)}`, token)).toBe(true);
+    expect(authorizeLanRequest("/api/capabilities", token)).toBe(false);
+    expect(authorizeLanRequest("/api/capabilities?token=wrong", token)).toBe(false);
+    expect(authorizeLanRequest(`/transcode/7?token=${encodeURIComponent(token)}&start=12`, token)).toBe(true);
+    expect(authorizeLanRequest("/transcode/7?start=12", token)).toBe(false);
+    expect(authorizeLanRequest("/transcode/7?token=wrong&start=12", token)).toBe(false);
+  });
+
+  test("无 token 的 /api/capabilities 与 /transcode/:id 先返回 404, 不泄露路由存在", async () => {
+    const token = generateLanToken();
+    // 这几个请求在鉴权阶段就被挡下, 不会碰 DB / ffmpeg, 所以用最小桩
+    const rt = { db: { all: () => [], get: () => null } } as never;
+    const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+    try {
+      const base = `http://127.0.0.1:${info.port}`;
+      const noTokenCaps = await fetch(`${base}/api/capabilities`);
+      expect(noTokenCaps.status).toBe(404);
+      const noTokenTranscode = await fetch(`${base}/transcode/1?start=10`);
+      expect(noTokenTranscode.status).toBe(404);
+      const caps = await fetch(`${base}/api/capabilities?token=${encodeURIComponent(token)}`);
+      expect(caps.status).toBe(200);
+      const body = (await caps.json()) as { ffmpeg: boolean; ffprobe: boolean; transcode: boolean };
+      expect(typeof body.ffmpeg).toBe("boolean");
+      expect(typeof body.ffprobe).toBe("boolean");
+      expect(typeof body.transcode).toBe("boolean");
+      expect(body.transcode).toBe(body.ffmpeg);
+    } finally {
+      await info.close();
+    }
   });
 });
