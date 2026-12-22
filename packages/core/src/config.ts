@@ -68,6 +68,12 @@ export interface Settings {
    */
   lanPlay: boolean;
   /**
+   * 手机播放 / 网页按需转码的可选硬件编码 (NVENC / QSV / AMF), 默认关。
+   * 只用于视频全转码路径; 探测失败或运行期失败自动回退 libx264。只能在本机设置里改,
+   * LAN HTTP API 没有修改入口。
+   */
+  lanHardwareTranscode: boolean;
+  /**
    * 手机播放的访问 token。密码学随机生成后沿用 config.json (0600) 持久化;
    * 任何日志 / CLI / 界面回显只给脱敏值 (完整链接只在设置页的访问地址里出现)。
    */
@@ -97,6 +103,7 @@ export const EMPTY_SETTINGS: Settings = {
   crackedKeywords: [...DEFAULT_CRACKED_KEYWORDS],
   javdbCookie: "",
   lanPlay: false,
+  lanHardwareTranscode: false,
   lanToken: "",
 };
 
@@ -132,6 +139,7 @@ export function loadSettings(paths: Paths): Settings {
       javdbCookie: normalizeCookie(raw.javdbCookie),
       // 老配置没有这两项: 默认关闭且没有 token (打开开关时才生成)。
       lanPlay: raw.lanPlay === true,
+      lanHardwareTranscode: raw.lanHardwareTranscode === true,
       lanToken: typeof raw.lanToken === "string" ? raw.lanToken.trim() : "",
     };
   } catch {
@@ -154,6 +162,7 @@ export function saveSettings(
     crackedKeywords?: string[];
     javdbCookie?: string;
     lanPlay?: boolean;
+    lanHardwareTranscode?: boolean;
     lanToken?: string;
   },
 ): Settings {
@@ -181,6 +190,10 @@ export function saveSettings(
         ? normalizeCookie(patch.javdbCookie)
         : current.javdbCookie,
     lanPlay: patch.lanPlay !== undefined ? patch.lanPlay : Boolean(current.lanPlay),
+    lanHardwareTranscode:
+      patch.lanHardwareTranscode !== undefined
+        ? patch.lanHardwareTranscode === true
+        : Boolean(current.lanHardwareTranscode),
     // token 不是用户手填的密钥, 但同样不能被脱敏回显值覆盖。
     lanToken: isMasked(patch.lanToken)
       ? current.lanToken
@@ -291,6 +304,7 @@ export function maskSettings(settings: Settings): Settings {
     // 代理地址不含密钥, 原样展示便于排障。
     proxy: settings.proxy,
     lanPlay: Boolean(settings.lanPlay),
+    lanHardwareTranscode: Boolean(settings.lanHardwareTranscode),
     lanToken: maskSecret(settings.lanToken ?? ""),
   };
 }

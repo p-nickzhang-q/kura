@@ -53,8 +53,8 @@ android {
         applicationId = "com.kura.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 676
-        versionName = "0.6.76"
+        versionCode = 677
+        versionName = "0.6.77"
     }
 
     signingConfigs {

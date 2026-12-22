@@ -24,7 +24,9 @@ export {
   parseRangeHeader,
   resolveItemImagePath,
   resolveRegisteredVideoPath,
+  resetLanHardwareEncoderCache,
   startLanServer,
+  warmLanHardwareTranscode,
 } from "./lan";
 export type { LanImageKind, LanRoute, LanServerInfo, RangeParseResult } from "./lan";
 export {
