@@ -787,6 +787,8 @@ async function refreshAll(): Promise<void> {
   info.value = nextInfo ?? info.value;
   config.value = nextConfig ?? config.value;
   lanPlay.value = nextLanPlay ?? lanPlay.value;
+  // 重启后自动启动失败不能只留在设置页角落里; 首次刷新就把错误冒到可见位置。
+  if (nextLanPlay?.error) error.value = `手机播放启动失败: ${nextLanPlay.error}`;
   translateOn.value = config.value?.settings.translate ?? false;
   saveImagesOn.value = config.value?.settings.saveImages !== false;
   suggestAliasesOn.value = config.value?.settings.suggestAliases !== false;
@@ -3372,7 +3374,8 @@ async function toggleLanHardware(event: Event): Promise<void> {
 }
 
 async function toggleLanPlay(event: Event): Promise<void> {
-  const enabled = (event.target as HTMLInputElement).checked;
+  const input = event.target as HTMLInputElement;
+  const enabled = input.checked;
   lanBusy.value = true;
   try {
     const next = await run(enabled ? "开启手机播放" : "关闭手机播放", () =>
@@ -3380,15 +3383,22 @@ async function toggleLanPlay(event: Event): Promise<void> {
     );
     if (next) {
       lanPlay.value = next;
+      // 受控 checkbox 的原生状态在点击时已翻转; 即使 running 前后都是 false,
+      // 也要显式同步 DOM, 否则启动失败会看起来像"开关开着但服务没跑"。
+      input.checked = next.running === true;
       if (next.error) {
         error.value = `手机播放启动失败: ${next.error}`;
         note.value = null;
+      } else if (next.running) {
+        note.value = "手机播放已开启";
       } else {
-        note.value = enabled ? "手机播放已开启" : "手机播放已关闭";
+        note.value = "手机播放已关闭";
       }
     } else {
       // IPC 抛错时界面要回到真实状态, 不能留着一个勾不上的复选框。
-      lanPlay.value = (await window.kura.lanPlayStatus().catch(() => null)) ?? lanPlay.value;
+      const current = (await window.kura.lanPlayStatus().catch(() => null)) ?? lanPlay.value;
+      lanPlay.value = current;
+      input.checked = current?.running === true;
     }
   } finally {
     lanBusy.value = false;

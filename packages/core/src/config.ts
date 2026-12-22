@@ -78,6 +78,11 @@ export interface Settings {
    * 任何日志 / CLI / 界面回显只给脱敏值 (完整链接只在设置页的访问地址里出现)。
    */
   lanToken: string;
+  /**
+   * 上一次成功监听的实际端口 (ADR 0021)。合法区间 1024–65535; null = 还没记住。
+   * 下次启动优先尝试它, 避免安卓已保存的 baseURL 在重启后漂移。
+   */
+  lanPort: number | null;
 }
 
 /** 批量刮削并发: 默认值与允许区间。 */
@@ -89,6 +94,20 @@ export function normalizeScrapeConcurrency(value: unknown): number {
   const n = Number(value);
   if (!Number.isFinite(n)) return DEFAULT_SCRAPE_CONCURRENCY;
   return Math.min(MAX_SCRAPE_CONCURRENCY, Math.max(1, Math.floor(n)));
+}
+
+/** 手机播放端口合法区间: 避开特权端口 (1024 以下) 与非法端口。 */
+export const MIN_LAN_PORT = 1024;
+export const MAX_LAN_PORT = 65535;
+
+/** 是否为可保存/可优先尝试的合法手机播放端口 (整数 1024–65535)。 */
+export function isValidLanPort(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= MIN_LAN_PORT && value <= MAX_LAN_PORT;
+}
+
+/** 配置/旧客户端里可能缺失或写错的端口: 非法值一律收成 null, 不阻塞启动。 */
+export function normalizeLanPort(value: unknown): number | null {
+  return isValidLanPort(value) ? value : null;
 }
 
 export const EMPTY_SETTINGS: Settings = {
@@ -105,6 +124,7 @@ export const EMPTY_SETTINGS: Settings = {
   lanPlay: false,
   lanHardwareTranscode: false,
   lanToken: "",
+  lanPort: null,
 };
 
 export function settingsPath(paths: Paths): string {
@@ -141,6 +161,8 @@ export function loadSettings(paths: Paths): Settings {
       lanPlay: raw.lanPlay === true,
       lanHardwareTranscode: raw.lanHardwareTranscode === true,
       lanToken: typeof raw.lanToken === "string" ? raw.lanToken.trim() : "",
+      // 旧配置没有这一项, 或手改成非法值: 当作没记住, 走默认范围 + 系统分配。
+      lanPort: normalizeLanPort(raw.lanPort),
     };
   } catch {
     // 坏配置不能挡住启动: 退回空设置, 让调用方按"未配置"处理。
@@ -164,6 +186,7 @@ export function saveSettings(
     lanPlay?: boolean;
     lanHardwareTranscode?: boolean;
     lanToken?: string;
+    lanPort?: number | null;
   },
 ): Settings {
   const current = loadSettings(paths);
@@ -200,6 +223,8 @@ export function saveSettings(
       : patch.lanToken !== undefined
         ? patch.lanToken.trim()
         : current.lanToken,
+    // 端口不是密钥, 但同样不接受非法值: 非法写入清成 null, 不留下会崩绑定的数字。
+    lanPort: patch.lanPort !== undefined ? normalizeLanPort(patch.lanPort) : normalizeLanPort(current.lanPort),
   };
 
   mkdirSync(paths.dataDir, { recursive: true });
@@ -306,6 +331,7 @@ export function maskSettings(settings: Settings): Settings {
     lanPlay: Boolean(settings.lanPlay),
     lanHardwareTranscode: Boolean(settings.lanHardwareTranscode),
     lanToken: maskSecret(settings.lanToken ?? ""),
+    lanPort: normalizeLanPort(settings.lanPort),
   };
 }
 

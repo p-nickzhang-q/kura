@@ -34,6 +34,12 @@ import {
   type HardwareEncoder,
 } from "./hardware-encode";
 import type { Runtime } from "./runtime";
+import { normalizeLanPort } from "./config";
+import {
+  buildLanStartFailureMessage,
+  diagnoseWindowsLanPortOccupancy,
+  type LanPortOccupant,
+} from "./lan-port-diagnostic";
 import { listLibraries } from "./db/rows";
 import { CONTENT_TYPES, CONTENT_TYPE_LABEL, DOMAIN_LABEL } from "./domain/types";
 import { countItems, getItem, itemFacets, listItems, type ListItemOptions } from "./tasks/scrape";
@@ -2617,6 +2623,27 @@ export interface LanServerInfo {
   close(): Promise<void>;
 }
 
+export interface StartLanServerOptions {
+  token: string;
+  /** 固定范围起始端口; 缺省 DEFAULT_LAN_PORT。传 0 = 直接让系统分配端口。 */
+  port?: number;
+  /** 固定范围尝试个数; 缺省 LAN_PORT_ATTEMPTS。 */
+  portAttempts?: number;
+  /** 已保存的优先端口 (1024–65535); 非法值忽略, 失败后再走固定范围与系统分配。 */
+  preferredPort?: number | null;
+  host?: string;
+  /** 固定范围全部失败后是否让系统分配端口; 默认 true。 */
+  fallbackToEphemeral?: boolean;
+  /** 测试注入: 实际监听实现 (默认 node server.listen)。 */
+  listen?: (server: Server, port: number, host: string) => Promise<void>;
+  /** 测试注入: 平台判断/端口占用诊断; 默认仅 win32 做有界 netstat/tasklist。 */
+  platform?: NodeJS.Platform;
+  diagnosePortOccupancy?: (input: {
+    ports: readonly number[];
+    platform: NodeJS.Platform;
+  }) => Promise<LanPortOccupant[] | null>;
+}
+
 function listen(server: Server, port: number, host: string): Promise<void> {
   return new Promise((resolveListen, rejectListen) => {
     const onError = (err: Error): void => {
@@ -2633,67 +2660,187 @@ function listen(server: Server, port: number, host: string): Promise<void> {
   });
 }
 
-/** 启动内嵌服务; 默认端口被占用时自动顺序试后续端口。 */
+function errorCode(err: unknown): string | undefined {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : undefined;
+}
+
+function discardServer(server: Server): void {
+  // listen 失败后 server 没进入 listening, close 可能抛 ERR_SERVER_NOT_RUNNING; 清监听器防遗留。
+  server.removeAllListeners();
+  try {
+    server.close();
+  } catch {
+    // 忽略未运行/已关闭。
+  }
+  (server as Server & { closeAllConnections?: () => void }).closeAllConnections?.();
+  (server as Server & { closeIdleConnections?: () => void }).closeIdleConnections?.();
+}
+
+interface FixedPortPlan {
+  ports: number[];
+  rangeStart: number;
+  rangeEnd: number;
+  preferredPort: number | null;
+}
+
+/** 候选顺序: 已保存优先端口 → 固定范围 (默认 48620–48639) → 系统分配 0。 */
+function planFixedPorts(options: StartLanServerOptions): FixedPortPlan {
+  const attempts = options.portAttempts ?? LAN_PORT_ATTEMPTS;
+  if (!Number.isInteger(attempts) || attempts < 0) {
+    throw new AppError("局域网播放端口尝试次数无效", EXIT.INTERNAL);
+  }
+  const explicit = options.port;
+  if (explicit !== undefined && (!Number.isInteger(explicit) || explicit < 0 || explicit > 65535)) {
+    throw new AppError("局域网播放端口参数无效", EXIT.INTERNAL);
+  }
+  const preferred = normalizeLanPort(options.preferredPort);
+  // port=0 是"直接让系统给一个可用端口"的老用法 (测试也依赖), 不再叠默认范围。
+  if (explicit === 0) {
+    return { ports: [0], rangeStart: 0, rangeEnd: 0, preferredPort: null };
+  }
+  const rangeStart = explicit ?? DEFAULT_LAN_PORT;
+  const range: number[] = [];
+  for (let i = 0; i < attempts; i++) {
+    const port = rangeStart + i;
+    if (port > 65535) break;
+    if (port >= 1) range.push(port);
+  }
+  const rangeEnd = range.length > 0 ? range[range.length - 1]! : rangeStart - 1;
+  const ports = preferred !== null ? [preferred, ...range.filter((port) => port !== preferred)] : range;
+  return { ports, rangeStart, rangeEnd, preferredPort: preferred };
+}
+
+/**
+ * 启动内嵌服务。
+ *
+ * 端口选择: 优先已保存端口 (ADR 0021) → 默认 48620–48639 (兼容旧行为) →
+ * 固定范围全部 EADDRINUSE/EACCES 时让操作系统分配可用端口。绑定始终只监听 host
+ * (默认 0.0.0.0), token 鉴权/白名单/路由不变; 返回和 URL 都使用实际端口。
+ */
 export async function startLanServer(
   rt: Runtime,
-  options: { token: string; port?: number; portAttempts?: number; host?: string },
+  options: StartLanServerOptions,
 ): Promise<LanServerInfo> {
   if (!options.token) throw new AppError("手机播放缺少访问 token", EXIT.INTERNAL);
   // 先把 ffmpeg/ffprobe 探测一遍 (同步最多几秒), 别把首屏请求卡在探测上。
   detectTranscodeTools();
   // 可选硬编探测在后台跑, 不 await: 首次播放可能先用软件, 探测完成后后续会话再用硬编。
   if (rt.settings?.lanHardwareTranscode === true) warmLanHardwareTranscode(true);
-  const startPort = options.port ?? DEFAULT_LAN_PORT;
-  const attempts = options.portAttempts ?? LAN_PORT_ATTEMPTS;
+  const plan = planFixedPorts(options);
   const host = options.host ?? "0.0.0.0";
   const token = options.token;
-  let lastCode: string | undefined;
+  const listenImpl = options.listen ?? listen;
+  const platform = options.platform ?? process.platform;
+  const fallbackToEphemeral = options.fallbackToEphemeral !== false && !(plan.ports.length === 1 && plan.ports[0] === 0);
 
-  for (let i = 0; i < attempts; i++) {
-    const port = startPort + i;
-    const server = createServer((req, res) => {
+  const createLanHttpServer = (): Server =>
+    createServer((req, res) => {
       void handleLanRequest(rt, token, req, res).catch(() => {
         if (!res.headersSent) sendText(res, 500, "internal error", req.method === "HEAD");
         else res.destroy();
       });
     });
+
+  const succeed = (server: Server, boundPort: number): LanServerInfo => {
+    let address: ReturnType<Server["address"]> = null;
     try {
-      await listen(server, port, host);
+      address = server.address();
+      const actualPort = typeof address === "object" && address ? address.port : boundPort;
+      const addresses = localIPv4Addresses();
+      const built = buildLanUrls(actualPort, token, addresses);
+      let closed = false;
+      const close = (): Promise<void> => {
+        if (closed) return Promise.resolve();
+        closed = true;
+        // 服务关了就别留孤儿 HLS 预取 ffmpeg / 定时器
+        cancelAllHlsWork();
+        return new Promise((resolveClose) => {
+          let settled = false;
+          const done = (): void => {
+            if (settled) return;
+            settled = true;
+            resolveClose();
+          };
+          try {
+            server.close(done);
+          } catch {
+            done();
+          }
+          (server as Server & { closeAllConnections?: () => void }).closeAllConnections?.();
+          (server as Server & { closeIdleConnections?: () => void }).closeIdleConnections?.();
+        });
+      };
+      return { port: actualPort, urls: built.urls, hasLanAddress: built.hasLanAddress, close };
     } catch (err) {
-      lastCode = (err as { code?: string } | null)?.code;
-      try {
-        server.close();
-      } catch {
-        // 尚未 listen 成功, close 可能直接抛; 忽略。
-      }
+      discardServer(server);
+      throw err;
+    }
+  };
+
+  let lastCode: string | undefined;
+  for (const port of plan.ports) {
+    const server = createLanHttpServer();
+    try {
+      await listenImpl(server, port, host);
+    } catch (err) {
+      lastCode = errorCode(err);
+      discardServer(server);
       if (lastCode === "EADDRINUSE" || lastCode === "EACCES") continue;
       throw err;
     }
-
-    const address = server.address();
-    const actualPort = typeof address === "object" && address ? address.port : port;
-    const addresses = localIPv4Addresses();
-    const built = buildLanUrls(actualPort, token, addresses);
-    let closed = false;
-    const close = (): Promise<void> => {
-      if (closed) return Promise.resolve();
-      closed = true;
-      // 服务关了就别留孤儿 HLS 预取 ffmpeg / 定时器
-      cancelAllHlsWork();
-      return new Promise((resolveClose) => {
-        server.close(() => resolveClose());
-        (server as Server & { closeAllConnections?: () => void }).closeAllConnections?.();
-        (server as Server & { closeIdleConnections?: () => void }).closeIdleConnections?.();
-      });
-    };
-    return { port: actualPort, urls: built.urls, hasLanAddress: built.hasLanAddress, close };
+    return succeed(server, port);
   }
 
-  throw new AppError(
-    `局域网播放端口 ${startPort}–${startPort + attempts - 1} 都被占用，无法启动${lastCode ? ` (${lastCode})` : ""}`,
-    EXIT.RETRYABLE,
-    { startPort, attempts },
-  );
+  // 固定端口/优先端口全失败后, 先不 await 诊断 (诊断绝不能拖慢系统端口回退)。
+  const portsForDiagnostic = plan.ports.filter((port) => port > 0);
+  let diagnosticPromise: Promise<LanPortOccupant[] | null> | null = null;
+  if (portsForDiagnostic.length > 0) {
+    const diagnose = options.diagnosePortOccupancy
+      ?? ((input: { ports: readonly number[]; platform: NodeJS.Platform }) =>
+        diagnoseWindowsLanPortOccupancy({ ports: input.ports, platform: input.platform }));
+    diagnosticPromise = Promise.resolve()
+      .then(() => diagnose({ ports: portsForDiagnostic, platform }))
+      .catch(() => null);
+  }
+
+  if (fallbackToEphemeral) {
+    const server = createLanHttpServer();
+    try {
+      await listenImpl(server, 0, host);
+      // 系统分配成功: 不等待诊断 (有界后台自然结束), 直接用实际端口返回。
+      return succeed(server, 0);
+    } catch (err) {
+      lastCode = errorCode(err) ?? lastCode;
+      discardServer(server);
+    }
+  }
+
+  const occupants = diagnosticPromise ? await diagnosticPromise : null;
+  const explicitEphemeral = plan.ports.length === 1 && plan.ports[0] === 0;
+  const message = buildLanStartFailureMessage({
+    preferredPort: plan.preferredPort,
+    rangeStart: explicitEphemeral ? 0 : plan.rangeStart,
+    rangeEnd: explicitEphemeral ? -1 : plan.rangeEnd,
+    systemPortTried: fallbackToEphemeral || explicitEphemeral,
+    lastCode,
+    occupants: occupants ?? [],
+  });
+  throw new AppError(message, EXIT.RETRYABLE, {
+    startPort: plan.rangeStart,
+    attempts: plan.ports.length,
+    ...(lastCode ? { code: lastCode } : {}),
+    ...(occupants && occupants.length > 0
+      ? {
+          occupants: occupants.map((occupant) => ({
+            pid: occupant.pid,
+            ports: occupant.ports,
+            processName: occupant.processName,
+            kind: occupant.kind,
+          })),
+        }
+      : {}),
+  });
 }
 
 function sendText(res: ServerResponse, status: number, text: string, head = false): void {

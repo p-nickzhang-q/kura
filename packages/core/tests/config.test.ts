@@ -12,6 +12,7 @@ import {
   loadSettings,
   maskSecret,
   maskSettings,
+  normalizeLanPort,
   resolveDmmEnv,
   resolveTmdbEnv,
   resolveProxy,
@@ -267,5 +268,71 @@ describe("脱敏值不许写回配置", () => {
     // 真值照常写入
     saveSettings(paths, { tmdbApiKey: "another-real-key" });
     expect(loadSettings(paths).tmdbApiKey).toBe("another-real-key");
+  });
+});
+
+describe("手机播放记住的实际端口 (lanPort, ADR 0021)", () => {
+  test("旧配置没有该字段时默认为 null, 读写不破坏其他字段和脱敏", () => {
+    expect(EMPTY_SETTINGS.lanPort).toBeNull();
+    expect(loadSettings(paths).lanPort).toBeNull();
+
+    saveSettings(paths, { lanPlay: true, lanToken: "tok-secret", lanPort: 48620 });
+    const loaded = loadSettings(paths);
+    expect(loaded.lanPlay).toBe(true);
+    expect(loaded.lanToken).toBe("tok-secret");
+    expect(loaded.lanPort).toBe(48620);
+    // 端口不是密钥, 但脱敏输出要带上它且 token 仍脱敏
+    const masked = maskSettings(loaded);
+    expect(masked.lanPort).toBe(48620);
+    expect(masked.lanToken).not.toBe("tok-secret");
+
+    // 其它字段更新不冲掉端口; 关闭开关也不要求丢掉记住端口
+    saveSettings(paths, { proxy: "127.0.0.1:7890" });
+    expect(loadSettings(paths).lanPort).toBe(48620);
+    saveSettings(paths, { lanPlay: false });
+    expect(loadSettings(paths).lanPort).toBe(48620);
+    expect(loadSettings(paths).lanPlay).toBe(false);
+
+    // 显式 null 可以清掉
+    saveSettings(paths, { lanPort: null });
+    expect(loadSettings(paths).lanPort).toBeNull();
+  });
+
+  test("非法端口值一律规范为 null (读取与写入)", async () => {
+    expect(normalizeLanPort(1024)).toBe(1024);
+    expect(normalizeLanPort(65535)).toBe(65535);
+    for (const invalid of [0, -1, 80, 1023, 65536, 3.5, Number.NaN, Number.POSITIVE_INFINITY, "48620", null, undefined, true]) {
+      expect(normalizeLanPort(invalid)).toBeNull();
+    }
+
+    for (const invalid of [0, -1, 80, 1023, 65536, 3.5, "48620", null, true]) {
+      saveSettings(paths, { lanPort: invalid as never });
+      expect(loadSettings(paths).lanPort).toBeNull();
+    }
+
+    // 手改坏配置也不阻塞启动: 其它字段照常读, 端口视为没记住
+    await writeFile(
+      settingsPath(paths),
+      JSON.stringify({ proxy: "http://127.0.0.1:7890", lanPlay: true, lanPort: "48620" }),
+      "utf8",
+    );
+    const loaded = loadSettings(paths);
+    expect(loaded.proxy).toBe("http://127.0.0.1:7890");
+    expect(loaded.lanPlay).toBe(true);
+    expect(loaded.lanPort).toBeNull();
+  });
+
+  test("并发保存各自字段时按当前磁盘合并, 不会互相覆盖", async () => {
+    saveSettings(paths, { lanPort: 51234, lanPlay: true });
+    await Promise.all([
+      Promise.resolve().then(() => saveSettings(paths, { proxy: "http://127.0.0.1:7890" })),
+      Promise.resolve().then(() => saveSettings(paths, { lanPlay: true, lanPort: 52345 })),
+      Promise.resolve().then(() => saveSettings(paths, { tmdbApiKey: "real-key-abc" })),
+    ]);
+    const loaded = loadSettings(paths);
+    expect(loaded.proxy).toBe("http://127.0.0.1:7890");
+    expect(loaded.lanPort).toBe(52345);
+    expect(loaded.lanPlay).toBe(true);
+    expect(loaded.tmdbApiKey).toBe("real-key-abc");
   });
 });

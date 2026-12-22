@@ -28,7 +28,37 @@ export {
   startLanServer,
   warmLanHardwareTranscode,
 } from "./lan";
-export type { LanImageKind, LanRoute, LanServerInfo, RangeParseResult } from "./lan";
+export type {
+  LanImageKind,
+  LanRoute,
+  LanServerInfo,
+  RangeParseResult,
+  StartLanServerOptions,
+} from "./lan";
+export { LanServiceController, createLanServiceController } from "./lan-service";
+export type {
+  LanServerOverrides,
+  LanServiceOptions,
+  LanServiceSnapshot,
+  LanSettingsPatch,
+} from "./lan-service";
+export {
+  buildLanPortOccupants,
+  buildLanStartFailureMessage,
+  classifyLanPortProcessName,
+  diagnoseWindowsLanPortOccupancy,
+  parseWindowsNetstatListeners,
+  parseWindowsTasklistProcesses,
+  sanitizeProcessName,
+} from "./lan-port-diagnostic";
+export type {
+  ExecFileText,
+  LanPortDiagnosticOptions,
+  LanPortOccupant,
+  LanPortProcessKind,
+  LanStartFailureInput,
+  WindowsPortListener,
+} from "./lan-port-diagnostic";
 export {
   MAX_PLAYBACK_BODY_BYTES,
   PLAYBACK_FINISHED_RATIO,
@@ -51,7 +81,7 @@ export type {
   RecordPlaybackInput,
 } from "./playback";
 export { resolveLlm, resolveTmdbEnv, translateEnabled } from "./config";
-export { AUTO_PROXY, DEFAULT_SCRAPE_CONCURRENCY, EMPTY_SETTINGS, MAX_SCRAPE_CONCURRENCY, isDmmConfigured, loadSettings, maskSecret, maskSettings, normalizeCookie, normalizeScrapeConcurrency, proxyCandidates, resetProxyCache, resolveDmmEnv, resolveJavdbCookie, resolveProxy, resolveProxyUrl, saveSettings, settingsPath } from "./config";
+export { AUTO_PROXY, DEFAULT_SCRAPE_CONCURRENCY, EMPTY_SETTINGS, MAX_LAN_PORT, MAX_SCRAPE_CONCURRENCY, MIN_LAN_PORT, isDmmConfigured, isValidLanPort, loadSettings, maskSecret, maskSettings, normalizeCookie, normalizeLanPort, normalizeScrapeConcurrency, proxyCandidates, resetProxyCache, resolveDmmEnv, resolveJavdbCookie, resolveProxy, resolveProxyUrl, saveSettings, settingsPath } from "./config";
 export type { ProbeOptions } from "./config";
 export type { Settings } from "./config";
 export type { Paths } from "./paths";
