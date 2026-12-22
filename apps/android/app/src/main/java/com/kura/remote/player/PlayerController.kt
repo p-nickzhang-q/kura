@@ -35,6 +35,7 @@ import com.kura.remote.logic.DiagnosticsRow
 import com.kura.remote.logic.FailureKind
 import com.kura.remote.logic.HlsAvailability
 import com.kura.remote.logic.HlsAvailabilityCache
+import com.kura.remote.logic.PlaybackBufferPolicy
 import com.kura.remote.logic.PlaybackDiagnostics
 import com.kura.remote.logic.PlaybackDiagnosticsInput
 import com.kura.remote.logic.PlaybackFailure
@@ -68,15 +69,16 @@ data class SeekHudState(
  *
  * 播放源 (ADR 0016 + 播放优化阶段 1):
  * - 默认自动模式按本机 MediaCodec 真实解码能力 + 容器/音频/媒体信息选源, 兼容原画优先;
- *   设备解不了且 HLS 可用 (或旧端可尝试) 才走 `/hls/:id/index.m3u8` (H.264 High 4.2 + AAC, 4s 分段)。
+ *   设备解不了且 HLS 可用 (或旧端可尝试) 才走 `/hls/:id/index.m3u8` (H.264 High 4.2 + AAC, 2s 分段)。
  * - 自动模式下: 原画解码/解析失败且 HLS 可用 → 切兼容转码; HLS 失败 (含 404/503) → 回原画;
  *   单次会话每条路径最多尝试一次, 网络错误不来回切; 旧回调由 attempt token 隔离。
  * - 手动质量选择 (自动(推荐)/原画直连/兼容转码) 强制所选路径, 不自动切换; 不可用会给出原因。
  * - 切换源保留绝对进度、原播放/暂停意图、倍速、全屏; 未 READY 的续播失败不回写虚假进度。
- * - ExoPlayer 缓冲调大: min 30s / max 120s / 起播 4s / 重缓冲 8s (与网页端 MSE 120s 预读接近)。
- *   HLS 一段正好 4s: 起播等满一整段 (再攒一点) 才开声, 重缓冲后等 2 段再继续, 宁可多缓一下也不要
- *   播 4s 就卡一下; 直连 H264 多等 2s 起播也可以接受。
- *   LoadControl 是播放器级的, HlsMediaSource 与直连源都走同一套。
+ * - ExoPlayer 缓冲: min 30s / max 120s / 起播 2s / 重缓冲 4s / 30s 回看缓冲 (ADR 0023,
+ *   参数在 PlaybackBufferPolicy 纯 Kotlin 常量并单测锁定)。HLS 2s 一段: 首段转完即可达标起播,
+ *   重缓冲后攒 2 段 (4s) 再继续; 旧电脑端 4s 一段也能用同一门槛 (首段 4s 过 2s, 重缓冲一段过 4s)。
+ *   LoadControl 是播放器级的, HlsMediaSource 与直连源都走同一套; 回看缓冲只用已读入样本,
+ *   从关键帧保留 30s, 小幅后退不重新请求/不额外转码。
  * - UA 设为 KuraAndroid; 明文 HTTP 依赖 Manifest 的 usesCleartextTraffic。
  * - 进度语义与网页版/ADR 0014 同口径: 约每 5s、暂停、seek 去抖 400ms、播完、离开/onStop 都保存;
  *   已看 = finished=true 或 >=95%; 从头重播已看文件在 READY 后立刻置 finished=false。
@@ -320,11 +322,17 @@ class PlayerController(
         defaultSourceFactory = mediaSourceFactory
         // 显式 HlsMediaSource: 不依赖 DefaultMediaSourceFactory 对 .m3u8 的后缀推断
         hlsSourceFactory = HlsMediaSource.Factory(httpFactory)
+        val buffer = PlaybackBufferPolicy.loadControlConfig
         val loadControl = DefaultLoadControl.Builder()
-            // 与网页端 MSE 120s 预读对齐: min 30s / max 120s / 起播 4s / 重缓冲 8s。
-            // HLS 一段 4s: 起播至少缓满一段再开播, 重缓冲后缓 2 段 (8s) 再继续, 避免每 4s 卡一下。
-            .setBufferDurationsMs(30_000, 120_000, 4_000, 8_000)
-            .setPrioritizeTimeOverSizeThresholds(true)
+            // min 30s / max 120s / 起播 2s / 重缓冲 4s / 回看 30s (见 PlaybackBufferPolicy 口径说明)。
+            .setBufferDurationsMs(
+                buffer.minBufferMs,
+                buffer.maxBufferMs,
+                buffer.bufferForPlaybackMs,
+                buffer.bufferForPlaybackAfterRebufferMs,
+            )
+            .setBackBuffer(buffer.backBufferMs, buffer.retainBackBufferFromKeyframe)
+            .setPrioritizeTimeOverSizeThresholds(buffer.prioritizeTimeOverSizeThresholds)
             .build()
         val exo = ExoPlayer.Builder(context.applicationContext)
             .setMediaSourceFactory(mediaSourceFactory)
