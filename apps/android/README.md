@@ -4,7 +4,7 @@
 UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色设计，不是 WebView 套壳。
 只复用现有服务端接口（`/api/items`、`/api/facets`、`/api/item`、`/image`、`/video/:id`、`/hls/:id/...`、`/playback`）。
 不新增/修改网页代码；服务端 HLS 按需转码见 ADR 0016；应用内版本更新与第三方公益下载节点见
-[ADR 0017](../../docs/ADR/0017-安卓App应用内版本更新.md)。
+[ADR 0021](../../docs/ADR/0021-安卓App应用内版本更新.md)。
 
 ## 构建环境
 
