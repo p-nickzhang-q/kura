@@ -1,4 +1,4 @@
-# Kura Android（列表/详情/设置原生 + WebView 网页播放页；当前发布基线 v0.6.80）
+# Kura Android（列表/详情/设置原生 + WebView 网页播放页；当前发布基线 v0.6.81）
 
 面向局域网播放的 Kura 安卓客户端：**列表 / 详情 / 设置保持原生 Kotlin + Jetpack Compose**，
 UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色设计；**播放页自 ADR 0025 起改用受控全屏 WebView
@@ -68,7 +68,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
   $ANDROID_HOME/build-tools/35.0.0/zipalign -c -v 4 app/build/outputs/apk/release/app-release.apk
   ```
 
-- `versionCode` 随版本递增（当前 `680`，对应 `versionName 0.6.80`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
+- `versionCode` 随版本递增（当前 `681`，对应 `versionName 0.6.81`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
 
 APK 信息：包名 `com.kura.remote`，应用名 `Kura`，`minSdk 26`，`compileSdk/targetSdk 35`，
 启动 Activity `com.kura.remote.MainActivity`，无 ActionBar、深色主题、edge-to-edge，
