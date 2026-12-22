@@ -35,11 +35,12 @@ object PlaybackDiagnostics {
         if (activePath == null) return if (hasSource) "未知" else "尚未播放"
         return when (activePath) {
             SourcePath.DIRECT -> "原画直连"
+            SourcePath.PROGRESSIVE -> "流式转码（fMP4）"
             SourcePath.HLS -> when (serverMode) {
-                "remux" -> "无损重封装"
-                "audio-only" -> "仅转音频"
-                "transcode" -> "全转码"
-                else -> "兼容转码（旧版电脑端未细分）"
+                "remux" -> "HLS · 无损重封装"
+                "audio-only" -> "HLS · 仅转音频"
+                "transcode" -> "HLS · 全转码"
+                else -> "HLS 分段转码（旧版电脑端未细分）"
             }
         }
     }
@@ -50,11 +51,9 @@ object PlaybackDiagnostics {
         val sourceText = formatMedia(source)
         val outputText = when {
             input.activePath == SourcePath.DIRECT -> sourceText
-            input.activePath == SourcePath.HLS && input.serverInfo?.output != null ->
-                formatOutput(input.serverInfo.output)
-            input.activePath == SourcePath.HLS && input.serverInfo?.mode == null ->
-                "未知（旧版电脑端未提供）"
             input.serverInfo?.output != null -> formatOutput(input.serverInfo.output)
+            input.activePath == SourcePath.PROGRESSIVE || input.activePath == SourcePath.HLS ->
+                if (input.serverInfo?.mode == null) "未知（旧版电脑端未提供）" else "未知"
             else -> "未知"
         }
         val rows = ArrayList<DiagnosticsRow>()

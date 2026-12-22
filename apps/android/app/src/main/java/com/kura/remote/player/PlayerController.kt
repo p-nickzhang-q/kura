@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.net.Uri
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -25,7 +26,12 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.extractor.mp4.FragmentedMp4Extractor
+import androidx.media3.extractor.text.SubtitleParser
 import com.kura.remote.AppState
 import com.kura.remote.data.KuraApi
 import com.kura.remote.data.MediaFile
@@ -42,6 +48,8 @@ import com.kura.remote.logic.PlaybackFailure
 import com.kura.remote.logic.PlaybackLogic
 import com.kura.remote.logic.PlaybackPreference
 import com.kura.remote.logic.PlaybackSourceLogic
+import com.kura.remote.logic.ProgressiveAvailability
+import com.kura.remote.logic.ProgressivePlayback
 import com.kura.remote.logic.QualityOption
 import com.kura.remote.logic.SourceDecision
 import com.kura.remote.logic.SourcePath
@@ -57,6 +65,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 data class SeekHudState(
     val target: Double,
@@ -160,6 +169,7 @@ class PlayerController(
         get() = PlaybackSourceLogic.qualityPillLabel(preference, activePath)
 
     private var hlsSourceFactory: HlsMediaSource.Factory? = null
+    private var progressiveSourceFactory: ProgressiveMediaSource.Factory? = null
     private var defaultSourceFactory: DefaultMediaSourceFactory? = null
     private var activeListener: Player.Listener? = null
     private var selectionJob: Job? = null
@@ -191,6 +201,9 @@ class PlayerController(
     private var currentSessionId: String? = null
     private var playbackInfoJob: Job? = null
     private var hasStartedPlayback = false
+    /** 流式转码当前 HTTP 流起点（绝对秒）；非流式路径恒为 0。 */
+    private var streamOffsetSec = 0.0
+    private var attemptStartedElapsedMs = 0L
 
     private var releasedByStop = false
     private var resumePositionAfterStop = 0.0
@@ -210,19 +223,43 @@ class PlayerController(
     /** 画面上显示的绝对秒: 拖动/连续 ±10 预览优先于播放器当前位置。 */
     fun displayPosition(): Double = timelinePreview ?: scrubTarget ?: pendingSeekPreview ?: positionSec
 
-    /** 当前实际播放位置 (scrub 起点)。 */
+    /** 当前实际播放位置 (scrub 起点)。流式转码必须用 offset + 相对位置映射成绝对秒。 */
     fun currentAbsPosition(): Double {
         if (ended) return currentDuration()
+        val dur = currentDuration()
+        if (activePath == SourcePath.PROGRESSIVE) {
+            val p = player
+            val raw = if (readyForProgress && p != null && playbackState != Player.STATE_IDLE) {
+                ProgressivePlayback.toAbsolute(streamOffsetSec, p.currentPosition / 1000.0, dur)
+            } else {
+                positionSec
+            }
+            val finite = if (raw.isFinite()) raw else positionSec
+            return if (dur > 0) finite.coerceIn(0.0, dur) else finite.coerceAtLeast(0.0)
+        }
         val p = player
         val raw = if (readyForProgress && p != null && playbackState != Player.STATE_IDLE && p.currentPosition > 0L) {
             p.currentPosition / 1000.0
         } else {
             positionSec
         }
-        val dur = currentDuration()
         val finite = if (raw.isFinite()) raw else positionSec
         return if (dur > 0) finite.coerceIn(0.0, dur) else finite.coerceAtLeast(0.0)
     }
+
+    private fun sinceAttemptMs(): Long =
+        if (attemptStartedElapsedMs <= 0L) -1L else SystemClock.elapsedRealtime() - attemptStartedElapsedMs
+
+    private fun stateName(state: Int): String = when (state) {
+        Player.STATE_IDLE -> "IDLE"
+        Player.STATE_BUFFERING -> "BUFFERING"
+        Player.STATE_READY -> "READY"
+        Player.STATE_ENDED -> "ENDED"
+        else -> "OTHER($state)"
+    }
+
+    private fun progressiveAvailabilityFor(file: MediaFile): ProgressiveAvailability =
+        PlaybackSourceLogic.resolveProgressiveAvailability(file, detail.capabilities, hlsAvailabilityFor(file))
 
     init {
         mainScope.launch {
@@ -247,6 +284,12 @@ class PlayerController(
             override fun onPlaybackStateChanged(state: Int) {
                 if (!isCurrentAttempt(token, path)) return
                 playbackState = state
+                KuraPerf.log(
+                    "STATE",
+                    "state=${stateName(state)} path=$path relPos=${KuraPerf.sec(player?.currentPosition?.div(1000.0) ?: Double.NaN)}" +
+                        " absPos=${KuraPerf.sec(currentAbsPosition())} offset=${KuraPerf.sec(streamOffsetSec)}" +
+                        " bufferedAbs=${KuraPerf.sec(bufferedPositionSec)} t=+${sinceAttemptMs()}ms",
+                )
                 when (state) {
                     Player.STATE_BUFFERING -> {
                         if (hasStartedPlayback) rebufferCount += 1
@@ -282,6 +325,7 @@ class PlayerController(
             override fun onIsPlayingChanged(playing: Boolean) {
                 if (!isCurrentAttempt(token, path)) return
                 isPlaying = playing
+                KuraPerf.log("IS_PLAYING", "playing=$playing path=$path t=+${sinceAttemptMs()}ms")
                 val p = player
                 if (playing) {
                     hasStartedPlayback = true
@@ -305,6 +349,10 @@ class PlayerController(
 
             override fun onPlayerError(error: PlaybackException) {
                 if (!isCurrentAttempt(token, path)) return
+                KuraPerf.log(
+                    "PLAYER_ERROR",
+                    "path=$path code=${error.errorCode} http=${extractHttpStatus(error)} t=+${sinceAttemptMs()}ms",
+                )
                 handleAttemptError(token, path, error)
             }
         }
@@ -318,10 +366,17 @@ class PlayerController(
             // HLS 分片服务端会预取, 缓存命中是毫秒级; 首段要等 ffmpeg 现转 ~1~2s, 读超时给宽一点
             .setReadTimeoutMs(20000)
             .setAllowCrossProtocolRedirects(true)
+            .setTransferListener(KuraPerf.transferListener)
         val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory)
         defaultSourceFactory = mediaSourceFactory
         // 显式 HlsMediaSource: 不依赖 DefaultMediaSourceFactory 对 .m3u8 的后缀推断
         hlsSourceFactory = HlsMediaSource.Factory(httpFactory)
+        // 显式 ProgressiveMediaSource + FragmentedMp4Extractor (ADR 0024):
+        // /transcode 输出无扩展名 URL 的 fMP4 分片流，固定用 fragmented MP4 解复用器。
+        progressiveSourceFactory = ProgressiveMediaSource.Factory(
+            httpFactory,
+            FragmentedMp4Extractor.newFactory(SubtitleParser.Factory.UNSUPPORTED),
+        )
         val buffer = PlaybackBufferPolicy.loadControlConfig
         val loadControl = DefaultLoadControl.Builder()
             // min 30s / max 120s / 起播 2s / 重缓冲 4s / 回看 30s (见 PlaybackBufferPolicy 口径说明)。
@@ -345,6 +400,15 @@ class PlayerController(
         exo.setAudioAttributes(audioAttributes, true)
         exo.setPlaybackSpeed(rate)
         exo.addAnalyticsListener(object : AnalyticsListener {
+            override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
+                if (!hasSource || activePath == null) return
+                KuraPerf.log(
+                    "FIRST_FRAME",
+                    "path=$activePath offset=${KuraPerf.sec(streamOffsetSec)}" +
+                        " absPos=${KuraPerf.sec(currentAbsPosition())} t=+${sinceAttemptMs()}ms",
+                )
+            }
+
             override fun onVideoDecoderInitialized(
                 eventTime: AnalyticsListener.EventTime,
                 decoderName: String,
@@ -353,12 +417,89 @@ class PlayerController(
             ) {
                 if (!hasSource || activePath == null) return
                 clientDecoderName = decoderName.replace(Regex("[\\r\\n\\t]"), " ").trim().take(80)
+                KuraPerf.log(
+                    "VIDEO_DECODER",
+                    "name=${clientDecoderName} initMs=$initializationDurationMs path=$activePath t=+${sinceAttemptMs()}ms",
+                )
+            }
+
+            override fun onAudioDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                if (!hasSource || activePath == null) return
+                val safe = decoderName.replace(Regex("[\\r\\n\\t]"), " ").trim().take(80)
+                KuraPerf.log(
+                    "AUDIO_DECODER",
+                    "name=$safe initMs=$initializationDurationMs path=$activePath t=+${sinceAttemptMs()}ms",
+                )
+            }
+
+            override fun onLoadStarted(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+            ) {
+                if (!hasSource || activePath == null) return
+                KuraPerf.log(
+                    "LOAD_START",
+                    "path=$activePath dataType=${mediaLoadData.dataType} pos=${loadEventInfo.dataSpec.position}" +
+                        " length=${loadEventInfo.dataSpec.length} t=+${sinceAttemptMs()}ms",
+                )
+            }
+
+            override fun onLoadCompleted(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+            ) {
+                if (!hasSource || activePath == null) return
+                KuraPerf.log(
+                    "LOAD_COMPLETE",
+                    "path=$activePath dataType=${mediaLoadData.dataType} bytes=${loadEventInfo.bytesLoaded}" +
+                        " durationMs=${loadEventInfo.loadDurationMs} t=+${sinceAttemptMs()}ms",
+                )
+            }
+
+            override fun onLoadCanceled(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+            ) {
+                if (!hasSource || activePath == null) return
+                KuraPerf.log(
+                    "LOAD_CANCELED",
+                    "path=$activePath dataType=${mediaLoadData.dataType} bytes=${loadEventInfo.bytesLoaded}" +
+                        " durationMs=${loadEventInfo.loadDurationMs} t=+${sinceAttemptMs()}ms",
+                )
+            }
+
+            override fun onLoadError(
+                eventTime: AnalyticsListener.EventTime,
+                loadEventInfo: LoadEventInfo,
+                mediaLoadData: MediaLoadData,
+                error: IOException,
+                wasCanceled: Boolean,
+            ) {
+                if (!hasSource || activePath == null) return
+                KuraPerf.log(
+                    "LOAD_ERROR",
+                    "path=$activePath dataType=${mediaLoadData.dataType} bytes=${loadEventInfo.bytesLoaded}" +
+                        " durationMs=${loadEventInfo.loadDurationMs} error=${error.javaClass.simpleName}" +
+                        " canceled=$wasCanceled t=+${sinceAttemptMs()}ms",
+                )
             }
 
             override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) {
                 if (!hasSource || activePath == null) return
                 if (droppedFrames > 0) {
                     this@PlayerController.droppedFrames += droppedFrames.toLong()
+                    KuraPerf.log(
+                        "DROPPED_FRAMES",
+                        "delta=$droppedFrames total=${this@PlayerController.droppedFrames} elapsedMs=$elapsedMs path=$activePath",
+                    )
                 }
             }
 
@@ -382,6 +523,7 @@ class PlayerController(
         activeListener = null
         player = null
         hlsSourceFactory = null
+        progressiveSourceFactory = null
         defaultSourceFactory = null
         if (p != null) {
             try {
@@ -395,6 +537,7 @@ class PlayerController(
         }
         isPlaying = false
         isBuffering = false
+        streamOffsetSec = 0.0
     }
 
     /** 从详情主按钮/文件行启动某个文件; 先保存上一个文件进度再切换。 */
@@ -435,6 +578,7 @@ class PlayerController(
         rebufferCount = 0
         bandwidthEstimateBps = 0L
         hasStartedPlayback = false
+        attemptStartedElapsedMs = 0L
         currentSessionId = null
     }
 
@@ -498,6 +642,11 @@ class PlayerController(
         keepDurationSec: Double = 0.0,
     ) {
         app.config ?: return
+        KuraPerf.log(
+            "PLAY_FILE",
+            "fileId=${file.id} preference=${app.playbackPreference} start=${KuraPerf.sec(startSec)}" +
+                " autoPlay=$autoPlay hasDuration=${(file.durationSec ?: 0.0) > 0}",
+        )
         cancelPendingSeek()
         timelineDragState.cancel()
         if (flushPrevious) flushProgress(force = true)
@@ -523,6 +672,7 @@ class PlayerController(
         activeUsesHls = false
         val start = if (startSec.isFinite() && startSec > 0) startSec else 0.0
         positionSec = start
+        streamOffsetSec = 0.0
         if (!keepAttempts) {
             attemptedOrder.clear()
             failureReasons.clear()
@@ -540,11 +690,14 @@ class PlayerController(
         selectionJob = mainScope.launch {
             val dev = deviceProfile ?: AndroidDecodeCapabilities.load(context).also { deviceProfile = it }
             if (token != playbackToken) return@launch
+            val hls = hlsAvailabilityFor(file)
+            val progressive = PlaybackSourceLogic.resolveProgressiveAvailability(file, detail.capabilities, hls)
             val selected = PlaybackSourceLogic.chooseInitialPath(
                 file = file,
                 preference = app.playbackPreference,
                 device = dev,
-                hls = hlsAvailabilityFor(file),
+                hls = hls,
+                progressive = progressive,
             )
             if (token != playbackToken) return@launch
             when (selected) {
@@ -564,7 +717,11 @@ class PlayerController(
                     hasSource = false
                     isBuffering = false
                     isPlaying = false
-                    errorMessage = PlaybackSourceLogic.hlsUnavailableMessage(selected.reasonCode, detail.capabilities)
+                    errorMessage = when (selected.reasonCode) {
+                        "legacy-transcode-unknown", "no-file", "progressive-unavailable" ->
+                            PlaybackSourceLogic.progressiveUnavailableMessage(selected.reasonCode, detail.capabilities)
+                        else -> PlaybackSourceLogic.hlsUnavailableMessage(selected.reasonCode, detail.capabilities)
+                    }
                     stopProgressTracking()
                 }
             }
@@ -596,6 +753,7 @@ class PlayerController(
 
         resetDiagnosticsAttempt()
         currentSessionId = newSessionId()
+        attemptStartedElapsedMs = SystemClock.elapsedRealtime()
         activePath = path
         activeUsesHls = path == SourcePath.HLS
         hasSource = true
@@ -603,14 +761,21 @@ class PlayerController(
         ended = false
         isBuffering = true
         isPlaying = false
-        val start = if (startSec.isFinite() && startSec > 0) startSec else 0.0
-        positionSec = start
         if (keepDurationSec > 0) {
             durationSec = keepDurationSec
         } else {
             durationSec = file.durationSec?.takeIf { it.isFinite() && it > 0 } ?: 0.0
         }
-        bufferedPositionSec = 0.0
+        val rawStart = if (startSec.isFinite() && startSec > 0) startSec else 0.0
+        // 流式转码: 请求起点就是本次相对流的绝对 offset（服务端 -ss 在 -i 前，输出时间戳从 ~0 开始）。
+        val start = if (path == SourcePath.PROGRESSIVE) {
+            ProgressivePlayback.normalizeStart(rawStart, currentDuration())
+        } else {
+            rawStart
+        }
+        streamOffsetSec = if (path == SourcePath.PROGRESSIVE) start else 0.0
+        positionSec = start
+        bufferedPositionSec = streamOffsetSec
         playIntent = autoPlay
 
         val url = authUrl(
@@ -618,16 +783,23 @@ class PlayerController(
             cfg.token,
             PlaybackSourceLogic.playbackPath(file, path, start, currentSessionId),
         )
+        KuraPerf.log(
+            "ATTEMPT_START",
+            "fileId=${file.id} path=$path start=${KuraPerf.sec(start)} offset=${KuraPerf.sec(streamOffsetSec)}" +
+                " duration=${KuraPerf.sec(currentDuration())} autoPlay=$autoPlay rate=$rate session=$currentSessionId",
+        )
         val mediaItem = MediaItem.fromUri(url)
-        val source: MediaSource? = if (path == SourcePath.HLS) {
-            hlsSourceFactory?.createMediaSource(mediaItem)
-        } else {
-            defaultSourceFactory?.createMediaSource(mediaItem)
+        val source: MediaSource? = when (path) {
+            SourcePath.HLS -> hlsSourceFactory?.createMediaSource(mediaItem)
+            SourcePath.PROGRESSIVE -> progressiveSourceFactory?.createMediaSource(mediaItem)
+            SourcePath.DIRECT -> defaultSourceFactory?.createMediaSource(mediaItem)
         }
+        // 流式转码的播放器时间轴从 0 开始（绝对位置 = offset + 相对位置），不能把 start 当播放器起始 seek。
+        val mediaStartMs = if (path == SourcePath.PROGRESSIVE) 0L else (start * 1000).toLong()
         if (source != null) {
-            p.setMediaSource(source, (start * 1000).toLong())
+            p.setMediaSource(source, mediaStartMs)
         } else {
-            p.setMediaItem(mediaItem, (start * 1000).toLong())
+            p.setMediaItem(mediaItem, mediaStartMs)
         }
         p.setPlaybackSpeed(rate)
         p.playWhenReady = autoPlay
@@ -655,7 +827,19 @@ class PlayerController(
         val duration = currentDuration()
         if (pending != null && duration > 0) return pending.coerceIn(0.0, duration)
         val p = player
-        val playerPos = if (p != null && p.playbackState != Player.STATE_IDLE) p.currentPosition / 1000.0 else null
+        val playerPos = if (p != null && p.playbackState != Player.STATE_IDLE) {
+            if (activePath == SourcePath.PROGRESSIVE) {
+                if (readyForProgress) {
+                    ProgressivePlayback.toAbsolute(streamOffsetSec, p.currentPosition / 1000.0, duration)
+                } else {
+                    null
+                }
+            } else {
+                p.currentPosition / 1000.0
+            }
+        } else {
+            null
+        }
         return PlaybackSourceLogic.switchPosition(
             readyForProgress = readyForProgress,
             playerPositionSec = playerPos,
@@ -670,17 +854,22 @@ class PlayerController(
         val file = activeFile ?: detail.files.firstOrNull()
         val dev = deviceProfile ?: DeviceDecodeProfile.UNKNOWN
         val hls = if (file != null) hlsAvailabilityFor(file) else HlsAvailability.Unavailable("hls-unavailable")
-        return PlaybackSourceLogic.qualityOptions(preference, file, dev, hls, detail.capabilities)
+        val progressive = PlaybackSourceLogic.resolveProgressiveAvailability(file, detail.capabilities, hls)
+        return PlaybackSourceLogic.qualityOptions(preference, file, dev, hls, detail.capabilities, progressive)
     }
 
     /** 详情/文件行预览当前模式下的选源结果 (纯函数, 不触发播放)。 */
     fun previewDecision(file: MediaFile): SourceDecision {
         @Suppress("UNUSED_VARIABLE") val revision = app.hlsProbeRevision
         val dev = deviceProfile ?: DeviceDecodeProfile.UNKNOWN
-        return PlaybackSourceLogic.chooseInitialPath(file, preference, dev, hlsAvailabilityFor(file))
+        val hls = hlsAvailabilityFor(file)
+        val progressive = PlaybackSourceLogic.resolveProgressiveAvailability(file, detail.capabilities, hls)
+        return PlaybackSourceLogic.chooseInitialPath(file, preference, dev, hls, progressive)
     }
 
     fun previewHlsAvailability(file: MediaFile): HlsAvailability = hlsAvailabilityFor(file)
+
+    fun previewProgressiveAvailability(file: MediaFile): ProgressiveAvailability = progressiveAvailabilityFor(file)
 
     fun previewDirectIncompatibility(file: MediaFile): String? =
         (PlaybackSourceLogic.evaluateDirectCompatibility(
@@ -698,7 +887,8 @@ class PlayerController(
         val dev = deviceProfile ?: DeviceDecodeProfile.UNKNOWN
         if (file != null) {
             val hls = hlsAvailabilityFor(file)
-            val option = PlaybackSourceLogic.qualityOptions(preference, file, dev, hls, detail.capabilities)
+            val progressive = PlaybackSourceLogic.resolveProgressiveAvailability(file, detail.capabilities, hls)
+            val option = PlaybackSourceLogic.qualityOptions(preference, file, dev, hls, detail.capabilities, progressive)
                 .firstOrNull { it.preference == next }
             if (option != null && !option.enabled) return
         }
@@ -708,7 +898,8 @@ class PlayerController(
         app.config ?: return
         val devNow = deviceProfile ?: DeviceDecodeProfile.UNKNOWN
         val hls = hlsAvailabilityFor(currentFile)
-        val selected = PlaybackSourceLogic.chooseInitialPath(currentFile, next, devNow, hls)
+        val progressive = PlaybackSourceLogic.resolveProgressiveAvailability(currentFile, detail.capabilities, hls)
+        val selected = PlaybackSourceLogic.chooseInitialPath(currentFile, next, devNow, hls, progressive)
         val nextPath = (selected as? SourceDecision.Play)?.path ?: return
         val samePath = nextPath == activePath && errorMessage == null
         attemptedOrder.clear()
@@ -794,14 +985,20 @@ class PlayerController(
             app.markHlsProbeUpdated()
         }
         val hls = hlsAvailabilityFor(file)
+        val progressive = PlaybackSourceLogic.resolveProgressiveAvailability(file, detail.capabilities, hls)
         val next = PlaybackSourceLogic.decideFallback(
             current = path,
             failure = failure,
             preference = preference,
             hls = hls,
             attempted = attemptedOrder.toSet(),
+            progressive = progressive,
         )
         if (next != null) {
+            KuraPerf.log(
+                "FALLBACK",
+                "from=$path to=$next kind=${failure.kind} status=${failure.statusCode} absPos=${KuraPerf.sec(failurePos)}",
+            )
             markAttempt(next)
             val pos = failurePos
             val auto = playIntent
@@ -894,6 +1091,8 @@ class PlayerController(
     private fun isTargetBufferedNow(target: Double, current: Double): Boolean {
         val p = player ?: return false
         if (activePath == null) return false
+        // 流式转码没有 MSE 的本地可 seek 缓冲（Media3 不可 seek），±10s 一律合并后重建会话。
+        if (activePath == SourcePath.PROGRESSIVE) return false
         val raw = p.bufferedPosition / 1000.0
         val buffered = when {
             raw.isFinite() && bufferedPositionSec > 0.0 -> maxOf(bufferedPositionSec, raw)
@@ -967,9 +1166,50 @@ class PlayerController(
         if (duration <= 0) return
         // 画面横拖进行中不接受其它入口的 seek, 松手时 finishGestureScrub 已先清掉 scrubbing。
         if (scrubTarget != null) return
-        if (ended || p.playbackState == Player.STATE_ENDED) {
+        if (activePath == SourcePath.PROGRESSIVE) {
             val file = activeFile ?: return
             val clamped = PlaybackLogic.clampSeekTarget(target, duration)
+            val wasEnded = ended || p.playbackState == Player.STATE_ENDED
+            val currentAbs = if (wasEnded) duration else currentAbsPosition()
+            val action = ProgressivePlayback.seekAction(clamped, currentAbs, duration, wasEnded)
+            KuraPerf.log(
+                "SEEK_REQUEST",
+                "path=PROGRESSIVE target=${KuraPerf.sec(clamped)} current=${KuraPerf.sec(currentAbs)}" +
+                    " action=$action ended=$wasEnded offset=${KuraPerf.sec(streamOffsetSec)}",
+            )
+            if (action == ProgressivePlayback.SeekAction.NOOP) {
+                showControls()
+                return
+            }
+            val resume = wasPlaying ?: if (wasEnded) true else p.playWhenReady
+            val reset = if (clamped <= 0.0) {
+                lastSavedFinished == true || file.progress?.finished == true
+            } else {
+                null
+            }
+            // progressive fMP4 不可原生 seek: 从目标绝对秒重建 /transcode?start=target，
+            // 保留播放/暂停意图与倍速；旧 HTTP 连接由 stop/clearMediaItems 取消，服务端随之杀 ffmpeg。
+            positionSec = clamped
+            startAttempt(
+                file = file,
+                path = SourcePath.PROGRESSIVE,
+                startSec = clamped,
+                autoPlay = resume,
+                resetOverride = reset,
+                keepDurationSec = duration,
+            )
+            scheduleSeekSave()
+            showControls()
+            return
+        }
+        val clamped = PlaybackLogic.clampSeekTarget(target, duration)
+        KuraPerf.log(
+            "SEEK_REQUEST",
+            "path=$activePath target=${KuraPerf.sec(clamped)} current=${KuraPerf.sec(currentAbsPosition())}" +
+                " action=NATIVE ended=${ended || p.playbackState == Player.STATE_ENDED}",
+        )
+        if (ended || p.playbackState == Player.STATE_ENDED) {
+            val file = activeFile ?: return
             val reset = if (clamped <= 0.0) {
                 lastSavedFinished == true || file.progress?.finished == true
             } else {
@@ -985,7 +1225,6 @@ class PlayerController(
             )
             return
         }
-        val clamped = PlaybackLogic.clampSeekTarget(target, duration)
         // 未显式指定时: 正在播放或刚要播 (playWhenReady) 都视为继续播。
         val resume = wasPlaying ?: p.playWhenReady
         p.seekTo((clamped * 1000).toLong())
@@ -1205,16 +1444,41 @@ class PlayerController(
         saveCurrentProgress(force = false)
     }
 
+    /**
+     * 流式转码在尚未 READY 时也允许按最后已知绝对位置落盘（请求起点/seek 目标，含显式从头 0）：
+     * 正在从头重播已看文件时由 resetFinishedOnStart 保护，等 READY 后再写 0/finished=false。
+     */
+    private fun canSaveProgressiveBeforeReady(): Boolean =
+        activePath == SourcePath.PROGRESSIVE && positionSec.isFinite() &&
+            (positionSec > 0.0 || !resetFinishedOnStart)
+
     private fun saveCurrentProgress(force: Boolean = false, finished: Boolean? = null): Boolean {
         val file = activeFile ?: return false
-        if (!tracking || !readyForProgress) return false
+        if (!tracking || !readyForProgress) {
+            // 流式转码 seek/重建/退出/暂停/生命周期时，即使新流尚未 READY，
+            // 也要按最后已知绝对位置（请求起点/seek 目标）落盘，不能写 0 或相对 offset。
+            if (!canSaveProgressiveBeforeReady()) return false
+        }
         val duration = currentDuration()
         if (!duration.isFinite() || duration <= 0) return false
         val p = player
-        var pos = when {
-            ended || p?.playbackState == Player.STATE_ENDED -> duration
-            p != null -> p.currentPosition / 1000.0
-            else -> positionSec
+        val stateEnded = p?.playbackState == Player.STATE_ENDED
+        var pos = if (activePath == SourcePath.PROGRESSIVE) {
+            ProgressivePlayback.progressPosition(
+                ended = ended,
+                stateEnded = stateEnded,
+                readyForProgress = readyForProgress,
+                offsetSec = streamOffsetSec,
+                playerRelativeSec = p?.let { it.currentPosition / 1000.0 },
+                lastKnownAbsoluteSec = positionSec,
+                durationSec = duration,
+            )
+        } else {
+            when {
+                ended || stateEnded -> duration
+                p != null -> p.currentPosition / 1000.0
+                else -> positionSec
+            }
         }
         if (!pos.isFinite() || pos < 0) pos = 0.0
         pos = pos.coerceIn(0.0, duration)
@@ -1230,7 +1494,8 @@ class PlayerController(
     }
 
     private fun flushProgress(force: Boolean = true, finished: Boolean? = null): Boolean {
-        if (!tracking || !readyForProgress || activeFile == null) return false
+        if (!tracking || activeFile == null) return false
+        if (!readyForProgress && !canSaveProgressiveBeforeReady()) return false
         seekSaveJob?.cancel()
         seekSaveJob = null
         val endedNow = ended || player?.playbackState == Player.STATE_ENDED
@@ -1264,12 +1529,15 @@ class PlayerController(
     }
 
     private fun scheduleSeekSave() {
-        if (!tracking || !readyForProgress) return
+        if (!tracking) return
+        if (!readyForProgress && !canSaveProgressiveBeforeReady()) return
         seekSaveJob?.cancel()
         seekSaveJob = mainScope.launch {
             delay(PlaybackLogic.SEEK_SAVE_DELAY_MS)
             seekSaveJob = null
-            if (!tracking || !readyForProgress) return@launch
+            if (!tracking) return@launch
+            val canSave = readyForProgress || canSaveProgressiveBeforeReady()
+            if (!canSave) return@launch
             if (scrubTarget != null || timelinePreview != null || pendingSeekState.target != null) return@launch
             saveCurrentProgress(force = true)
         }
@@ -1278,12 +1546,41 @@ class PlayerController(
     private fun updateFromPlayer() {
         if (activePath == null) return
         val p = player ?: return
+        val state = p.playbackState
+        val dur = currentDuration()
+        if (activePath == SourcePath.PROGRESSIVE) {
+            // 流式转码: ExoPlayer 只看到当前相对流的时间轴（未结束时时长未知），
+            // 绝对位置 = 本次流起点 offset + 播放器相对位置；缓冲前沿同样映射成绝对秒。
+            val d = p.duration
+            if (durationSec <= 0.0 && d != C.TIME_UNSET && d > 0L) {
+                durationSec = streamOffsetSec + d / 1000.0
+            }
+            val realDuration = currentDuration()
+            val relativePos = p.currentPosition / 1000.0
+            val absPos = ProgressivePlayback.progressPosition(
+                ended = ended,
+                stateEnded = state == Player.STATE_ENDED,
+                readyForProgress = readyForProgress,
+                offsetSec = streamOffsetSec,
+                playerRelativeSec = relativePos,
+                lastKnownAbsoluteSec = positionSec,
+                durationSec = realDuration,
+            )
+            if (absPos.isFinite()) {
+                positionSec = if (realDuration > 0) absPos.coerceIn(0.0, realDuration) else absPos.coerceAtLeast(0.0)
+            }
+            val relativeBuffered = p.bufferedPosition / 1000.0
+            bufferedPositionSec = ProgressivePlayback.bufferedEndAbsolute(
+                streamOffsetSec,
+                relativeBuffered,
+                realDuration,
+            )
+            return
+        }
         val d = p.duration
         if (d != C.TIME_UNSET && d > 0) {
             durationSec = d / 1000.0
         }
-        val dur = currentDuration()
-        val state = p.playbackState
         val rawPos = p.currentPosition / 1000.0
         val pos = if (state == Player.STATE_ENDED) dur else rawPos
         // READY 之前保留请求起点 (续播/失败切换不能把位置冲成 0)。

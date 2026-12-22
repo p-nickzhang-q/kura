@@ -177,7 +177,7 @@ class PlaybackSourceTest {
         assertTrue(incompat is DirectCompatibility.Incompatible)
         assertTrue((incompat as DirectCompatibility.Incompatible).reason.contains("10-bit"))
         assertEquals(
-            SourceDecision.Play(SourcePath.HLS),
+            SourceDecision.Play(SourcePath.PROGRESSIVE),
             PlaybackSourceLogic.chooseInitialPath(file, PlaybackPreference.AUTO, main8, HlsAvailability.Available),
         )
 
@@ -228,7 +228,7 @@ class PlaybackSourceTest {
         )
         // 设备探测成功但没有任何视频解码器: 明确不能解码 -> HLS
         assertEquals(
-            SourceDecision.Play(SourcePath.HLS),
+            SourceDecision.Play(SourcePath.PROGRESSIVE),
             PlaybackSourceLogic.chooseInitialPath(media, PlaybackPreference.AUTO, profile(emptyList()), HlsAvailability.Available),
         )
 
@@ -248,9 +248,9 @@ class PlaybackSourceTest {
         val oldNonDirect = mediaFile(directPlay = false, transcode = true, media = null, hls = null)
         val legacyHls = PlaybackSourceLogic.resolveHlsAvailability(oldNonDirect, oldCaps)
         assertEquals(HlsAvailability.LegacyUnknown, legacyHls)
-        // 旧端字段 + 无新编码字段: 沿用 !directPlay && transcode -> 先试 HLS (0.6.75/.76)
+        // 旧端字段 + 无新编码字段: !directPlay && transcode 需要转码；0.6.72+ 已有 /transcode -> 流式转码
         assertEquals(
-            SourceDecision.Play(SourcePath.HLS),
+            SourceDecision.Play(SourcePath.PROGRESSIVE),
             PlaybackSourceLogic.chooseInitialPath(oldNonDirect, PlaybackPreference.AUTO, hevcDevice(), legacyHls),
         )
         // 旧端 directPlay=true -> 原画直连
@@ -407,19 +407,22 @@ class PlaybackSourceTest {
 
     @Test
     fun manualPreferenceForcesPathAndExplainsUnavailableReasons() {
-        val file = mediaFile(media = hevcMain10(), hls = false, hlsReason = "ffprobe-missing")
+        // ffmpeg 缺失: 流式转码与 HLS 都不可用, 强制兼容转码禁用并说明原因
+        val file = mediaFile(media = hevcMain10(), hls = false, hlsReason = "ffmpeg-missing")
         val main8 = hevcDevice(profiles = setOf("main"), bitDepths = setOf(8))
         val hls = PlaybackSourceLogic.resolveHlsAvailability(file, okCaps)
         assertTrue(hls is HlsAvailability.Unavailable)
+        val progressive = PlaybackSourceLogic.resolveProgressiveAvailability(file, okCaps, hls)
+        assertEquals(ProgressiveAvailability.Unavailable("ffmpeg-missing"), progressive)
         assertEquals(
             SourceDecision.Play(SourcePath.DIRECT),
-            PlaybackSourceLogic.chooseInitialPath(file, PlaybackPreference.DIRECT, main8, hls),
+            PlaybackSourceLogic.chooseInitialPath(file, PlaybackPreference.DIRECT, main8, hls, progressive),
         )
-        val unavailable = PlaybackSourceLogic.chooseInitialPath(file, PlaybackPreference.TRANSCODE, main8, hls)
+        val unavailable = PlaybackSourceLogic.chooseInitialPath(file, PlaybackPreference.TRANSCODE, main8, hls, progressive)
         assertTrue(unavailable is SourceDecision.Unavailable)
-        assertEquals("ffprobe-missing", (unavailable as SourceDecision.Unavailable).reasonCode)
+        assertEquals("ffmpeg-missing", (unavailable as SourceDecision.Unavailable).reasonCode)
 
-        val options = PlaybackSourceLogic.qualityOptions(PlaybackPreference.AUTO, file, main8, hls, okCaps)
+        val options = PlaybackSourceLogic.qualityOptions(PlaybackPreference.AUTO, file, main8, hls, okCaps, progressive)
         assertEquals(3, options.size)
         assertEquals("自动（推荐）", options[0].label)
         assertTrue(options[0].enabled)
@@ -428,36 +431,84 @@ class PlaybackSourceTest {
         assertTrue(options[1].description.contains("设备可能无法解码"))
         assertEquals("兼容转码", options[2].label)
         assertFalse(options[2].enabled)
-        assertTrue(options[2].unavailableReason!!.contains("ffprobe"))
+        assertTrue(options[2].unavailableReason!!.contains("ffmpeg"))
 
-        // 旧端字段缺失: 兼容转码可尝试, 但文案明确是旧端未声明
+        // 只有 ffprobe 缺失: /transcode 只依赖 ffmpeg, 流式转码仍可用; 强制兼容转码走流式
+        val noProbe = mediaFile(media = hevcMain10(), hls = false, hlsReason = "ffprobe-missing")
+        val noProbeHls = PlaybackSourceLogic.resolveHlsAvailability(noProbe, okCaps)
+        assertTrue(noProbeHls is HlsAvailability.Unavailable)
+        val noProbeProgressive = PlaybackSourceLogic.resolveProgressiveAvailability(noProbe, okCaps, noProbeHls)
+        assertEquals(ProgressiveAvailability.Available, noProbeProgressive)
+        assertEquals(
+            SourceDecision.Play(SourcePath.PROGRESSIVE),
+            PlaybackSourceLogic.chooseInitialPath(noProbe, PlaybackPreference.TRANSCODE, main8, noProbeHls, noProbeProgressive),
+        )
+        val noProbeOptions = PlaybackSourceLogic.qualityOptions(PlaybackPreference.TRANSCODE, noProbe, main8, noProbeHls, okCaps, noProbeProgressive)
+        assertTrue(noProbeOptions[2].enabled)
+        assertTrue(noProbeOptions[2].description.contains("流式转码"))
+
+        // 旧端字段缺失: 0.6.72+ 支持 /transcode -> 兼容转码可尝试流式, 文案说明旧端
         val legacy = mediaFile(directPlay = false, transcode = true, media = null, hls = null)
+        val legacyHls = PlaybackSourceLogic.resolveHlsAvailability(legacy, oldCaps)
+        val legacyProgressive = PlaybackSourceLogic.resolveProgressiveAvailability(legacy, oldCaps, legacyHls)
+        assertEquals(ProgressiveAvailability.Available, legacyProgressive)
         val legacyOptions = PlaybackSourceLogic.qualityOptions(
+            PlaybackPreference.AUTO,
+            legacy,
+            hevcDevice(),
+            legacyHls,
+            oldCaps,
+            legacyProgressive,
+        )
+        assertTrue(legacyOptions[2].enabled)
+        assertTrue(legacyOptions[2].description.contains("流式转码"))
+        assertEquals(
+            SourceDecision.Play(SourcePath.PROGRESSIVE),
+            PlaybackSourceLogic.chooseInitialPath(legacy, PlaybackPreference.TRANSCODE, hevcDevice(), legacyHls, legacyProgressive),
+        )
+
+        // 若明确只有 HLS 可尝试 (progressive 不可用, HLS LegacyUnknown): 兼容转码回退 HLS 分段
+        assertEquals(
+            SourceDecision.Play(SourcePath.HLS),
+            PlaybackSourceLogic.chooseInitialPath(
+                legacy,
+                PlaybackPreference.TRANSCODE,
+                hevcDevice(),
+                HlsAvailability.LegacyUnknown,
+                ProgressiveAvailability.Unavailable("legacy-transcode-unknown"),
+            ),
+        )
+        val legacyHlsOptions = PlaybackSourceLogic.qualityOptions(
             PlaybackPreference.AUTO,
             legacy,
             hevcDevice(),
             HlsAvailability.LegacyUnknown,
             oldCaps,
+            ProgressiveAvailability.Unavailable("legacy-transcode-unknown"),
         )
-        assertTrue(legacyOptions[2].enabled)
-        assertTrue(legacyOptions[2].description.contains("旧版电脑端未声明"))
-        assertEquals(
-            SourceDecision.Play(SourcePath.HLS),
-            PlaybackSourceLogic.chooseInitialPath(legacy, PlaybackPreference.TRANSCODE, hevcDevice(), HlsAvailability.LegacyUnknown),
-        )
+        assertTrue(legacyHlsOptions[2].enabled)
+        assertTrue(legacyHlsOptions[2].description.contains("旧版电脑端未声明"))
     }
 
     @Test
     fun qualityPillAndPathsShowActualPathAndForceVsAuto() {
         assertEquals("原画直连", PlaybackSourceLogic.sourceLabel(SourcePath.DIRECT))
-        assertEquals("兼容转码", PlaybackSourceLogic.sourceLabel(SourcePath.HLS))
+        assertEquals("流式转码", PlaybackSourceLogic.sourceLabel(SourcePath.PROGRESSIVE))
+        assertEquals("HLS 分段转码", PlaybackSourceLogic.sourceLabel(SourcePath.HLS))
         assertEquals("/video/9", PlaybackSourceLogic.playbackPath(mediaFile(id = 9), SourcePath.DIRECT))
         assertEquals("/hls/9/index.m3u8", PlaybackSourceLogic.playbackPath(mediaFile(id = 9), SourcePath.HLS))
+        assertEquals("/transcode/9?start=0.000", PlaybackSourceLogic.playbackPath(mediaFile(id = 9), SourcePath.PROGRESSIVE))
+        assertEquals(
+            "/transcode/9?start=12.500&session=abc_123",
+            PlaybackSourceLogic.playbackPath(mediaFile(id = 9), SourcePath.PROGRESSIVE, 12.5, "abc_123"),
+        )
 
         assertEquals("自动 · 原画直连", PlaybackSourceLogic.qualityPillLabel(PlaybackPreference.AUTO, SourcePath.DIRECT))
-        assertEquals("自动 · 兼容转码", PlaybackSourceLogic.qualityPillLabel(PlaybackPreference.AUTO, SourcePath.HLS))
+        assertEquals("自动 · 流式转码", PlaybackSourceLogic.qualityPillLabel(PlaybackPreference.AUTO, SourcePath.PROGRESSIVE))
+        assertEquals("自动 · HLS 分段转码", PlaybackSourceLogic.qualityPillLabel(PlaybackPreference.AUTO, SourcePath.HLS))
         assertEquals("原画直连", PlaybackSourceLogic.qualityPillLabel(PlaybackPreference.DIRECT, SourcePath.DIRECT))
-        assertEquals("兼容转码", PlaybackSourceLogic.qualityPillLabel(PlaybackPreference.TRANSCODE, SourcePath.HLS))
+        assertEquals("流式转码", PlaybackSourceLogic.qualityPillLabel(PlaybackPreference.TRANSCODE, SourcePath.PROGRESSIVE))
+        assertEquals("HLS 分段转码", PlaybackSourceLogic.qualityPillLabel(PlaybackPreference.TRANSCODE, SourcePath.HLS))
         assertEquals("自动（推荐）", PlaybackSourceLogic.qualityPillLabel(PlaybackPreference.AUTO, null))
     }
 
@@ -485,9 +536,135 @@ class PlaybackSourceTest {
             ),
         )
         assertTrue(combined.contains("原画直连失败"))
-        assertTrue(combined.contains("兼容转码失败"))
+        assertTrue(combined.contains("HLS 分段转码失败"))
         assertTrue(combined.contains("设备无法解码"))
         assertTrue(combined.contains("503"))
+        val prog503 = PlaybackSourceLogic.describeFailure(SourcePath.PROGRESSIVE, PlaybackFailure(FailureKind.HTTP, 503))
+        assertTrue(prog503.contains("流式转码"))
+        assertTrue(prog503.contains("503"))
+        val prog404 = PlaybackSourceLogic.describeFailure(SourcePath.PROGRESSIVE, PlaybackFailure(FailureKind.HTTP, 404))
+        assertTrue(prog404.contains("404"))
+        assertTrue(prog404.contains("/transcode"))
+        val progParse = PlaybackSourceLogic.describeFailure(SourcePath.PROGRESSIVE, PlaybackFailure(FailureKind.PARSE))
+        assertTrue(progParse.contains("fMP4"))
+    }
+
+    @Test
+    fun progressiveFallbackIsBoundedAndPrefersStreamingBeforeHls() {
+        val hls = HlsAvailability.Available
+        val prog = ProgressiveAvailability.Available
+
+        // 原画解码失败 -> 优先流式转码
+        assertEquals(
+            SourcePath.PROGRESSIVE,
+            PlaybackSourceLogic.decideFallback(
+                SourcePath.DIRECT,
+                PlaybackFailure(FailureKind.DECODE),
+                PlaybackPreference.AUTO,
+                hls,
+                setOf(SourcePath.DIRECT),
+                prog,
+            ),
+        )
+        // 流式转码失败 -> 先 HLS；再失败 -> 自动模式兜底原画；每条路径最多一次
+        assertEquals(
+            SourcePath.HLS,
+            PlaybackSourceLogic.decideFallback(
+                SourcePath.PROGRESSIVE,
+                PlaybackFailure(FailureKind.HTTP, 503),
+                PlaybackPreference.AUTO,
+                hls,
+                setOf(SourcePath.PROGRESSIVE),
+                prog,
+            ),
+        )
+        assertEquals(
+            SourcePath.DIRECT,
+            PlaybackSourceLogic.decideFallback(
+                SourcePath.PROGRESSIVE,
+                PlaybackFailure(FailureKind.PARSE),
+                PlaybackPreference.AUTO,
+                hls,
+                setOf(SourcePath.PROGRESSIVE, SourcePath.HLS),
+                prog,
+            ),
+        )
+        assertNull(
+            PlaybackSourceLogic.decideFallback(
+                SourcePath.HLS,
+                PlaybackFailure(FailureKind.HTTP, 503),
+                PlaybackPreference.AUTO,
+                hls,
+                setOf(SourcePath.DIRECT, SourcePath.PROGRESSIVE, SourcePath.HLS),
+                prog,
+            ),
+        )
+        // 流式转码不可用: HLS 直接兜底原画, 不会循环
+        assertEquals(
+            SourcePath.DIRECT,
+            PlaybackSourceLogic.decideFallback(
+                SourcePath.HLS,
+                PlaybackFailure(FailureKind.HTTP, 404),
+                PlaybackPreference.AUTO,
+                hls,
+                setOf(SourcePath.HLS),
+                ProgressiveAvailability.Unavailable("legacy-transcode-unknown"),
+            ),
+        )
+        // 手动「兼容转码」: 流式失败可回退 HLS (同类服务端转码), HLS 不再回退原画
+        assertEquals(
+            SourcePath.HLS,
+            PlaybackSourceLogic.decideFallback(
+                SourcePath.PROGRESSIVE,
+                PlaybackFailure(FailureKind.HTTP, 503),
+                PlaybackPreference.TRANSCODE,
+                hls,
+                setOf(SourcePath.PROGRESSIVE),
+                prog,
+            ),
+        )
+        assertNull(
+            PlaybackSourceLogic.decideFallback(
+                SourcePath.HLS,
+                PlaybackFailure(FailureKind.HTTP, 503),
+                PlaybackPreference.TRANSCODE,
+                hls,
+                setOf(SourcePath.PROGRESSIVE, SourcePath.HLS),
+                prog,
+            ),
+        )
+        // 网络错误/未知错误不切换
+        assertNull(
+            PlaybackSourceLogic.decideFallback(
+                SourcePath.PROGRESSIVE,
+                PlaybackFailure(FailureKind.NETWORK),
+                PlaybackPreference.AUTO,
+                hls,
+                setOf(SourcePath.PROGRESSIVE),
+                prog,
+            ),
+        )
+        assertNull(
+            PlaybackSourceLogic.decideFallback(
+                SourcePath.PROGRESSIVE,
+                PlaybackFailure(FailureKind.OTHER),
+                PlaybackPreference.AUTO,
+                hls,
+                setOf(SourcePath.PROGRESSIVE),
+                prog,
+            ),
+        )
+        // 强制原画永不切换
+        assertNull(
+            PlaybackSourceLogic.decideFallback(
+                SourcePath.DIRECT,
+                PlaybackFailure(FailureKind.DECODE),
+                PlaybackPreference.DIRECT,
+                hls,
+                setOf(SourcePath.DIRECT),
+                prog,
+            ),
+        )
     }
 
     @Test

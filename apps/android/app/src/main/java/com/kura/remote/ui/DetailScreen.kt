@@ -57,6 +57,7 @@ import com.kura.remote.logic.HlsAvailability
 import com.kura.remote.logic.PlaybackLogic
 import com.kura.remote.logic.PlaybackPreference
 import com.kura.remote.logic.PlaybackSourceLogic
+import com.kura.remote.logic.ProgressiveAvailability
 import com.kura.remote.logic.SourceDecision
 import com.kura.remote.logic.SourcePath
 import com.kura.remote.logic.authUrl
@@ -479,21 +480,28 @@ private fun FileRow(
     val preference = controller.preference
     val decision = controller.previewDecision(file)
     val hls = controller.previewHlsAvailability(file)
+    val progressive = controller.previewProgressiveAvailability(file)
     val capabilities = controller.detailCapabilities()
     val directIncompatibility = controller.previewDirectIncompatibility(file)
     val selectedLabel = when (decision) {
         is SourceDecision.Play -> when (preference) {
             PlaybackPreference.AUTO -> "自动 · ${PlaybackSourceLogic.sourceLabel(decision.path)}"
             PlaybackPreference.DIRECT -> "原画直连（强制）"
-            PlaybackPreference.TRANSCODE -> "兼容转码（强制）"
+            PlaybackPreference.TRANSCODE -> if (decision.path == SourcePath.PROGRESSIVE) "流式转码（强制）" else "兼容转码（强制）"
         }
         is SourceDecision.Unavailable -> "所选模式不可用"
     }
     val hlsUnavailableText = (hls as? HlsAvailability.Unavailable)?.let {
         PlaybackSourceLogic.hlsUnavailableMessage(it.reasonCode, capabilities)
     }
+    val progressiveUnavailableText = (progressive as? ProgressiveAvailability.Unavailable)?.let {
+        PlaybackSourceLogic.progressiveUnavailableMessage(it.reasonCode, capabilities)
+    }
     val sourceDetail = when (decision) {
-        is SourceDecision.Unavailable -> "兼容转码不可用：${hlsUnavailableText ?: "电脑端未启用 HLS"}"
+        is SourceDecision.Unavailable -> {
+            val msg = progressiveUnavailableText ?: hlsUnavailableText ?: "电脑端未启用流式转码"
+            "兼容转码不可用：$msg"
+        }
         is SourceDecision.Play -> when (decision.path) {
             SourcePath.DIRECT -> when (preference) {
                 PlaybackPreference.DIRECT -> if (directIncompatibility != null) {
@@ -502,19 +510,26 @@ private fun FileRow(
                     "强制播放 /video 原文件，不自动切换；设备解码失败时直接报错。"
                 }
                 else -> buildString {
-                    append("按本机解码能力自动选择原画直连（兼容原画优先）；解码/解析失败且 HLS 可用时自动切兼容转码。")
-                    if (hlsUnavailableText != null) append("兼容转码当前不可用：").append(hlsUnavailableText).append("。")
+                    append("按本机解码能力自动选择原画直连（兼容原画优先）；解码/解析失败且可转码时自动切流式转码（旧端回退 HLS 分段）。")
+                    if (progressiveUnavailableText != null) append("流式转码当前不可用：").append(progressiveUnavailableText).append("。")
+                    else if (hlsUnavailableText != null) append("HLS 分段当前不可用：").append(hlsUnavailableText).append("。")
                 }
+            }
+            SourcePath.PROGRESSIVE -> when (preference) {
+                PlaybackPreference.TRANSCODE ->
+                    "强制服务端转码：优先流式转码 /transcode（fMP4 连续流，边转边播，H.264/AAC）；旧端不支持时回退 HLS 分段；不自动切原画。"
+                else ->
+                    "按设备解码能力自动选择流式转码（fMP4 连续流，边转边播，H.264/AAC）；失败会自动回退 HLS 分段/原画直连，每条路径每会话最多试一次。"
             }
             SourcePath.HLS -> when (preference) {
                 PlaybackPreference.TRANSCODE ->
                     if (hls is HlsAvailability.LegacyUnknown) {
-                        "强制兼容转码（HLS），不自动切换；旧版电脑端未声明 HLS 能力，将尝试并在失败时显示原因。"
+                        "强制兼容转码（HLS 分段），不自动切换；旧版电脑端未声明 HLS 能力，将尝试并在失败时显示原因。"
                     } else {
-                        "强制兼容转码（HLS，2 秒分段 H.264/AAC），不自动切换；失败时直接报错。"
+                        "强制兼容转码（HLS 分段，2 秒分段 H.264/AAC），不自动切换；失败时直接报错。"
                     }
                 else ->
-                    "按设备解码能力自动选择兼容转码（HLS，2 秒分段 H.264/AAC）；失败会自动回原画直连，每条路径每会话最多试一次。"
+                    "按设备解码能力自动选择 HLS 分段转码（2 秒分段 H.264/AAC）；失败会自动回原画直连，每条路径每会话最多试一次。"
             }
         }
     }

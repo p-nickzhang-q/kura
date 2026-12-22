@@ -42,10 +42,12 @@ class PlaybackDiagnosticsTest {
     @Test
     fun pathLabelCoversDirectRemuxAudioOnlyTranscodeAndOldServer() {
         assertEquals("原画直连", PlaybackDiagnostics.pathLabel(SourcePath.DIRECT, true, null))
-        assertEquals("无损重封装", PlaybackDiagnostics.pathLabel(SourcePath.HLS, true, "remux"))
-        assertEquals("仅转音频", PlaybackDiagnostics.pathLabel(SourcePath.HLS, true, "audio-only"))
-        assertEquals("全转码", PlaybackDiagnostics.pathLabel(SourcePath.HLS, true, "transcode"))
-        assertEquals("兼容转码（旧版电脑端未细分）", PlaybackDiagnostics.pathLabel(SourcePath.HLS, true, null))
+        assertEquals("流式转码（fMP4）", PlaybackDiagnostics.pathLabel(SourcePath.PROGRESSIVE, true, "transcode"))
+        assertEquals("流式转码（fMP4）", PlaybackDiagnostics.pathLabel(SourcePath.PROGRESSIVE, true, null))
+        assertEquals("HLS · 无损重封装", PlaybackDiagnostics.pathLabel(SourcePath.HLS, true, "remux"))
+        assertEquals("HLS · 仅转音频", PlaybackDiagnostics.pathLabel(SourcePath.HLS, true, "audio-only"))
+        assertEquals("HLS · 全转码", PlaybackDiagnostics.pathLabel(SourcePath.HLS, true, "transcode"))
+        assertEquals("HLS 分段转码（旧版电脑端未细分）", PlaybackDiagnostics.pathLabel(SourcePath.HLS, true, null))
         assertEquals("尚未播放", PlaybackDiagnostics.pathLabel(null, false, null))
     }
 
@@ -107,7 +109,7 @@ class PlaybackDiagnosticsTest {
                 bandwidthEstimateBps = 0,
             ),
         )
-        assertEquals("全转码", map["实际路径"])
+        assertEquals("HLS · 全转码", map["实际路径"])
         assertTrue(map["源视频/音频"]!!.contains("HEVC Main 10"))
         assertTrue(map["源视频/音频"]!!.contains("1920×1080"))
         assertTrue(map["源视频/音频"]!!.contains("AC-3"))
@@ -139,7 +141,7 @@ class PlaybackDiagnosticsTest {
                 bandwidthEstimateBps = 12_500_000,
             ),
         )
-        assertEquals("兼容转码（旧版电脑端未细分）", map["实际路径"])
+        assertEquals("HLS 分段转码（旧版电脑端未细分）", map["实际路径"])
         assertEquals("未知", map["源视频/音频"])
         assertEquals("未知（旧版电脑端未提供）", map["输出视频/音频"])
         assertEquals("未知（旧版电脑端或当前会话信息不可用）", map["服务端编码器"])
@@ -153,6 +155,45 @@ class PlaybackDiagnosticsTest {
         assertFalse(joined.contains("token"))
         assertFalse(joined.contains("/video/"))
         assertFalse(joined.contains("C:"))
+    }
+
+    @Test
+    fun progressiveRowsShowRealPathOutputAndAbsoluteBufferedAhead() {
+        val info = ServerPlaybackInfo(
+            source = source(),
+            mode = "transcode",
+            encoder = PlaybackEncoderInfo(codec = "libx264", hardware = false, label = "libx264"),
+            output = output(),
+            speed = 2.35,
+        )
+        val map = rows(
+            PlaybackDiagnosticsInput(
+                activePath = SourcePath.PROGRESSIVE,
+                hasSource = true,
+                serverInfo = info,
+                fileMedia = source(),
+                clientDecoderName = "c2.android.avc.decoder",
+                bufferedSec = 8.5,
+                droppedFrames = 1,
+                droppedKnown = true,
+                rebufferCount = 1,
+                bandwidthEstimateBps = 0,
+            ),
+        )
+        assertEquals("流式转码（fMP4）", map["实际路径"])
+        assertTrue(map["源视频/音频"]!!.contains("HEVC Main 10"))
+        assertTrue(map["输出视频/音频"]!!.contains("H.264 High"))
+        assertTrue(map["输出视频/音频"]!!.contains("AAC"))
+        assertEquals("libx264（软件）", map["服务端编码器"])
+        assertEquals("c2.android.avc.decoder", map["客户端解码器"])
+        assertEquals("8.5 秒", map["缓冲"])
+        assertEquals("1 帧", map["掉帧"])
+        assertEquals("1 次", map["重缓冲"])
+        assertEquals("2.35x", map["转码速度"])
+        val joined = map.values.joinToString(" ")
+        assertFalse(joined.contains("http"))
+        assertFalse(joined.contains("token"))
+        assertFalse(joined.contains("/transcode"))
     }
 
     @Test
@@ -199,5 +240,13 @@ class PlaybackDiagnosticsTest {
         )
         // 原画直连永远 /video/:id, 不携带诊断 query
         assertEquals("/video/7", PlaybackSourceLogic.playbackPath(file, SourcePath.DIRECT, 12.5, "abc"))
+        assertEquals(
+            "/transcode/7?start=12.500&session=abc_123",
+            PlaybackSourceLogic.playbackPath(file, SourcePath.PROGRESSIVE, 12.5, "abc_123"),
+        )
+        assertEquals(
+            "/transcode/7?start=0.000",
+            PlaybackSourceLogic.playbackPath(file, SourcePath.PROGRESSIVE, 0.0, null),
+        )
     }
 }

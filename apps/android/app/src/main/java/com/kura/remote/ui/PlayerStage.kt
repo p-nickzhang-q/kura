@@ -720,7 +720,7 @@ private fun QualityPickerSheet(
             }
             Spacer(Modifier.height(10.dp))
             Text(
-                text = "自动模式按本机解码能力选源，并在失败时自动回退；原画直连/兼容转码为强制模式，不自动切换，不可用项会标明原因。",
+                text = "自动模式按本机解码能力选源，需要转码时优先流式转码（fMP4 连续流），失败自动回退 HLS 分段/原画；手动选原画直连不会自动切换，兼容转码优先流式转码。不可用项会标明原因。",
                 color = KuraColors.Faint,
                 fontSize = 11.sp,
                 lineHeight = 16.sp,
