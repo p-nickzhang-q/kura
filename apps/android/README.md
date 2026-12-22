@@ -164,6 +164,8 @@ Manifest 声明 `INTERNET` 与 `usesCleartextTraffic="true"`（局域网 HTTP）
   - **手动质量**：顶部质量胶囊（实际路径，如「自动 · 原画直连」「自动 · 流式转码」「自动 · HLS 分段转码」）
     点开可选「自动（推荐）/ 原画直连 / 兼容转码」；强制原画不自动切换；强制兼容转码优先流式转码，
     旧端或运行时失败回退 HLS（同类服务端转码，不擅自切原画），都不可用时禁用并显示原因。
+    **仅 DEBUG 测试构建**额外显示「强制 HLS 2s（调试）」选项（release 不显示且逻辑拒绝），用于真机对比
+    现有 2s `/hls` 的缓冲内/远距 seek 与缓冲表现；走原 `HlsMediaSource`，KuraPerf 日志同样记录（`path=HLS`）。
   - **旧端兼容**：`/api/capabilities` 的 `ffmpeg` + `transcode`（0.6.72+ 已有 `/transcode`）决定流式转码可用性，
     不依赖 ffprobe/时长（`ffprobe-missing` 时仍可流式，仅 HLS 不可用）；文件缺失/缺 ffmpeg 明确不可用；
     capabilities 缺失时按旧字段/旧 HLS 兼容尝试；`/api/item` 没有 `hls/media` 字段时仍按 0.6.75/.76 做有界 HEAD 探测备份。
@@ -183,7 +185,7 @@ Manifest 声明 `INTERNET` 与 `usesCleartextTraffic="true"`（局域网 HTTP）
     服务端编码器（只认会话实际返回）、客户端解码器、缓冲（绝对映射后的前方秒数）、掉帧、重缓冲、吞吐量/转码速度，
     不泄露 URL/token/路径。`KuraPerf`（`BuildConfig.DEBUG` 才启用，release 永远关闭）向 logcat 打带毫秒时间戳的
     起播/seek 重建/`STATE_BUFFERING`/`STATE_READY`/首帧/HTTP 首字节与字节数/耗时事件，供真机排查；
-    不记录 token、URL 或文件路径。
+    不记录 token、URL 或文件路径；HTTP 事件带当前路径枚举（`path=HLS/PROGRESSIVE/DIRECT`）便于真机对照。
   - **原画直连文件**仍走 `<base>/video/<fileId>?token=...` 原文件 Range 流；「复制直链」「外部打开」永远给 `/video/:id` 原文件。
   - UA `KuraAndroid`；ExoPlayer 缓冲策略由纯 Kotlin `PlaybackBufferPolicy` 常量定义并单测锁定（ADR 0023）：
     `DefaultLoadControl` min 30s / max 120s / 起播 2s / 重缓冲 4s，另加 30s 回看缓冲（从关键帧保留）；

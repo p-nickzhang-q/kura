@@ -668,6 +668,90 @@ class PlaybackSourceTest {
     }
 
     @Test
+    fun debugOnlyForcedHlsOptionIsHiddenInReleaseAndRejectedUnlessDebugBuild() {
+        val file = mediaFile(directPlay = false, transcode = true, media = hevcMain10(), hls = true)
+        val main8 = hevcDevice(profiles = setOf("main"), bitDepths = setOf(8))
+        val hls = PlaybackSourceLogic.resolveHlsAvailability(file, okCaps)
+        val progressive = PlaybackSourceLogic.resolveProgressiveAvailability(file, okCaps, hls)
+        assertEquals(HlsAvailability.Available, hls)
+        assertEquals(ProgressiveAvailability.Available, progressive)
+
+        // release/默认: 质量面板仍只有 3 项, 强制 HLS 选项不出现且选择被拒绝
+        val releaseOptions = PlaybackSourceLogic.qualityOptions(
+            PlaybackPreference.AUTO, file, main8, hls, okCaps, progressive,
+        )
+        assertEquals(3, releaseOptions.size)
+        assertTrue(releaseOptions.none { it.preference == PlaybackPreference.HLS })
+        val rejected = PlaybackSourceLogic.chooseInitialPath(file, PlaybackPreference.HLS, main8, hls, progressive)
+        assertTrue(rejected is SourceDecision.Unavailable)
+        assertEquals("debug-only", (rejected as SourceDecision.Unavailable).reasonCode)
+
+        // DEBUG 构建: 多出第 4 项「强制 HLS 2s（调试）」, 强制走现有 /hls 2s 路径
+        val debugOptions = PlaybackSourceLogic.qualityOptions(
+            PlaybackPreference.AUTO, file, main8, hls, okCaps, progressive, debugHlsEnabled = true,
+        )
+        assertEquals(4, debugOptions.size)
+        val hlsOption = debugOptions.last()
+        assertEquals(PlaybackPreference.HLS, hlsOption.preference)
+        assertEquals("强制 HLS 2s（调试）", hlsOption.label)
+        assertTrue(hlsOption.enabled)
+        assertTrue(hlsOption.description.contains("DEBUG"))
+        assertTrue(hlsOption.description.contains("/hls"))
+        assertTrue(hlsOption.description.contains("2 秒"))
+        assertEquals(
+            SourceDecision.Play(SourcePath.HLS),
+            PlaybackSourceLogic.chooseInitialPath(file, PlaybackPreference.HLS, main8, hls, progressive, debugHlsEnabled = true),
+        )
+        assertEquals(
+            "/hls/7/index.m3u8?start=12.500&session=abc_123",
+            PlaybackSourceLogic.playbackPath(file, SourcePath.HLS, 12.5, "abc_123"),
+        )
+        assertEquals("HLS 分段转码", PlaybackSourceLogic.qualityPillLabel(PlaybackPreference.HLS, SourcePath.HLS))
+
+        // ffprobe 缺失: 调试 HLS 选项仍显示但禁用并说明原因; 强制选择被拒
+        val noProbe = mediaFile(media = hevcMain10(), hls = false, hlsReason = "ffprobe-missing")
+        val noProbeHls = PlaybackSourceLogic.resolveHlsAvailability(noProbe, okCaps)
+        val noProbeProgressive = PlaybackSourceLogic.resolveProgressiveAvailability(noProbe, okCaps, noProbeHls)
+        val noProbeHlsOption = PlaybackSourceLogic.qualityOptions(
+            PlaybackPreference.AUTO, noProbe, main8, noProbeHls, okCaps, noProbeProgressive, debugHlsEnabled = true,
+        ).first { it.preference == PlaybackPreference.HLS }
+        assertFalse(noProbeHlsOption.enabled)
+        assertTrue(noProbeHlsOption.unavailableReason!!.contains("ffprobe"))
+        val noProbeDecision = PlaybackSourceLogic.chooseInitialPath(
+            noProbe, PlaybackPreference.HLS, main8, noProbeHls, noProbeProgressive, debugHlsEnabled = true,
+        )
+        assertEquals("ffprobe-missing", (noProbeDecision as SourceDecision.Unavailable).reasonCode)
+
+        // 旧端 HLS LegacyUnknown: 调试选项可尝试, 文案说明旧版未声明
+        val legacy = mediaFile(directPlay = false, transcode = true, media = null, hls = null)
+        val legacyHls = PlaybackSourceLogic.resolveHlsAvailability(legacy, oldCaps)
+        val legacyProgressive = PlaybackSourceLogic.resolveProgressiveAvailability(legacy, oldCaps, legacyHls)
+        val legacyHlsOption = PlaybackSourceLogic.qualityOptions(
+            PlaybackPreference.AUTO, legacy, hevcDevice(), legacyHls, oldCaps, legacyProgressive, debugHlsEnabled = true,
+        ).first { it.preference == PlaybackPreference.HLS }
+        assertTrue(legacyHlsOption.enabled)
+        assertTrue(legacyHlsOption.description.contains("旧版电脑端未声明"))
+        assertEquals(
+            SourceDecision.Play(SourcePath.HLS),
+            PlaybackSourceLogic.chooseInitialPath(
+                legacy, PlaybackPreference.HLS, hevcDevice(), legacyHls, legacyProgressive, debugHlsEnabled = true,
+            ),
+        )
+
+        // 强制 HLS 失败不自动切流式转码/原画
+        assertNull(
+            PlaybackSourceLogic.decideFallback(
+                SourcePath.HLS,
+                PlaybackFailure(FailureKind.HTTP, 503),
+                PlaybackPreference.HLS,
+                hls,
+                setOf(SourcePath.HLS),
+                progressive,
+            ),
+        )
+    }
+
+    @Test
     fun switchPositionKeepsResumeTargetBeforeReadyAndClampsAfterReady() {
         // 续播尚未 READY 就失败: 保留请求起点 120s, 不被播放器 0 冲掉
         assertEquals(

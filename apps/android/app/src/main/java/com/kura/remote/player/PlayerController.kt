@@ -33,6 +33,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.extractor.mp4.FragmentedMp4Extractor
 import androidx.media3.extractor.text.SubtitleParser
 import com.kura.remote.AppState
+import com.kura.remote.BuildConfig
 import com.kura.remote.data.KuraApi
 import com.kura.remote.data.MediaFile
 import com.kura.remote.data.ServerPlaybackInfo
@@ -164,6 +165,10 @@ class PlayerController(
 
     val preference: PlaybackPreference
         get() = app.playbackPreference
+
+    /** 强制 HLS 2s 只是 DEBUG 测试构建的对照选项，release 永远不显示/不允许。 */
+    private val debugHlsEnabled: Boolean
+        get() = BuildConfig.DEBUG
 
     val qualityLabel: String
         get() = PlaybackSourceLogic.qualityPillLabel(preference, activePath)
@@ -669,6 +674,7 @@ class PlayerController(
         hasSource = true
         activeFile = file
         activePath = null
+        KuraPerf.setActivePath("NONE")
         activeUsesHls = false
         val start = if (startSec.isFinite() && startSec > 0) startSec else 0.0
         positionSec = start
@@ -698,6 +704,7 @@ class PlayerController(
                 device = dev,
                 hls = hls,
                 progressive = progressive,
+                debugHlsEnabled = debugHlsEnabled,
             )
             if (token != playbackToken) return@launch
             when (selected) {
@@ -755,6 +762,7 @@ class PlayerController(
         currentSessionId = newSessionId()
         attemptStartedElapsedMs = SystemClock.elapsedRealtime()
         activePath = path
+        KuraPerf.setActivePath(path.name)
         activeUsesHls = path == SourcePath.HLS
         hasSource = true
         errorMessage = null
@@ -855,7 +863,15 @@ class PlayerController(
         val dev = deviceProfile ?: DeviceDecodeProfile.UNKNOWN
         val hls = if (file != null) hlsAvailabilityFor(file) else HlsAvailability.Unavailable("hls-unavailable")
         val progressive = PlaybackSourceLogic.resolveProgressiveAvailability(file, detail.capabilities, hls)
-        return PlaybackSourceLogic.qualityOptions(preference, file, dev, hls, detail.capabilities, progressive)
+        return PlaybackSourceLogic.qualityOptions(
+            preference,
+            file,
+            dev,
+            hls,
+            detail.capabilities,
+            progressive,
+            debugHlsEnabled = debugHlsEnabled,
+        )
     }
 
     /** 详情/文件行预览当前模式下的选源结果 (纯函数, 不触发播放)。 */
@@ -864,7 +880,14 @@ class PlayerController(
         val dev = deviceProfile ?: DeviceDecodeProfile.UNKNOWN
         val hls = hlsAvailabilityFor(file)
         val progressive = PlaybackSourceLogic.resolveProgressiveAvailability(file, detail.capabilities, hls)
-        return PlaybackSourceLogic.chooseInitialPath(file, preference, dev, hls, progressive)
+        return PlaybackSourceLogic.chooseInitialPath(
+            file,
+            preference,
+            dev,
+            hls,
+            progressive,
+            debugHlsEnabled = debugHlsEnabled,
+        )
     }
 
     fun previewHlsAvailability(file: MediaFile): HlsAvailability = hlsAvailabilityFor(file)
@@ -888,8 +911,15 @@ class PlayerController(
         if (file != null) {
             val hls = hlsAvailabilityFor(file)
             val progressive = PlaybackSourceLogic.resolveProgressiveAvailability(file, detail.capabilities, hls)
-            val option = PlaybackSourceLogic.qualityOptions(preference, file, dev, hls, detail.capabilities, progressive)
-                .firstOrNull { it.preference == next }
+            val option = PlaybackSourceLogic.qualityOptions(
+                preference,
+                file,
+                dev,
+                hls,
+                detail.capabilities,
+                progressive,
+                debugHlsEnabled = debugHlsEnabled,
+            ).firstOrNull { it.preference == next }
             if (option != null && !option.enabled) return
         }
         app.playbackPreference = next
@@ -899,7 +929,14 @@ class PlayerController(
         val devNow = deviceProfile ?: DeviceDecodeProfile.UNKNOWN
         val hls = hlsAvailabilityFor(currentFile)
         val progressive = PlaybackSourceLogic.resolveProgressiveAvailability(currentFile, detail.capabilities, hls)
-        val selected = PlaybackSourceLogic.chooseInitialPath(currentFile, next, devNow, hls, progressive)
+        val selected = PlaybackSourceLogic.chooseInitialPath(
+            currentFile,
+            next,
+            devNow,
+            hls,
+            progressive,
+            debugHlsEnabled = debugHlsEnabled,
+        )
         val nextPath = (selected as? SourceDecision.Play)?.path ?: return
         val samePath = nextPath == activePath && errorMessage == null
         attemptedOrder.clear()

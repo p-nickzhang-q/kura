@@ -103,6 +103,10 @@ v0.6.80 双端真机试用后，用户反馈**网页跳转更流畅**。代码�
 - 播放信息面板：`实际路径` 对流式转码显示「流式转码（fMP4）」；HLS 显示 `HLS · 无损重封装/仅转音频/全转码`；
   源视频/输出编码、服务端编码器（只认会话实际返回）、客户端解码器、缓冲（绝对映射后的前方缓冲秒数）、
   掉帧、重缓冲、吞吐量、转码速度；仍不显示 URL/token/本地路径。
+- **仅 DEBUG 的强制 HLS 2s 对照选项**：`PlaybackPreference.HLS`（「强制 HLS 2s（调试）」）只在
+  `BuildConfig.DEBUG` 构建出现在质量面板（release 不显示、`chooseInitialPath` 返回 `debug-only` 拒绝），
+  强制走现有 `/hls/:id/index.m3u8` + `HlsMediaSource`（不自动回退流式转码/原画），KuraPerf 日志带
+  `path=HLS`，用于真机对照 HLS 2s 的缓冲内/远距 seek 首帧与缓冲；不污染 release 行为与默认选项。
 - 新增 `KuraPerf`（`player/KuraPerf.kt`）：`enabled = BuildConfig.DEBUG`，**release 永远关闭且不影响构建**；
   logcat tag `KuraPerf`，带毫秒时间戳，记录 `PLAY_FILE/ATTEMPT_START/SEEK_REQUEST/FALLBACK/STATE/
   IS_PLAYING/FIRST_FRAME/VIDEO_DECODER/AUDIO_DECODER/LOAD_START/LOAD_COMPLETE/LOAD_CANCELED/LOAD_ERROR/
@@ -152,7 +156,8 @@ v0.6.80 双端真机试用后，用户反馈**网页跳转更流畅**。代码�
     offset+相对位置绝对映射与缓冲前沿、未 READY 不写 0/相对 offset、真实时长结束/钳制、
     seek 重建决策（同点不重建、远距重建、结束后重建、无时长不动作）、已看/续播绝对口径；
   - `PlaybackSourceTest`：新端/旧端可用性（ffprobe 缺失仍可流式、文件缺失/缺 ffmpeg 不可用、旧端
-    0.6.72+ capabilities、capabilities 为空时按旧字段/旧 HLS 兼容）、自动/手动选源、有界回退
+    0.6.72+ capabilities、capabilities 为空时按旧字段/旧 HLS 兼容）、DEBUG-only 强制 HLS 选项（release 隐藏/拒绝、
+    debug 显示/强制 `/hls`、不可用禁用原因、旧端 LegacyUnknown、强制 HLS 失败不自动切换）、自动/手动选源、有界回退
     （DIRECT→PROGRESSIVE→HLS→DIRECT、PROGRESSIVE→HLS、手动 TRANSCODE 可回退 HLS 不回原画、
     网络/未知不切、每条路径一次）、质量选项文案与禁用原因、标签 `流式转码`/`HLS 分段转码`、错误文案；
   - `PlaybackDiagnosticsTest`：`流式转码（fMP4）`/`HLS · ...` 路径、输出编码、服务端编码器、

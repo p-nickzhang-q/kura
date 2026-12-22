@@ -488,6 +488,7 @@ private fun FileRow(
             PlaybackPreference.AUTO -> "自动 · ${PlaybackSourceLogic.sourceLabel(decision.path)}"
             PlaybackPreference.DIRECT -> "原画直连（强制）"
             PlaybackPreference.TRANSCODE -> if (decision.path == SourcePath.PROGRESSIVE) "流式转码（强制）" else "兼容转码（强制）"
+            PlaybackPreference.HLS -> "HLS 分段转码（调试强制）"
         }
         is SourceDecision.Unavailable -> "所选模式不可用"
     }
@@ -499,8 +500,12 @@ private fun FileRow(
     }
     val sourceDetail = when (decision) {
         is SourceDecision.Unavailable -> {
-            val msg = progressiveUnavailableText ?: hlsUnavailableText ?: "电脑端未启用流式转码"
-            "兼容转码不可用：$msg"
+            val msg = if (preference == PlaybackPreference.HLS) {
+                hlsUnavailableText ?: "电脑端未启用 HLS 分段转码"
+            } else {
+                progressiveUnavailableText ?: hlsUnavailableText ?: "电脑端未启用流式转码"
+            }
+            if (preference == PlaybackPreference.HLS) "HLS 调试选项不可用：$msg" else "兼容转码不可用：$msg"
         }
         is SourceDecision.Play -> when (decision.path) {
             SourcePath.DIRECT -> when (preference) {
@@ -522,6 +527,8 @@ private fun FileRow(
                     "按设备解码能力自动选择流式转码（fMP4 连续流，边转边播，H.264/AAC）；失败会自动回退 HLS 分段/原画直连，每条路径每会话最多试一次。"
             }
             SourcePath.HLS -> when (preference) {
+                PlaybackPreference.HLS ->
+                    "DEBUG 测试：强制 HLS 2s（/hls，2 秒分段 H.264/AAC），不自动切换；用于真机对比缓冲内/远距 seek 与缓冲。"
                 PlaybackPreference.TRANSCODE ->
                     if (hls is HlsAvailability.LegacyUnknown) {
                         "强制兼容转码（HLS 分段），不自动切换；旧版电脑端未声明 HLS 能力，将尝试并在失败时显示原因。"

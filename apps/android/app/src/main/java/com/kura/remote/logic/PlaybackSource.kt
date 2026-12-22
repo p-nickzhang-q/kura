@@ -5,11 +5,13 @@ import com.kura.remote.data.MediaInfo
 import com.kura.remote.data.ServerCapabilities
 import java.util.Locale
 
-/** 播放器质量标签里的三种选择: 自动（推荐）/ 原画直连 / 兼容转码。 */
+/** 播放器质量标签选择: 自动（推荐）/ 原画直连 / 兼容转码；HLS 仅 DEBUG 测试构建可见。 */
 enum class PlaybackPreference(val label: String) {
     AUTO("自动（推荐）"),
     DIRECT("原画直连"),
     TRANSCODE("兼容转码"),
+    /** 仅 BuildConfig.DEBUG 可见/生效: 强制走现有 2s HLS 分段，供真机对比流式转码。 */
+    HLS("强制 HLS 2s（调试）"),
 }
 
 /** 真正落到 HTTP 的播放路径。 */
@@ -406,11 +408,17 @@ object PlaybackSourceLogic {
         device: DeviceDecodeProfile,
         hls: HlsAvailability,
         progressive: ProgressiveAvailability = resolveProgressiveAvailability(file, null, hls),
+        debugHlsEnabled: Boolean = false,
     ): SourceDecision {
         val progressiveOk = progressive !is ProgressiveAvailability.Unavailable
         val hlsOk = hls !is HlsAvailability.Unavailable
         when (preference) {
             PlaybackPreference.DIRECT -> return SourceDecision.Play(SourcePath.DIRECT)
+            PlaybackPreference.HLS -> {
+                if (!debugHlsEnabled) return SourceDecision.Unavailable("debug-only")
+                if (hls is HlsAvailability.Unavailable) return SourceDecision.Unavailable(hls.reasonCode)
+                return SourceDecision.Play(SourcePath.HLS)
+            }
             PlaybackPreference.TRANSCODE -> {
                 if (progressiveOk) return SourceDecision.Play(SourcePath.PROGRESSIVE)
                 if (hlsOk) return SourceDecision.Play(SourcePath.HLS)
@@ -461,7 +469,7 @@ object PlaybackSourceLogic {
         attempted: Set<SourcePath>,
         progressive: ProgressiveAvailability = ProgressiveAvailability.Unavailable("not-specified"),
     ): SourcePath? {
-        if (preference == PlaybackPreference.DIRECT) return null
+        if (preference == PlaybackPreference.DIRECT || preference == PlaybackPreference.HLS) return null
         if (failure.kind == FailureKind.NETWORK || failure.kind == FailureKind.OTHER) return null
         val progressiveOk = progressive !is ProgressiveAvailability.Unavailable
         val hlsOk = hls !is HlsAvailability.Unavailable
@@ -573,6 +581,7 @@ object PlaybackSourceLogic {
         hls: HlsAvailability,
         capabilities: ServerCapabilities?,
         progressive: ProgressiveAvailability? = null,
+        debugHlsEnabled: Boolean = false,
     ): List<QualityOption> {
         val progressiveAvailability = progressive
             ?: resolveProgressiveAvailability(file, capabilities, hls)
@@ -620,32 +629,55 @@ object PlaybackSourceLogic {
                 "强制服务端 HLS 分段转码 /hls（H.264/AAC）；旧版电脑端未声明 HLS 能力，将尝试，失败请切回原画"
             else -> "强制服务端 HLS 分段转码 /hls（2 秒分段 H.264/AAC），不自动切换；失败时直接报错"
         }
-        return listOf(
-            QualityOption(
-                preference = PlaybackPreference.AUTO,
-                label = PlaybackPreference.AUTO.label,
-                description = autoDesc,
-                enabled = file != null,
-                unavailableReason = if (file == null) "尚未选择文件" else null,
-                current = current == PlaybackPreference.AUTO,
-            ),
-            QualityOption(
-                preference = PlaybackPreference.DIRECT,
-                label = PlaybackPreference.DIRECT.label,
-                description = directDesc,
-                enabled = directEnabled,
-                unavailableReason = if (!directEnabled) "尚未选择文件" else null,
-                current = current == PlaybackPreference.DIRECT,
-            ),
-            QualityOption(
-                preference = PlaybackPreference.TRANSCODE,
-                label = PlaybackPreference.TRANSCODE.label,
-                description = transcodeDesc,
-                enabled = file != null && (progressiveOk || hlsOk),
-                unavailableReason = transcodeMessage,
-                current = current == PlaybackPreference.TRANSCODE,
-            ),
+        val options = ArrayList<QualityOption>(4)
+        options += QualityOption(
+            preference = PlaybackPreference.AUTO,
+            label = PlaybackPreference.AUTO.label,
+            description = autoDesc,
+            enabled = file != null,
+            unavailableReason = if (file == null) "尚未选择文件" else null,
+            current = current == PlaybackPreference.AUTO,
         )
+        options += QualityOption(
+            preference = PlaybackPreference.DIRECT,
+            label = PlaybackPreference.DIRECT.label,
+            description = directDesc,
+            enabled = directEnabled,
+            unavailableReason = if (!directEnabled) "尚未选择文件" else null,
+            current = current == PlaybackPreference.DIRECT,
+        )
+        options += QualityOption(
+            preference = PlaybackPreference.TRANSCODE,
+            label = PlaybackPreference.TRANSCODE.label,
+            description = transcodeDesc,
+            enabled = file != null && (progressiveOk || hlsOk),
+            unavailableReason = transcodeMessage,
+            current = current == PlaybackPreference.TRANSCODE,
+        )
+        if (debugHlsEnabled) {
+            val hlsUnavailableCode = (hls as? HlsAvailability.Unavailable)?.reasonCode
+            val hlsDebugMessage = when {
+                file == null -> "尚未选择文件"
+                hlsUnavailableCode != null -> hlsUnavailableMessage(hlsUnavailableCode, capabilities)
+                else -> null
+            }
+            val hlsDebugDesc = when {
+                file == null -> "尚未选择文件"
+                hlsDebugMessage != null -> hlsDebugMessage
+                hls is HlsAvailability.LegacyUnknown ->
+                    "DEBUG 测试：强制 HLS 2s（/hls，2 秒分段 H.264/AAC），旧版电脑端未声明 HLS 能力，将尝试；不自动切换"
+                else -> "DEBUG 测试：强制 HLS 2s（/hls，2 秒分段 H.264/AAC），不自动切换；用于真机对比缓冲内/远距 seek 与缓冲"
+            }
+            options += QualityOption(
+                preference = PlaybackPreference.HLS,
+                label = PlaybackPreference.HLS.label,
+                description = hlsDebugDesc,
+                enabled = file != null && hlsUnavailableCode == null,
+                unavailableReason = hlsDebugMessage,
+                current = current == PlaybackPreference.HLS,
+            )
+        }
+        return options
     }
 
     /** 基于实际错误码/HTTP 状态给可读原因, 不把 404 一概说成缺 ffmpeg。 */

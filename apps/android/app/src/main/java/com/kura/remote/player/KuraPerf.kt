@@ -28,6 +28,14 @@ object KuraPerf {
     @JvmField
     var enabled: Boolean = BuildConfig.DEBUG
 
+    @Volatile
+    private var activePathName: String = "NONE"
+
+    /** 控制器记录当前尝试路径枚举(不含 URL/文件名)，HTTP 事件按它归类 HLS/流式/原画。 */
+    fun setActivePath(pathName: String) {
+        activePathName = pathName.ifBlank { "NONE" }
+    }
+
     private data class TransferState(
         val startedNanos: Long,
         val position: Long,
@@ -66,7 +74,7 @@ object KuraPerf {
             synchronized(lock) {
                 transfers[source] = TransferState(System.nanoTime(), dataSpec.position)
             }
-            log("HTTP_START", "network=$isNetwork pos=${dataSpec.position} length=${dataSpec.length}")
+            log("HTTP_START", "path=$activePathName network=$isNetwork pos=${dataSpec.position} length=${dataSpec.length}")
         }
 
         override fun onBytesTransferred(
@@ -94,7 +102,7 @@ object KuraPerf {
                 val elapsedMs = (System.nanoTime() - current.startedNanos) / 1_000_000.0
                 log(
                     "HTTP_FIRST_BYTE",
-                    "bytes=$bytesTransferred elapsedMs=${ms(elapsedMs)} pos=${current.position}",
+                    "path=$activePathName bytes=$bytesTransferred elapsedMs=${ms(elapsedMs)} pos=${current.position}",
                 )
             }
         }
@@ -105,7 +113,7 @@ object KuraPerf {
             val elapsedMs = (System.nanoTime() - state.startedNanos) / 1_000_000.0
             log(
                 "HTTP_END",
-                "bytes=${state.bytes} elapsedMs=${ms(elapsedMs)} pos=${state.position}",
+                "path=$activePathName bytes=${state.bytes} elapsedMs=${ms(elapsedMs)} pos=${state.position}",
             )
         }
     }
