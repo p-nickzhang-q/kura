@@ -1,4 +1,4 @@
-# Kura Android（原生 App，v0.6.76）
+# Kura Android（原生 App，v0.6.78）
 
 面向局域网播放的 Kura 原生安卓客户端：**Kotlin + Jetpack Compose + Media3 ExoPlayer**，
 UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色设计，不是 WebView 套壳。
@@ -62,7 +62,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
   $ANDROID_HOME/build-tools/35.0.0/zipalign -c -v 4 app/build/outputs/apk/release/app-release.apk
   ```
 
-- `versionCode` 随版本递增（当前 `676`，对应 `versionName 0.6.76`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
+- `versionCode` 随版本递增（当前 `678`，对应 `versionName 0.6.78`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
 
 APK 信息：包名 `com.kura.remote`，应用名 `Kura`，`minSdk 26`，`compileSdk/targetSdk 35`，
 启动 Activity `com.kura.remote.MainActivity`，无 ActionBar、深色主题、edge-to-edge，
