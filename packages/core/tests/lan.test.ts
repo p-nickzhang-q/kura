@@ -8,6 +8,7 @@ import {
   HLS_PLAYLIST_PREFETCH_SEGMENTS,
   HLS_PREFETCH_AHEAD,
   HLS_PREFETCH_CONCURRENCY,
+  HLS_SEGMENT_CACHE_MAX_ENTRIES,
   HLS_SEGMENT_SEC,
   HLS_TS_BASE_OFFSET_SEC,
   LAN_CONTROLS_AUTOHIDE_MS,
@@ -1438,18 +1439,24 @@ describe("按需转码: 新路由的 token 鉴权", () => {
 });
 
 describe("HLS 按需转码 (ADR 0016)", () => {
-  test("buildHlsPlaylist: 段数 / EXTINF / token 编码 / ENDLIST / 最后段短", () => {
+  test("buildHlsPlaylist: 默认 2s 分段 / EXTINF / token 编码 / ENDLIST / 最后段短", () => {
     const token = "ab+c/d= e";
-    const playlist = buildHlsPlaylist(token, 3, 10, 4);
+    const playlist = buildHlsPlaylist(token, 5, 9);
     const lines = playlist.split("\n");
     expect(lines[0]).toBe("#EXTM3U");
     expect(lines).toContain("#EXT-X-VERSION:3");
-    expect(lines).toContain("#EXT-X-TARGETDURATION:4");
+    expect(lines).toContain("#EXT-X-TARGETDURATION:2");
     expect(lines).toContain("#EXT-X-MEDIA-SEQUENCE:0");
     expect(lines).toContain("#EXT-X-PLAYLIST-TYPE:VOD");
     expect(playlist.endsWith("#EXT-X-ENDLIST\n")).toBe(true);
-    // 前两段 4.000, 最后一段 10 - 8 = 2.000
-    expect(lines.filter((l) => l.startsWith("#EXTINF:"))).toEqual(["#EXTINF:4.000,", "#EXTINF:4.000,", "#EXTINF:2.000,"]);
+    // 前四段 2.000, 最后一段 9 - 8 = 1.000
+    expect(lines.filter((l) => l.startsWith("#EXTINF:"))).toEqual([
+      "#EXTINF:2.000,",
+      "#EXTINF:2.000,",
+      "#EXTINF:2.000,",
+      "#EXTINF:2.000,",
+      "#EXTINF:1.000,",
+    ]);
     const encoded = encodeURIComponent(token);
     expect(encoded).not.toBe(token);
     const segments = lines.filter((l) => l.startsWith("seg/"));
@@ -1457,33 +1464,37 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       `seg/0.ts?token=${encoded}`,
       `seg/1.ts?token=${encoded}`,
       `seg/2.ts?token=${encoded}`,
+      `seg/3.ts?token=${encoded}`,
+      `seg/4.ts?token=${encoded}`,
     ]);
     // 段数与 ENDLIST 位置: ENDLIST 在最后一个分片之后
-    expect(lines.indexOf("#EXT-X-ENDLIST")).toBeGreaterThan(lines.indexOf(`seg/2.ts?token=${encoded}`));
+    expect(lines.indexOf("#EXT-X-ENDLIST")).toBeGreaterThan(lines.indexOf(`seg/4.ts?token=${encoded}`));
 
-    // 整段时长刚好是 seg 的倍数: 最后一段也是 4.000
-    const exact = buildHlsPlaylist("t", 2, 8, 4);
-    expect(exact.split("\n").filter((l) => l.startsWith("#EXTINF:"))).toEqual(["#EXTINF:4.000,", "#EXTINF:4.000,"]);
+    // 整段时长刚好是 seg 的倍数: 最后一段也是 2.000
+    const exact = buildHlsPlaylist("t", 2, 4);
+    expect(exact.split("\n").filter((l) => l.startsWith("#EXTINF:"))).toEqual(["#EXTINF:2.000,", "#EXTINF:2.000,"]);
     // 最后一段过短时钳到 0.1 (HLS 不允许 0 时长)
-    const tiny = buildHlsPlaylist("t", 2, 4.02, 4);
-    expect(tiny.split("\n").filter((l) => l.startsWith("#EXTINF:"))).toEqual(["#EXTINF:4.000,", "#EXTINF:0.100,"]);
+    const tiny = buildHlsPlaylist("t", 2, 2.02);
+    expect(tiny.split("\n").filter((l) => l.startsWith("#EXTINF:"))).toEqual(["#EXTINF:2.000,", "#EXTINF:0.100,"]);
     // 段数至少 1; 非法输入不崩
-    expect(buildHlsPlaylist("t", 0, 3, 4).split("\n").filter((l) => l.startsWith("#EXTINF:"))).toEqual(["#EXTINF:3.000,"]);
-    expect(buildHlsPlaylist("t", Number.NaN, Number.NaN, 4)).toContain("#EXT-X-ENDLIST");
+    expect(buildHlsPlaylist("t", 0, 1.5).split("\n").filter((l) => l.startsWith("#EXTINF:"))).toEqual(["#EXTINF:1.500,"]);
+    expect(buildHlsPlaylist("t", Number.NaN, Number.NaN)).toContain("#EXT-X-ENDLIST");
   });
 
-  test("hlsSegmentCount: ceil(duration/4) 至少 1", () => {
+  test("hlsSegmentCount: ceil(duration/2) 至少 1", () => {
     expect(hlsSegmentCount(0.5)).toBe(1);
-    expect(hlsSegmentCount(4)).toBe(1);
-    expect(hlsSegmentCount(4.01)).toBe(2);
-    expect(hlsSegmentCount(8)).toBe(2);
-    expect(hlsSegmentCount(10)).toBe(3);
-    expect(hlsSegmentCount(3600)).toBe(900);
+    expect(hlsSegmentCount(2)).toBe(1);
+    expect(hlsSegmentCount(2.01)).toBe(2);
+    expect(hlsSegmentCount(4)).toBe(2);
+    expect(hlsSegmentCount(5)).toBe(3);
+    expect(hlsSegmentCount(3600)).toBe(1800);
+    expect(hlsSegmentCount(10, 5)).toBe(2);
     expect(hlsSegmentCount(null)).toBe(1);
     expect(hlsSegmentCount(0)).toBe(1);
     expect(hlsSegmentCount(-5)).toBe(1);
     expect(hlsSegmentCount(Number.NaN)).toBe(1);
-    expect(HLS_SEGMENT_SEC).toBe(4);
+    expect(HLS_SEGMENT_SEC).toBe(2);
+    expect(HLS_SEGMENT_CACHE_MAX_ENTRIES).toBe(48);
   });
 
   test("parseHlsSegmentIndex: 非负整数, 0 合法", () => {
@@ -1519,15 +1530,15 @@ describe("HLS 按需转码 (ADR 0016)", () => {
     expect(classifyLanRoute("/hls/123/seg/.ts")).toEqual({ name: "not-found" });
   });
 
-  test("buildHlsSegmentArgs: 4s 分片, 参数与网页转码对齐, 输出 MPEG-TS", () => {
+  test("buildHlsSegmentArgs: 默认 2s 分片, 参数与网页转码对齐, 输出 MPEG-TS", () => {
     const args = buildHlsSegmentArgs({ inputPath: "/movies/A B/SNOS-503.mp4", index: 2 });
     expect(args).toContain("/movies/A B/SNOS-503.mp4");
     const ssIndex = args.indexOf("-ss");
     const inputIndex = args.indexOf("-i");
     expect(ssIndex).toBeGreaterThan(-1);
     expect(inputIndex).toBeGreaterThan(ssIndex);
-    expect(args[ssIndex + 1]).toBe("8.000");
-    expect(args[args.indexOf("-t") + 1]).toBe("4.000");
+    expect(args[ssIndex + 1]).toBe("4.000");
+    expect(args[args.indexOf("-t") + 1]).toBe("2.000");
     const joined = args.join(" ");
     expect(joined).toContain("-hide_banner -loglevel error -nostdin");
     expect(joined).toContain("-map 0:v:0 -map 0:a:0?");
@@ -1537,11 +1548,11 @@ describe("HLS 按需转码 (ADR 0016)", () => {
     // MPEG-TS 不用 fMP4 的 -movflags
     expect(joined).not.toContain("-movflags");
     expect(args.slice(-3)).toEqual(["-f", "mpegts", "pipe:1"]);
-    // 跨段时间戳连续: 输出侧 -output_ts_offset = 基准 + index*4, 放在 -f mpegts 之前
+    // 跨段时间戳连续: 输出侧 -output_ts_offset = 基准 + index*2, 放在 -f mpegts 之前
     const offsetIndex = args.indexOf("-output_ts_offset");
     expect(offsetIndex).toBeGreaterThan(inputIndex);
     expect(offsetIndex).toBeLessThan(args.indexOf("-f"));
-    expect(args[offsetIndex + 1]).toBe("9.400");
+    expect(args[offsetIndex + 1]).toBe("5.400");
     expect(joined).toContain("-muxdelay 0 -muxpreload 0");
     // 第 0 段从 0 开始 (但时间戳基准仍是 1.4s); 非法 index 当作 0
     expect(buildHlsSegmentArgs({ inputPath: "a.mkv", index: 0 })[ssIndex + 1]).toBe("0.000");
@@ -1550,19 +1561,19 @@ describe("HLS 按需转码 (ADR 0016)", () => {
     expect(buildHlsSegmentArgs({ inputPath: "a.mkv", index: Number.NaN })[offsetIndex + 1]).toBe("1.400");
   });
 
-  test("hlsSegmentTsOffset: 固定基准 + index*segSec, 段与段严格 +4s", () => {
+  test("hlsSegmentTsOffset: 固定基准 + index*segSec, 段与段严格 +2s", () => {
     expect(HLS_TS_BASE_OFFSET_SEC).toBe(1.4);
     expect(hlsSegmentTsOffset(0)).toBeCloseTo(1.4, 6);
-    expect(hlsSegmentTsOffset(1)).toBeCloseTo(5.4, 6);
-    expect(hlsSegmentTsOffset(2)).toBeCloseTo(9.4, 6);
-    expect(hlsSegmentTsOffset(10)).toBeCloseTo(41.4, 6);
+    expect(hlsSegmentTsOffset(1)).toBeCloseTo(3.4, 6);
+    expect(hlsSegmentTsOffset(2)).toBeCloseTo(5.4, 6);
+    expect(hlsSegmentTsOffset(10)).toBeCloseTo(21.4, 6);
     // 自定义段长 / 基准
     expect(hlsSegmentTsOffset(3, 6)).toBeCloseTo(1.4 + 18, 6);
     expect(hlsSegmentTsOffset(2, 4, 0.5)).toBeCloseTo(8.5, 6);
     // 非法输入回退到 0 段 / 默认段长
     expect(hlsSegmentTsOffset(-5)).toBeCloseTo(1.4, 6);
     expect(hlsSegmentTsOffset(Number.NaN)).toBeCloseTo(1.4, 6);
-    expect(hlsSegmentTsOffset(1, Number.NaN)).toBeCloseTo(5.4, 6);
+    expect(hlsSegmentTsOffset(1, Number.NaN)).toBeCloseTo(3.4, 6);
     // 相邻段差值恒为 segSec, 不会重叠/倒跳
     for (let i = 1; i < 6; i += 1) {
       expect(hlsSegmentTsOffset(i) - hlsSegmentTsOffset(i - 1)).toBeCloseTo(HLS_SEGMENT_SEC, 6);
@@ -1570,8 +1581,8 @@ describe("HLS 按需转码 (ADR 0016)", () => {
   });
 
   test("hlsPrefetchWindow / planHlsPrefetch: 窗口、顺序、跳过已缓存/在生成、includeStart", () => {
-    expect(HLS_PREFETCH_AHEAD).toBe(8);
-    expect(hlsPrefetchWindow(0, 20)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(HLS_PREFETCH_AHEAD).toBe(16);
+    expect(hlsPrefetchWindow(0, 20)).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
     // 不超过总段数
     expect(hlsPrefetchWindow(15, 18)).toEqual([16, 17]);
     expect(hlsPrefetchWindow(17, 18)).toEqual([]);
@@ -1583,14 +1594,16 @@ describe("HLS 按需转码 (ADR 0016)", () => {
     expect(hlsPrefetchWindow(Number.NaN, Number.NaN)).toEqual([]);
 
     // 已缓存/已在生成/已排队的段不重复排队, 顺序不变
-    expect(planHlsPrefetch({ startIndex: 5, segmentCount: 20, available: [6, 8, 9] })).toEqual([7, 10, 11, 12, 13]);
-    // playlist 预取 0..3 (includeStart)
-    expect(HLS_PLAYLIST_PREFETCH_SEGMENTS).toBe(4);
+    expect(planHlsPrefetch({ startIndex: 5, segmentCount: 20, available: [6, 8, 9] })).toEqual([
+      7, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+    ]);
+    // playlist 预取开头 8 段 (0..7, 约 16s)
+    expect(HLS_PLAYLIST_PREFETCH_SEGMENTS).toBe(8);
     expect(
       planHlsPrefetch({ startIndex: 0, segmentCount: 20, ahead: HLS_PLAYLIST_PREFETCH_SEGMENTS - 1, includeStart: true }),
-    ).toEqual([0, 1, 2, 3]);
+    ).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
     expect(
-      planHlsPrefetch({ startIndex: 0, segmentCount: 2, ahead: 3, includeStart: true }),
+      planHlsPrefetch({ startIndex: 0, segmentCount: 2, ahead: 7, includeStart: true }),
     ).toEqual([0, 1]);
     expect(planHlsPrefetch({ startIndex: 0, segmentCount: 0, includeStart: true })).toEqual([]);
     expect(planHlsPrefetch({ startIndex: 0, segmentCount: 5, available: [0, 1, 2, 3], includeStart: true })).toEqual([4]);
@@ -1685,23 +1698,25 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       const base = `http://127.0.0.1:${info.port}`;
       const auth = `token=${encodeURIComponent(token)}`;
 
-      // playlist: 5s 源 → 2 段 (4s + 1s)
+      // playlist: 5s 源 (1s GOP) → 3 段 (2s + 2s + 1s), 默认分段已缩短为 2s
       const playlistRes = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}`);
       expect(playlistRes.status).toBe(200);
       expect(playlistRes.headers.get("content-type")).toBe("application/vnd.apple.mpegurl");
       expect(playlistRes.headers.get("cache-control")).toBe("no-store");
       const playlist = await playlistRes.text();
       expect(playlist).toContain("#EXTM3U");
-      expect(playlist).toContain("#EXT-X-TARGETDURATION:4");
+      expect(playlist).toContain("#EXT-X-TARGETDURATION:2");
       expect(playlist).toContain("#EXT-X-PLAYLIST-TYPE:VOD");
       expect(playlist).toContain("#EXT-X-ENDLIST");
       expect(playlist).toContain(`seg/0.ts?token=${encodeURIComponent(token)}`);
       expect(playlist).toContain(`seg/1.ts?token=${encodeURIComponent(token)}`);
-      expect(playlist).not.toContain("seg/2.ts");
+      expect(playlist).toContain(`seg/2.ts?token=${encodeURIComponent(token)}`);
+      expect(playlist).not.toContain("seg/3.ts");
       const extinf = playlist.split("\n").filter((l) => l.startsWith("#EXTINF:"));
-      expect(extinf.length).toBe(2);
-      expect(extinf[0]).toBe("#EXTINF:4.000,");
-      expect(parseFloat(extinf[1]!.slice("#EXTINF:".length))).toBeCloseTo(1, 1);
+      expect(extinf.length).toBe(3);
+      expect(extinf[0]).toBe("#EXTINF:2.000,");
+      expect(extinf[1]).toBe("#EXTINF:2.000,");
+      expect(parseFloat(extinf[2]!.slice("#EXTINF:".length))).toBeCloseTo(1, 1);
 
       // 分片 0: video/mp2t, 首字节 0x47 (MPEG-TS sync)
       const seg0 = await fetch(`${base}/hls/${fileId}/seg/0.ts?${auth}`);
@@ -1718,7 +1733,7 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       expect(bytes0Again.equals(bytes0)).toBe(true);
 
       // 越界序号 404; HEAD playlist 200 且无 body
-      expect((await fetch(`${base}/hls/${fileId}/seg/2.ts?${auth}`)).status).toBe(404);
+      expect((await fetch(`${base}/hls/${fileId}/seg/3.ts?${auth}`)).status).toBe(404);
       const headPlaylist = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}`, { method: "HEAD" });
       expect(headPlaylist.status).toBe(200);
       expect((await headPlaylist.arrayBuffer()).byteLength).toBe(0);
@@ -1742,7 +1757,7 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       const videoPath = join(movies, "HLS-030", "HLS-030.mp4");
       const { mkdir, writeFile } = await import("node:fs/promises");
       await mkdir(join(movies, "HLS-030"), { recursive: true });
-      // 30s → 8 段 (4s * 8); 带音频, 验证视频/音频时间戳都逐段 +4s
+      // 30s (1s GOP) → 15 段 (2s * 15); 带音频, 验证视频/音频时间戳都逐段 +2s
       const made = spawnSync(
         "ffmpeg",
         [
@@ -1768,7 +1783,7 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       const auth = `token=${encodeURIComponent(token)}`;
       const segUrl = (i: number) => `${base}/hls/${fileId}/seg/${i}.ts?${auth}`;
 
-      // 1) playlist 一来就启动单个连续会话预取 0..3 (不是每段一个 ffmpeg)
+      // 1) playlist 一来就启动单个连续会话预取 0..7 (不是每段一个 ffmpeg)
       const playlistRes = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}`);
       expect(playlistRes.status).toBe(200);
       await playlistRes.text();
@@ -1779,13 +1794,13 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       expect(afterPlaylist.spawnedJobs).toBe(1);
       expect(afterPlaylist.active).toBeLessThanOrEqual(MAX_CONCURRENT_HLS_SEGMENTS);
 
-      // 等 playlist 的 0..3 全部转完入库, 会话因背压暂停
+      // 等 playlist 的 0..7 全部转完入库, 会话因背压暂停
       for (let i = 0; i < 200; i += 1) {
-        if (hlsSchedulerSnapshot().cachedEntries >= 4 && hlsSchedulerSnapshot().sessions?.[0]?.paused) break;
+        if (hlsSchedulerSnapshot().cachedEntries >= 8) break;
         await sleep(100);
       }
       const cached = hlsSchedulerSnapshot();
-      expect(cached.cachedEntries).toBeGreaterThanOrEqual(4);
+      expect(cached.cachedEntries).toBeGreaterThanOrEqual(8);
       expect(cached.active).toBe(1);
       expect(cached.sessions?.[0]?.paused).toBe(true);
       expect(cached.spawnedJobs).toBe(1);
@@ -1793,25 +1808,25 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       // 2) 单飞: 同一未缓存段并发两个请求 → 复用同一连续会话, 不再 spawn, 字节一致
       const beforeSingle = hlsSchedulerSnapshot().spawnedJobs;
       const [c1, c2] = await Promise.all([
-        fetch(segUrl(4)).then((r) => r.arrayBuffer().then((b) => ({ status: r.status, body: Buffer.from(b) }))),
-        fetch(segUrl(4)).then((r) => r.arrayBuffer().then((b) => ({ status: r.status, body: Buffer.from(b) }))),
+        fetch(segUrl(8)).then((r) => r.arrayBuffer().then((b) => ({ status: r.status, body: Buffer.from(b) }))),
+        fetch(segUrl(8)).then((r) => r.arrayBuffer().then((b) => ({ status: r.status, body: Buffer.from(b) }))),
       ]);
       expect(c1.status).toBe(200);
       expect(c2.status).toBe(200);
       expect(c1.body.equals(c2.body)).toBe(true);
       expect(c1.body[0]).toBe(0x47);
       const afterSingle = hlsSchedulerSnapshot();
-      expect(afterSingle.jobs.filter((job) => job.index === 4).length).toBeLessThanOrEqual(1);
+      expect(afterSingle.jobs.filter((job) => job.index === 8).length).toBeLessThanOrEqual(1);
       expect(afterSingle.spawnedJobs).toBe(beforeSingle);
-      // 等连续会话把 8 段全产完并自然退出: 总 spawn 仍为 1 (没有任何重复 spawn)
+      // 等连续会话把 15 段全产完并自然退出: 总 spawn 仍为 1 (没有任何重复 spawn)
       for (let i = 0; i < 200; i += 1) {
-        if (hlsSchedulerSnapshot().cachedEntries >= 8 && hlsSchedulerSnapshot().active === 0) break;
+        if (hlsSchedulerSnapshot().cachedEntries >= 15 && hlsSchedulerSnapshot().active === 0) break;
         await sleep(100);
       }
       const settled = hlsSchedulerSnapshot();
       expect(settled.active).toBe(0);
       expect(settled.jobs.length).toBe(0);
-      expect(settled.cachedEntries).toBe(8);
+      expect(settled.cachedEntries).toBe(15);
       expect(settled.spawnedJobs).toBe(1);
       // 回拖/重复请求全部缓存命中 (<20ms 级别, 这里只断言不发新 ffmpeg)
       const hitStart = Date.now();
@@ -1821,7 +1836,7 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       expect(Date.now() - hitStart).toBeLessThan(1500);
       expect(hlsSchedulerSnapshot().spawnedJobs).toBe(1);
 
-      // 3) 跨段 PTS 连续: seg0/1/2 视频起点 = 1.4 + i*4 (不再每段都从 ~0 重开)
+      // 3) 跨段 PTS 连续: seg0/1/2 视频起点 = 1.4 + i*2 (不再每段都从 ~0 重开)
       for (const i of [0, 1, 2]) {
         const segPath = join(root, `seg${i}.ts`);
         const segRes = await fetch(segUrl(i));
@@ -2500,14 +2515,14 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
       const playlist = await playlistRes.text();
       expect(playlist).toContain("#EXT-X-PLAYLIST-TYPE:VOD");
       expect(playlist).toContain("#EXT-X-ENDLIST");
-      expect(playlist).toContain("#EXT-X-TARGETDURATION:4");
+      expect(playlist).toContain("#EXT-X-TARGETDURATION:2");
       const extinfs = playlist.split("\n").filter((l) => l.startsWith("#EXTINF:"));
-      expect(extinfs.length).toBe(5);
-      for (const line of extinfs) expect(Number(line.slice(8, -1))).toBeCloseTo(4.004, 3);
+      expect(extinfs.length).toBe(10);
+      for (const line of extinfs) expect(Number(line.slice(8, -1))).toBeCloseTo(2.002, 3);
 
       const bodies: Buffer[] = [];
       const times: number[] = [];
-      for (let i = 0; i < 5; i += 1) {
+      for (let i = 0; i < 10; i += 1) {
         const seg = await fetchSegment(base, fileId, auth, i);
         expect(seg.status).toBe(200);
         expect(seg.body[0]).toBe(0x47);
@@ -2515,7 +2530,7 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
         times.push(seg.ms);
         await writeBuffer(join(root!, `seg${i}.ts`), seg.body);
       }
-      // 顺序播放只复用 1 个 ffmpeg 编码会话 (改前 5 段 = 5+ 次 spawn), 且后段命中缓存很快
+      // 顺序播放只复用 1 个 ffmpeg 编码会话 (改前逐段 spawn), 且后段命中缓存很快
       expect(hlsSchedulerSnapshot().spawnedJobs).toBe(1);
       expect(times[1]!).toBeLessThan(1000);
       const all = Buffer.concat(bodies);
@@ -2528,24 +2543,24 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
       expect(metrics.maxGap).toBeLessThan(0.002);
       expect(videoDtsRegressions(join(root!, "all.ts"))).toBe(0);
 
-      // 每段视频起点落在绝对时间轴 1.4 + i*4.004, 音视频起点偏差有界, 尾段可播且有画面
-      for (let i = 0; i < 5; i += 1) {
+      // 每段视频起点落在绝对时间轴 1.4 + i*2.002, 音视频起点偏差有界, 尾段可播且有画面
+      for (let i = 0; i < 10; i += 1) {
         const segPath = join(root!, `seg${i}.ts`);
         const streams = ffprobeJson(segPath, ["-show_entries", "stream=codec_type,start_time"]);
         const video = streams.streams.find((s: any) => s.codec_type === "video");
         const audio = streams.streams.find((s: any) => s.codec_type === "audio");
         expect(video).toBeTruthy();
         expect(audio).toBeTruthy();
-        expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + i * 4.004))).toBeLessThan(0.08);
+        expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + i * 2.002))).toBeLessThan(0.08);
         expect(Math.abs(Number(audio.start_time) - Number(video.start_time))).toBeLessThan(0.15);
         const vPackets = ffprobeJson(segPath, ["-select_streams", "v:0", "-show_entries", "packet=pts_time"]);
-        expect(vPackets.packets.length).toBeGreaterThan(80);
+        expect(vPackets.packets.length).toBeGreaterThan(30);
       }
       // 拼接后整体视频帧数完整 (20s * 23.976 ≈ 480 帧)
       const allVideo = ffprobeJson(join(root!, "all.ts"), ["-select_streams", "v:0", "-show_entries", "packet=pts_time"]);
       expect(allVideo.packets.length).toBe(480);
-      const tail = ffprobeJson(join(root!, "seg4.ts"), ["-show_entries", "format=duration"]);
-      expect(Number(tail.format.duration)).toBeGreaterThan(3.8);
+      const tail = ffprobeJson(join(root!, "seg9.ts"), ["-show_entries", "format=duration"]);
+      expect(Number(tail.format.duration)).toBeGreaterThan(1.8);
     } finally {
       await info.close();
       resetLanTranscodeCache();
@@ -2575,7 +2590,7 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
       return rt.db.get<{ id: number }>("select rowid as id from media_files where number = ?", [number])!.id;
     };
     try {
-      // 1) remux: H.264/AAC, 1s GOP → 按关键帧分组 ~4s 段, 不重编码
+      // 1) remux: H.264/AAC, 1s GOP → 按关键帧分组 ~2s 段, 不重编码
       const remuxId = await add("HLS-REMUX", [
         "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=10",
         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10",
@@ -2584,11 +2599,12 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
       ]);
       if (remuxId !== null) {
         const pl = await (await fetch(`${base}/hls/${remuxId}/index.m3u8?${auth}`)).text();
+        expect(pl).toContain("#EXT-X-TARGETDURATION:2");
         const extinfs = pl.split("\n").filter((l) => l.startsWith("#EXTINF:"));
-        expect(extinfs.length).toBe(3); // 4 + 4 + 2
-        expect(Number(extinfs[2]!.slice(8, -1))).toBeCloseTo(2, 1);
+        expect(extinfs.length).toBe(5); // 2 * 5
+        for (const line of extinfs) expect(Number(line.slice(8, -1))).toBeCloseTo(2, 1);
         const segs: Buffer[] = [];
-        for (let i = 0; i < 3; i += 1) {
+        for (let i = 0; i < 5; i += 1) {
           const seg = await fetchSegment(base, remuxId, auth, i);
           expect(seg.status).toBe(200);
           segs.push(seg.body);
@@ -2613,7 +2629,7 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
       ]);
       if (audioId !== null) {
         const pl = await (await fetch(`${base}/hls/${audioId}/index.m3u8?${auth}`)).text();
-        expect(pl.split("\n").filter((l) => l.startsWith("#EXTINF:")).length).toBe(2);
+        expect(pl.split("\n").filter((l) => l.startsWith("#EXTINF:")).length).toBe(4);
         const seg0 = await fetchSegment(base, audioId, auth, 0);
         expect(seg0.status).toBe(200);
         await writeBuffer(join(root!, "audio0.ts"), seg0.body);
@@ -2631,7 +2647,7 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
       if (silentId !== null) {
         const pl = await (await fetch(`${base}/hls/${silentId}/index.m3u8?${auth}`)).text();
         const count = pl.split("\n").filter((l) => l.startsWith("#EXTINF:")).length;
-        expect(count).toBe(2);
+        expect(count).toBe(4);
         const s0 = await fetchSegment(base, silentId, auth, 0);
         const s1 = await fetchSegment(base, silentId, auth, 1);
         expect(s0.status).toBe(200);
@@ -2643,7 +2659,7 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
         expect(vp.packets.length).toBeGreaterThan(40);
       }
 
-      // 4) 长 GOP (10s): 重封装按真实关键帧切成 10s + 7s, 不强行套 4s
+      // 4) 长 GOP (10s): 复制单段 10s 超过 4s 上限 → 回退 2s 全转码 (可播且跳转粒度一致)
       const longGopId = await add("HLS-LONGGOP", [
         "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=17",
         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=17",
@@ -2652,11 +2668,11 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
       ]);
       if (longGopId !== null) {
         const pl = await (await fetch(`${base}/hls/${longGopId}/index.m3u8?${auth}`)).text();
-        expect(pl).toContain("#EXT-X-TARGETDURATION:10");
-        expect(pl.split("\n").filter((l) => l.startsWith("#EXTINF:"))).toEqual([
-          "#EXTINF:10.000,",
-          "#EXTINF:7.000,",
-        ]);
+        expect(pl).toContain("#EXT-X-TARGETDURATION:2");
+        const extinfs = pl.split("\n").filter((l) => l.startsWith("#EXTINF:"));
+        expect(extinfs.length).toBe(9);
+        for (let i = 0; i < 8; i += 1) expect(Number(extinfs[i]!.slice(8, -1))).toBeCloseTo(2, 1);
+        expect(Number(extinfs[8]!.slice(8, -1))).toBeCloseTo(1, 1);
         const s0 = await fetchSegment(base, longGopId, auth, 0);
         const s1 = await fetchSegment(base, longGopId, auth, 1);
         expect(s0.status).toBe(200);
@@ -2664,9 +2680,9 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
         await writeBuffer(join(root!, "long1.ts"), s1.body);
         const streams = ffprobeJson(join(root!, "long1.ts"), ["-show_entries", "stream=codec_type,start_time"]);
         const video = streams.streams.find((s: any) => s.codec_type === "video");
-        expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + 10))).toBeLessThan(0.05);
+        expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + 2))).toBeLessThan(0.05);
         const vp = ffprobeJson(join(root!, "long1.ts"), ["-select_streams", "v:0", "-show_entries", "packet=pts_time"]);
-        expect(vp.packets.length).toBeGreaterThan(150);
+        expect(vp.packets.length).toBeGreaterThan(40);
       }
     } finally {
       await info.close();
@@ -2688,17 +2704,17 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
     try {
       const pl = await (await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}`)).text();
       const count = pl.split("\n").filter((l) => l.startsWith("#EXTINF:")).length;
-      expect(count).toBe(8); // 30.03s / 4.004 ≈ 8 段 (尾段约 2s)
+      expect(count).toBe(15); // 30.03s / 2.002 ≈ 15 段
       const seg0 = await fetchSegment(base, fileId, auth, 0);
       expect(seg0.status).toBe(200);
-      // 直接跳到第 5 段 (非零起点重建/续写): TS 视频起点必须是全局绝对时间 1.4 + 5*4.004
+      // 直接跳到第 5 段 (非零起点重建/续写): TS 视频起点必须是全局绝对时间 1.4 + 5*2.002
       const beforeJump = hlsSchedulerSnapshot().spawnedJobs;
       const seg5 = await fetchSegment(base, fileId, auth, 5);
       expect(seg5.status).toBe(200);
       await writeBuffer(join(root!, "seek5.ts"), seg5.body);
       const streams = ffprobeJson(join(root!, "seek5.ts"), ["-show_entries", "stream=codec_type,start_time"]);
       const video = streams.streams.find((s: any) => s.codec_type === "video");
-      expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + 5 * 4.004))).toBeLessThan(0.1);
+      expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + 5 * 2.002))).toBeLessThan(0.1);
       expect(seg5.body.equals(seg0.body)).toBe(false);
 
       // 同段重复请求命中缓存, 不 spawn 新会话
@@ -2715,7 +2731,7 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
       await writeBuffer(join(root!, "seek2.ts"), seg2.body);
       const streams2 = ffprobeJson(join(root!, "seek2.ts"), ["-show_entries", "stream=codec_type,start_time"]);
       const video2 = streams2.streams.find((s: any) => s.codec_type === "video");
-      expect(Math.abs(Number(video2.start_time) - (HLS_TS_BASE_OFFSET_SEC + 2 * 4.004))).toBeLessThan(0.1);
+      expect(Math.abs(Number(video2.start_time) - (HLS_TS_BASE_OFFSET_SEC + 2 * 2.002))).toBeLessThan(0.1);
       expect(hlsSchedulerSnapshot().spawnedJobs).toBe(1);
 
       // 取消等待中的分片请求: 断连立即 stop 子进程并释放等待者, 不挂起
@@ -2741,7 +2757,7 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
     }
   }, 40_000);
 
-  test("跨预取/缓存窗口: 25 段顺序取段 spawn 仍为 1, LRU<=24, 淘汰后按绝对时间轴重建", async () => {
+  test("跨预取/缓存窗口: 50 段顺序取段 spawn 仍为 1, LRU<=48, 淘汰后按绝对时间轴重建", async () => {
     if (!hasTools) return;
     const setup = await setupOne(root!, "HLS-WINDOW", [
       "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=100",
@@ -2754,13 +2770,13 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
     try {
       const pl = await (await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}`)).text();
       const count = pl.split("\n").filter((l) => l.startsWith("#EXTINF:")).length;
-      expect(count).toBe(25);
+      expect(count).toBe(50);
       for (let i = 0; i < count; i += 1) {
         const seg = await fetchSegment(base, fileId, auth, i);
         expect(seg.status).toBe(200);
         expect(seg.body[0]).toBe(0x47);
         const snap = hlsSchedulerSnapshot();
-        expect(snap.cachedEntries).toBeLessThanOrEqual(24);
+        expect(snap.cachedEntries).toBeLessThanOrEqual(HLS_SEGMENT_CACHE_MAX_ENTRIES);
         expect(snap.cachedBytes).toBeLessThanOrEqual(64 * 1024 * 1024);
         expect(snap.active).toBeLessThanOrEqual(MAX_CONCURRENT_HLS_SEGMENTS);
       }
@@ -2879,8 +2895,8 @@ describe("阶段 3: HLS 续播起点提示与网页 copy 冷启动 (真实 LAN �
     if (!setup) return;
     const { rt, info, base, auth, fileId } = setup;
     try {
-      const expectedExtinf = 8; // 30.03s / 4.004 ≈ 8 段
-      // 13s 落在第 3 段 (4.004*3=12.012 .. 16.016)
+      const expectedExtinf = 15; // 30.03s / 2.002 ≈ 15 段
+      // 13s 落在第 6 段 (2.002*6=12.012 .. 14.014)
       const plRes = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}&start=13`);
       expect(plRes.status).toBe(200);
       const playlist = await plRes.text();
@@ -2889,29 +2905,29 @@ describe("阶段 3: HLS 续播起点提示与网页 copy 冷启动 (真实 LAN �
       expect(playlist).toContain("#EXT-X-MEDIA-SEQUENCE:0");
       expect(playlist.split("\n").filter((l) => l.startsWith("#EXTINF:")).length).toBe(expectedExtinf);
       expect(playlist).toContain(`seg/0.ts?token=${encodeURIComponent(plRes.url ? new URL(plRes.url).searchParams.get("token") ?? "" : "")}`);
-      expect(playlist).toContain("seg/7.ts");
-      // 只起 1 个会话, 从第 3 段开始 (不是 0), 预取 3..6
+      expect(playlist).toContain("seg/14.ts");
+      // 只起 1 个会话, 从第 6 段开始 (不是 0), 预取 6..13 (8 段)
       const snap = hlsSchedulerSnapshot();
       expect(snap.spawnedJobs).toBe(1);
       expect(snap.jobs.length).toBe(1);
-      expect(snap.jobs[0]!.index).toBe(3);
-      expect(snap.sessions?.[0]?.startIndex).toBe(3);
+      expect(snap.jobs[0]!.index).toBe(6);
+      expect(snap.sessions?.[0]?.startIndex).toBe(6);
       for (let i = 0; i < 200; i += 1) {
-        if (hlsSchedulerSnapshot().cachedEntries >= 4 || hlsSchedulerSnapshot().active === 0) break;
+        if (hlsSchedulerSnapshot().cachedEntries >= 8) break;
         await sleep(100);
       }
       const cached = hlsSchedulerSnapshot();
-      expect(cached.cachedEntries).toBeGreaterThanOrEqual(4);
-      // 片头 0..2 没有被预取 (最多只可能有 3..7 五段)
-      expect(cached.cachedEntries).toBeLessThan(8);
+      expect(cached.cachedEntries).toBeGreaterThanOrEqual(8);
+      // 片头 0..5 没有被预取 (最多只可能有 6..13 八段)
+      expect(cached.cachedEntries).toBeLessThan(expectedExtinf);
       expect(cached.spawnedJobs).toBe(1);
-      // 取第 3 段: 绝对时间轴仍是 1.4 + 3*4.004
-      const seg3 = await fetchSegment(base, fileId, auth, 3);
-      expect(seg3.status).toBe(200);
-      await writeBuffer(join(root!, "hint3.ts"), seg3.body);
-      const streams = ffprobeJson(join(root!, "hint3.ts"), ["-show_entries", "stream=codec_type,start_time"]);
+      // 取第 6 段: 绝对时间轴仍是 1.4 + 6*2.002
+      const seg6 = await fetchSegment(base, fileId, auth, 6);
+      expect(seg6.status).toBe(200);
+      await writeBuffer(join(root!, "hint6.ts"), seg6.body);
+      const streams = ffprobeJson(join(root!, "hint6.ts"), ["-show_entries", "stream=codec_type,start_time"]);
       const video = streams.streams.find((s: any) => s.codec_type === "video");
-      expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + 3 * 4.004))).toBeLessThan(0.1);
+      expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + 6 * 2.002))).toBeLessThan(0.1);
       // 片头段 0 没有被预取: 请求它需要新起会话 (缓存里没有)
       const before0 = hlsSchedulerSnapshot().spawnedJobs;
       const seg0 = await fetchSegment(base, fileId, auth, 0);
@@ -2924,8 +2940,9 @@ describe("阶段 3: HLS 续播起点提示与网页 copy 冷启动 (真实 LAN �
     }
   }, 45_000);
 
-  test("HLS start 提示: 长 GOP 边界/中间/超尾/非法与 HEAD 不转码", async () => {
+  test("HLS start 提示: 长 GOP 回退全转码/可变 GOP 边界/超尾/非法与 HEAD 不转码", async () => {
     if (!hasTools) return;
+    // 长 GOP (10s) 超过复制单段上限 → 回退 2s 全转码 (9 段: 8×2 + 1)
     const setup = await setupOne(root!, "HLS-HINT-LONG", [
       "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=17",
       "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=17",
@@ -2936,10 +2953,10 @@ describe("阶段 3: HLS 续播起点提示与网页 copy 冷启动 (真实 LAN �
     const { rt, info, base, auth, fileId } = setup;
     try {
       const cases: { start: string; expectIndex: number }[] = [
-        { start: "9.5", expectIndex: 0 },
-        { start: "10", expectIndex: 1 },
-        { start: "12.5", expectIndex: 1 },
-        { start: "999", expectIndex: 1 },
+        { start: "9.5", expectIndex: 4 },
+        { start: "10", expectIndex: 5 },
+        { start: "12.5", expectIndex: 6 },
+        { start: "999", expectIndex: 8 },
         { start: "abc", expectIndex: 0 },
         { start: "-5", expectIndex: 0 },
       ];
@@ -2948,12 +2965,62 @@ describe("阶段 3: HLS 续播起点提示与网页 copy 冷启动 (真实 LAN �
         const res = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}&start=${item.start}`);
         expect(res.status).toBe(200);
         const pl = await res.text();
-        // 完整 VOD 时间轴: 10s + 7s 两段
-        expect(pl.split("\n").filter((l) => l.startsWith("#EXTINF:"))).toEqual(["#EXTINF:10.000,", "#EXTINF:7.000,"]);
+        // 完整 VOD 时间轴: 8×2s + 1s
+        const extinfs = pl.split("\n").filter((l) => l.startsWith("#EXTINF:"));
+        expect(extinfs.length).toBe(9);
+        for (let i = 0; i < 8; i += 1) expect(extinfs[i]).toBe("#EXTINF:2.000,");
+        expect(extinfs[8]).toBe("#EXTINF:1.000,");
         const snap = hlsSchedulerSnapshot();
         expect(snap.spawnedJobs).toBe(1);
         expect(snap.sessions?.[0]?.startIndex).toBe(item.expectIndex);
       }
+
+      // 可变段长重封装 (3s GOP, 单段 3s ≤ 4s 上限): 3s + 3s + 3s + 2s, 按实际段边界定位
+      const movies = join(root!, "movies");
+      const libraryId = rt.db.get<{ id: number }>("select id from libraries limit 1")!.id;
+      const varDir = join(movies, "HLS-HINT-VAR");
+      await mkdir(varDir, { recursive: true });
+      const varPath = join(varDir, "HLS-HINT-VAR.mp4");
+      const varMade = makeVideo(varPath, [
+        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=11",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=11",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "72", "-keyint_min", "72", "-sc_threshold", "0",
+        "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+      ]);
+      if (varMade) {
+        rt.db.run("insert into items (number, content_type, title) values (?, 'censored', ?)", ["HLS-HINT-VAR", "片一"]);
+        rt.db.run(
+          "insert into media_files (path, library_id, number, size, mtime_ms) values (?, ?, ?, ?, ?)",
+          [varPath, libraryId, "HLS-HINT-VAR", 1024, 1],
+        );
+        const varId = rt.db.get<{ id: number }>("select rowid as id from media_files where number = ?", ["HLS-HINT-VAR"])!.id;
+        const varCases: { start: string; expectIndex: number }[] = [
+          { start: "2.5", expectIndex: 0 },
+          { start: "3", expectIndex: 1 },
+          { start: "4", expectIndex: 1 },
+          { start: "8.5", expectIndex: 2 },
+          { start: "10", expectIndex: 3 },
+          { start: "999", expectIndex: 3 },
+          { start: "abc", expectIndex: 0 },
+        ];
+        for (const item of varCases) {
+          resetLanTranscodeCache();
+          const res = await fetch(`${base}/hls/${varId}/index.m3u8?${auth}&start=${item.start}`);
+          expect(res.status).toBe(200);
+          const pl = await res.text();
+          expect(pl).toContain("#EXT-X-TARGETDURATION:3");
+          expect(pl.split("\n").filter((l) => l.startsWith("#EXTINF:"))).toEqual([
+            "#EXTINF:3.000,",
+            "#EXTINF:3.000,",
+            "#EXTINF:3.000,",
+            "#EXTINF:2.000,",
+          ]);
+          const snap = hlsSchedulerSnapshot();
+          expect(snap.spawnedJobs).toBe(1);
+          expect(snap.sessions?.[0]?.startIndex).toBe(item.expectIndex);
+        }
+      }
+
       // HEAD 即使带 start 提示也不启动转码会话
       resetLanTranscodeCache();
       const head = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}&start=10`, { method: "HEAD" });
@@ -3744,7 +3811,7 @@ describe("阶段 4: 可选硬件转码真实 LAN 路由 (合成素材 + 受控�
       await writeBuffer(join(root!, "hpart-seg2.ts"), seg2.body);
       const probeSeg = ffprobeJson(join(root!, "hpart-seg2.ts"), ["-show_entries", "stream=codec_type,start_time"]);
       const video = probeSeg.streams.find((s: any) => s.codec_type === "video");
-      expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + 2 * 4.004))).toBeLessThan(0.1);
+      expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + 2 * 2.002))).toBeLessThan(0.1);
       const calls = (await readHwLog(logPath)).filter((entry) => !entry.probe);
       expect(calls.filter((entry) => entry.hw === "h264_nvenc").length).toBe(1);
       expect(calls.filter((entry) => entry.hw === null).length).toBeGreaterThanOrEqual(1);

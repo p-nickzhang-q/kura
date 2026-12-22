@@ -29,6 +29,15 @@ export interface HlsProbeLike {
   audioStartTime?: number | null;
 }
 
+/** 默认分段长度 (秒): 2s, 与 lan.ts 的 HLS_SEGMENT_SEC 保持一致 (本模块不反向 import lan.ts)。 */
+export const HLS_CONTINUOUS_DEFAULT_SEGMENT_SEC = 2;
+/**
+ * 重封装/仅转音频允许的最大单段时长 (秒)。
+ * 长 GOP (如 10s) 原样复制会让单段过长、安卓 seek/起播等待久; 超过该阈值就回退全转码,
+ * 用 2s 强制关键帧换取可预测的跳转粒度 (不牺牲兼容性: 全转码仍输出 H.264 High 4.2 + AAC)。
+ */
+export const HLS_COPY_MAX_SEGMENT_SEC = 4;
+
 export interface HlsSegmentSpec {
   index: number;
   startSec: number;
@@ -40,11 +49,10 @@ export interface HlsSegmentPlan {
   mode: HlsPipelineMode;
   segments: HlsSegmentSpec[];
   targetDurationSec: number;
-  /** 全转码时用于强制关键帧的帧量化段长; 重封装时等于 nominal 4s, 仅作参考。 */
+  /** 全转码时用于强制关键帧的帧量化段长; 重封装时等于 nominal segSec (默认 2s), 仅作参考。 */
   segmentDurationSec: number;
 }
 
-const COPY_MAX_SEGMENT_SEC = 30;
 const MIN_TAIL_SEC = 0.05;
 const EPS = 1e-6;
 
@@ -111,11 +119,11 @@ export interface SelectHlsPlanInput {
 }
 
 /**
- * 依据素材实际关键帧/帧率生成固定 VOD 分段计划:
- * - 全转码: 用帧量化后的固定段长 (23.976fps → 96 帧 = 4.004s) 强制关键帧, 避免非整数帧率下
- *   `ceil(duration/4)` 造出 0.1s 假尾段; EXTINF 用真实段长。
- * - 重封装/仅转音频: 严格用源视频真实关键帧切段, 不强行套 4 秒; 首关键帧必须从 0 开始、
- *   关键帧单调且单段不超过 30s, 否则退回全转码保证可播。
+ * 依据素材实际关键帧/帧率生成固定 VOD 分段计划 (默认 2s):
+ * - 全转码: 用帧量化后的固定段长 (23.976fps → 48 帧 = 2.002s) 强制关键帧, 避免非整数帧率下
+ *   `ceil(duration/2)` 造出 0.1s 假尾段; EXTINF 用真实段长。
+ * - 重封装/仅转音频: 严格用源视频真实关键帧切段, 不强行套固定秒数; 首关键帧必须从 0 开始、
+ *   关键帧单调且单段不超过 HLS_COPY_MAX_SEGMENT_SEC (4s), 否则退回全转码保证可播与跳转粒度。
  */
 export function selectHlsPlan(input: SelectHlsPlanInput): HlsSegmentPlan {
   const probe = input.probe;
@@ -126,11 +134,11 @@ export function selectHlsPlan(input: SelectHlsPlanInput): HlsSegmentPlan {
       mode: "transcode",
       segments: [{ index: 0, startSec: 0, endSec: 1, durationSec: 1 }],
       targetDurationSec: 1,
-      segmentDurationSec: 4,
+      segmentDurationSec: HLS_CONTINUOUS_DEFAULT_SEGMENT_SEC,
     };
   }
   const totalEnd = Math.max(videoSec, totalSec ?? videoSec);
-  const segSec = finitePositive(input.segSec) ?? 4;
+  const segSec = finitePositive(input.segSec) ?? HLS_CONTINUOUS_DEFAULT_SEGMENT_SEC;
 
   if (isHlsCopyCandidate(probe)) {
     const copyPlan = buildCopyPlan(probe, input.keyframes, videoSec, totalEnd, segSec);
@@ -163,7 +171,8 @@ function buildCopyPlan(
     unique.pop();
   }
   const mode: HlsPipelineMode = isHlsAudioCopyCompatible(probe) ? "remux" : "audio-only";
-  // 从真实关键帧里按接近 segSec 的下一个关键帧分组 (1s GOP 聚成 ~4s, 长 GOP 不强行套 4s)。
+  // 从真实关键帧里按接近 segSec 的下一个关键帧分组 (1s GOP 聚成 ~2s);
+  // 长 GOP 不强行套 2s, 但单段超过上限时由调用处回退全转码。
   const boundaries: number[] = [0];
   let cursor = 0;
   while (cursor < unique.length - 1) {
@@ -195,7 +204,7 @@ function buildCopyPlan(
     const next = i + 1 < boundaries.length ? boundaries[i + 1]! : null;
     const end = next === null ? totalEnd : Math.min(next, totalEnd);
     if (end - start <= EPS) continue;
-    if (end - start > COPY_MAX_SEGMENT_SEC) return null;
+    if (end - start > HLS_COPY_MAX_SEGMENT_SEC) return null;
     segments.push({ index: segments.length, startSec: start, endSec: end, durationSec: end - start });
   }
   if (segments.length === 0) return null;
@@ -287,7 +296,9 @@ export interface HlsContinuousArgsInput {
 export function buildHlsContinuousArgs(input: HlsContinuousArgsInput): string[] {
   const start = Number.isFinite(input.startSec) && input.startSec > 0 ? input.startSec : 0;
   const segDur =
-    Number.isFinite(input.segmentDurationSec) && input.segmentDurationSec > 0 ? input.segmentDurationSec : 4;
+    Number.isFinite(input.segmentDurationSec) && input.segmentDurationSec > 0
+      ? input.segmentDurationSec
+      : HLS_CONTINUOUS_DEFAULT_SEGMENT_SEC;
   const base = Number.isFinite(input.baseOffsetSec) && (input.baseOffsetSec ?? 0) > 0 ? input.baseOffsetSec! : 1.4;
   const args: string[] = ["-hide_banner", "-loglevel", "error", "-nostdin", "-ss", start.toFixed(6), "-i", input.inputPath];
   args.push("-map", "0:v:0", "-map", "0:a:0?");

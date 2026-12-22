@@ -486,26 +486,26 @@ export const MAX_CONCURRENT_HLS_SEGMENTS = 4;
 /** 客户端侧建议的预读上限 (秒), 也用于服务端参数之外的可读文档。 */
 export const TRANSCODE_MAX_BUFFER_SEC = 30;
 
-/** HLS 分片长度 (秒): 4s 一段 (ADR 0016)。 */
-export const HLS_SEGMENT_SEC = 4;
+/** HLS 分片长度 (秒): 2s 一段 (ADR 0023 将 ADR 0016 的 4s 缩短, 降低安卓起播/跳转等待)。 */
+export const HLS_SEGMENT_SEC = 2;
 /**
  * HLS 输出时间戳的固定基准 (秒), 与 ffmpeg 自带 hls 复用器默认基准同一量级。
  * 每段 `-output_ts_offset = 基准 + index*segSec`: 基准必须为正, 否则 mpegts 复用器会把
  * 「首包 DTS 为负」的那一段单独整体平移 (avoid_negative_ts), 段与段的 PTS 就不连续了。
  */
 export const HLS_TS_BASE_OFFSET_SEC = 1.4;
-/** HLS 分片内存 LRU: 最多 24 段 (约 96s 内容) 且不超过 64MB, 不落盘、不缓存整部片。 */
-export const HLS_SEGMENT_CACHE_MAX_ENTRIES = 24;
+/** HLS 分片内存 LRU: 最多 48 段 (约 96s 内容) 且不超过 64MB, 不落盘、不缓存整部片。 */
+export const HLS_SEGMENT_CACHE_MAX_ENTRIES = 48;
 export const HLS_SEGMENT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 /**
- * 预取窗口: 当前请求段之后提前生成的段数 (8 段 ≈ 32s)。
- * ExoPlayer HLS 逐段顺序拉取, 单段现转要 1~2s 而 4s 内容只够播 4s, 必须让服务端跑在播放器前面。
+ * 预取窗口: 当前请求段之后提前生成的段数 (16 段 ≈ 32s, 2s/段)。
+ * ExoPlayer HLS 逐段顺序拉取, 单段现转要 0.5~1s 而 2s 内容只够播 2s, 必须让服务端跑在播放器前面。
  */
-export const HLS_PREFETCH_AHEAD = 8;
+export const HLS_PREFETCH_AHEAD = 16;
 /** 后台预取同时最多跑几个 ffmpeg; 前台请求优先, 且总名额仍受 MAX_CONCURRENT_HLS_SEGMENTS 约束。 */
 export const HLS_PREFETCH_CONCURRENCY = 2;
-/** playlist 请求时先预取开头几段 (0..3), 让起播尽快建立领先。 */
-export const HLS_PLAYLIST_PREFETCH_SEGMENTS = 4;
+/** playlist 请求时先预取开头几段 (0..7, 约 16s), 让起播尽快建立领先。 */
+export const HLS_PLAYLIST_PREFETCH_SEGMENTS = 8;
 /** 没有任何 segment/playlist 请求超过这么久, 就取消预取并 kill 预取 ffmpeg。 */
 export const HLS_IDLE_CLEANUP_MS = (() => {
   // 允许测试/手工验证把空闲窗口调短; 生产默认 25s。
@@ -1651,7 +1651,7 @@ export function hlsSegmentCount(durationSec: number | null | undefined, segSec: 
 /**
  * 按实际 HLS 分段计划找覆盖 `startSec` 的段序号 (纯函数):
  * 段边界恰好命中时归下一段, 段中间归当前段; 超尾/非法/负值钳到首尾有效段。
- * 长 GOP 重封装的可变段长同样按 [startSec, endSec) 判断, 不假设固定 4 秒。
+ * 长 GOP 重封装的可变段长同样按 [startSec, endSec) 判断, 不假设固定段长。
  */
 export function pickHlsStartSegmentIndex(
   segments: ReadonlyArray<{ startSec: number; endSec: number }> | null | undefined,
@@ -1709,7 +1709,7 @@ export interface HlsSegmentArgsInput {
  * 分片输出时间戳偏移 (纯函数): 基准 + index * segSec。
  * 每段独立 ffmpeg 输出 MPEG-TS, 不加偏移时每段 PTS 都从 ~0 重新开始,
  * ExoPlayer 把段拼接后会看到时间戳重叠/倒退 (进度前进后退来回跳)。
- * 加上固定基底的 index*segSec 偏移后: seg0 ≈ 1.4s, seg1 ≈ 5.4s, … 相邻段严格递增。
+ * 加上固定基底的 index*segSec 偏移后: seg0 ≈ 1.4s, seg1 ≈ 1.4+segSec, … 相邻段严格递增。
  */
 export function hlsSegmentTsOffset(
   index: number,
@@ -1726,7 +1726,7 @@ export function hlsSegmentTsOffset(
  * 构建 HLS 分片转码参数 (数组传参, 不经 shell):
  * 编码参数与网页 /transcode 对齐 (H.264 High 4.2 + AAC 128k, `-g 48` 短 GOP),
  * 只是输出容器换成 MPEG-TS 到 pipe:1, 且不写 `-movflags` (那是 fMP4 的)。
- * `-ss` 在 `-i` 前: 每段独立从 index*segSec 开始取 4s;
+ * `-ss` 在 `-i` 前: 每段独立从 index*segSec 开始取 segSec 秒;
  * `-output_ts_offset` 把输出时间戳抬到固定基准 + index*segSec, 保证跨段时间戳连续 (进度不倒跳);
  * `-muxdelay 0 -muxpreload 0` 让 TS 不攒缓冲、尽快吐出。
  */
@@ -1874,7 +1874,7 @@ export interface HlsPrefetchPlanInput {
   ahead?: number;
   /** 已经缓存 / 已在生成 / 已排队的段序号, 不重复排队。 */
   available?: Iterable<number>;
-  /** 是否把 startIndex 本身也算进去 (playlist 预取 0..3 时用)。 */
+  /** 是否把 startIndex 本身也算进去 (playlist 预取开头一段时用)。 */
   includeStart?: boolean;
 }
 
@@ -3456,7 +3456,7 @@ async function handleCopyStreamRequest(
  * HLS 播放列表 (ADR 0016 / 0018): `GET /hls/:fileId/index.m3u8?token=...`。
  * 分段计划真正由关键帧/帧率派生 (而非简单 ceil(duration/4)), 所以 EXTINF 与尾段
  * 和实际连续编码器切出来的段一致。HEAD 只给 playlist, 不启动任何转码会话。
- * GET 拿到 playlist 后按预取窗口启动/续推单会话预读 (0..3 段), 让起播尽快建立领先。
+ * GET 拿到 playlist 后按预取窗口启动/续推单会话预读 (开头 HLS_PLAYLIST_PREFETCH_SEGMENTS 段), 让起播尽快建立领先。
  */
 async function handleHlsPlaylistRequest(
   rt: Runtime,
@@ -3508,7 +3508,7 @@ async function handleHlsPlaylistRequest(
   const identity = hlsFileIdentity(fileId, size, mtimeMs);
   touchHlsActivity(identity);
   // 可选续播/非零起点提示: 只影响服务端从哪一段开始预取, 不改变播放列表的完整 VOD 时间轴,
-  // 也不改变分片 URL/绝对时间戳; 旧客户端不带 start 时仍是 0..3 片头预取。
+  // 也不改变分片 URL/绝对时间戳; 旧客户端不带 start 时仍从片头开始预取。
   const startSec = clampTranscodeStart(url.searchParams.get("start"), duration);
   const startIndex = pickHlsStartSegmentIndex(plan.segments, startSec);
   const lastAllowed = Math.min(plan.segments.length - 1, startIndex + HLS_PLAYLIST_PREFETCH_SEGMENTS - 1);
