@@ -505,8 +505,14 @@ export const LAN_HLS_SEGMENT_HEADERS: Record<string, string> = {
 
 export interface LanTranscodeCapabilities {
   ffmpeg: boolean;
+  /** ffprobe 可用 (可读取时长/编码信息); 与 ffmpeg 不能互相代替。 */
   ffprobe: boolean;
+  /** `/transcode` 是否可用 (只依赖 ffmpeg)。 */
   transcode: boolean;
+  /** 是否能读取媒体时长 (依赖 ffprobe)。 */
+  duration: boolean;
+  /** HLS 按需转码是否可用 (playlist 与分片都要 ffmpeg + ffprobe)。 */
+  hls: boolean;
 }
 
 export interface MediaProbeInfo {
@@ -615,11 +621,71 @@ export function resetLanTranscodeCache(): void {
 /** 只告诉调用方 ffmpeg/ffprobe 在不在, 不泄露具体路径。 */
 export function transcodeCapabilities(): LanTranscodeCapabilities {
   const tools = detectTranscodeTools();
+  const ffmpeg = tools.ffmpeg !== null;
+  const ffprobe = tools.ffprobe !== null;
   return {
-    ffmpeg: tools.ffmpeg !== null,
-    ffprobe: tools.ffprobe !== null,
-    transcode: tools.ffmpeg !== null,
+    ffmpeg,
+    ffprobe,
+    transcode: ffmpeg,
+    duration: ffprobe,
+    hls: ffmpeg && ffprobe,
   };
+}
+
+/** 安卓选源需要的单文件媒体信息 (字段与 MediaProbeInfo 对齐, 缺探测时为 null)。 */
+export interface LanFileMediaInfo {
+  videoCodec: string | null;
+  pixFmt: string | null;
+  width: number | null;
+  height: number | null;
+  audioCodec: string | null;
+  profile: string | null;
+  level: number | null;
+  audioProfile: string | null;
+}
+
+export type LanHlsUnavailableReason =
+  | "ffmpeg-missing"
+  | "ffprobe-missing"
+  | "file-missing"
+  | "duration-unknown";
+
+export interface LanFilePlaybackMeta {
+  media: LanFileMediaInfo | null;
+  hls: boolean;
+  hlsReason: LanHlsUnavailableReason | null;
+}
+
+/**
+ * 由已有 probe 结果派生安卓选源字段 (纯函数, 不新增探测/扫盘):
+ * - media 只要有探测就给 (即使文件是直连也告诉客户端真实编码, 客户端按设备能力选源);
+ * - hls 表示 `/hls/:fileId/...` 此刻确实可用 (ffmpeg + ffprobe + 文件在库 + 有正时长)。
+ */
+export function buildFilePlaybackMeta(
+  probe: MediaProbeInfo | null,
+  filePresent: boolean,
+  caps: LanTranscodeCapabilities,
+): LanFilePlaybackMeta {
+  const media: LanFileMediaInfo | null = probe
+    ? {
+        videoCodec: probe.videoCodec,
+        pixFmt: probe.pixFmt,
+        width: probe.width,
+        height: probe.height,
+        audioCodec: probe.audioCodec,
+        profile: probe.profile,
+        level: probe.level,
+        audioProfile: probe.audioProfile,
+      }
+    : null;
+  let reason: LanHlsUnavailableReason | null = null;
+  if (!caps.ffmpeg) reason = "ffmpeg-missing";
+  else if (!caps.ffprobe) reason = "ffprobe-missing";
+  else if (!filePresent) reason = "file-missing";
+  else if (typeof probe?.durationSec !== "number" || !Number.isFinite(probe.durationSec) || probe.durationSec <= 0) {
+    reason = "duration-unknown";
+  }
+  return { media, hls: reason === null, hlsReason: reason };
 }
 
 function toPositiveInt(value: unknown): number | null {
@@ -2203,6 +2269,8 @@ async function itemApi(rt: Runtime, url: URL) {
       const directPlay = classifyDirectPlay(probe, resolved ?? row.path);
       // 直连 H.264/AAC 且 ffmpeg 可用时给 MSE 重封装 codecs; 否则 null 走原生直连
       const copyCodecs = directPlay && caps.ffmpeg && resolved ? buildCopyCodecs(probe, resolved) : null;
+      // 安卓选源用的真实编码 + HLS 可用性 (复用同一次 probe, 不额外扫片; 旧客户端忽略新增字段)
+      const playbackMeta = buildFilePlaybackMeta(probe, resolved !== null, caps);
       const progress = progressMap.get(row.id) ?? null;
       return {
         id: row.id,
@@ -2214,6 +2282,9 @@ async function itemApi(rt: Runtime, url: URL) {
         directPlay,
         copyCodecs,
         transcode: !directPlay && caps.transcode,
+        media: playbackMeta.media,
+        hls: playbackMeta.hls,
+        hlsReason: playbackMeta.hlsReason,
         durationSec: probe?.durationSec ?? fallbackDuration,
         progress: progress
           ? {

@@ -33,6 +33,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -66,6 +68,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.annotation.OptIn
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -75,6 +79,8 @@ import com.kura.remote.data.ItemDetail
 import com.kura.remote.logic.DragAxis
 import com.kura.remote.logic.Format
 import com.kura.remote.logic.PlaybackLogic
+import com.kura.remote.logic.PlaybackSourceLogic
+import com.kura.remote.logic.QualityOption
 import com.kura.remote.player.PlayerController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -103,6 +109,7 @@ fun PlayerStage(
     val thresholdPx = with(density) { PlaybackLogic.SCRUB_DRAG_THRESHOLD_DP.dp.toPx().toDouble() }
     val scope = rememberCoroutineScope()
     val tapHolder = remember { TapHolder() }
+    var showQualitySheet by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         // 离开画面时清掉待触发的单击计时器, 避免旧手势影响列表/下一次进入。
     }
@@ -252,14 +259,27 @@ fun PlayerStage(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         LivePill(controller)
-                        KuraPill(
-                            text = controller.qualityLabel,
-                            minHeight = 32.dp,
-                            background = KuraColors.Glass,
-                            border = KuraColors.Line,
-                            textColor = KuraColors.Muted,
-                            fontWeight = FontWeight.Medium,
-                        )
+                        // 质量标签复用为手动选源入口 (44dp 触控目标, 横屏/竖屏都可用)。
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 44.dp)
+                                .clip(CircleShape)
+                                .clickable(onClickLabel = "选择播放质量") {
+                                    controller.showControls()
+                                    showQualitySheet = true
+                                }
+                                .padding(vertical = 6.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            KuraPill(
+                                text = controller.qualityLabel,
+                                minHeight = 32.dp,
+                                background = KuraColors.Glass,
+                                border = KuraColors.LineStrong,
+                                textColor = KuraColors.Text,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
                     }
                 }
             }
@@ -408,6 +428,153 @@ fun PlayerStage(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    if (showQualitySheet) {
+        QualityPickerSheet(
+            controller = controller,
+            onDismiss = { showQualitySheet = false },
+            onSelect = { preference ->
+                controller.selectPreference(preference)
+                showQualitySheet = false
+                controller.showControls()
+            },
+        )
+    }
+}
+
+@Composable
+private fun QualityPickerSheet(
+    controller: PlayerController,
+    onDismiss: () -> Unit,
+    onSelect: (com.kura.remote.logic.PlaybackPreference) -> Unit,
+) {
+    val options: List<QualityOption> = controller.qualityOptions()
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(KuraColors.Scrim)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                ),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                    .background(KuraColors.Surface)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    )
+                    .navigationBarsPadding()
+                    .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 18.dp),
+            ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "播放质量",
+                        color = KuraColors.Text,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = KuraColors.Sans,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "当前实际路径：${controller.qualityLabel}",
+                        color = KuraColors.Muted,
+                        fontSize = 12.sp,
+                        fontFamily = KuraColors.Sans,
+                    )
+                }
+                KuraIconButton(icon = KuraIconKind.Close, onClick = onDismiss, label = "关闭播放质量")
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(KuraColors.Line))
+            Spacer(Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                options.forEach { option ->
+                    val selected = option.current && option.enabled
+                    val shape = RoundedCornerShape(14.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 64.dp)
+                            .clip(shape)
+                            .background(if (selected) KuraColors.Accent.copy(alpha = 0.12f) else KuraColors.Surface2)
+                            .border(
+                                1.dp,
+                                if (selected) KuraColors.Accent.copy(alpha = 0.65f) else KuraColors.Line,
+                                shape,
+                            )
+                            .clickable(enabled = option.enabled, onClickLabel = option.label) {
+                                onSelect(option.preference)
+                            }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = option.label,
+                                color = if (option.enabled) KuraColors.Text else KuraColors.Faint,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = KuraColors.Sans,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (selected) {
+                                KuraPill(
+                                    text = "当前",
+                                    minHeight = 24.dp,
+                                    background = KuraColors.Accent.copy(alpha = 0.16f),
+                                    border = KuraColors.Accent.copy(alpha = 0.45f),
+                                    textColor = KuraColors.Accent,
+                                    fontSize = 11,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            } else if (!option.enabled) {
+                                KuraPill(
+                                    text = "不可用",
+                                    minHeight = 24.dp,
+                                    background = KuraColors.Warm.copy(alpha = 0.12f),
+                                    border = KuraColors.Warm.copy(alpha = 0.4f),
+                                    textColor = KuraColors.Warm,
+                                    fontSize = 11,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = option.description,
+                            color = if (!option.enabled) KuraColors.Warm else KuraColors.Muted,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            fontFamily = KuraColors.Sans,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "自动模式按本机解码能力选源，并在失败时自动回退；原画直连/兼容转码为强制模式，不自动切换，不可用项会标明原因。",
+                color = KuraColors.Faint,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                fontFamily = KuraColors.Sans,
+            )
             }
         }
     }

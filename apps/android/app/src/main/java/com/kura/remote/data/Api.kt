@@ -11,6 +11,14 @@ import java.net.UnknownHostException
 
 enum class ApiErrorKind { CONNECTION, HTTP, NOT_KURA }
 
+/** 旧端字段缺失时按需 HEAD 探测 HLS playlist 的结果 (失败有界, 不阻塞正常起播)。 */
+enum class HlsProbeOutcome { AVAILABLE, UNAVAILABLE, UNKNOWN }
+
+data class HlsProbeResult(
+    val outcome: HlsProbeOutcome,
+    val statusCode: Int? = null,
+)
+
 /**
  * 统一的接口错误。message 面向用户, 不含 token / 完整 URL, 可直接显示在设置页或错误条。
  */
@@ -35,6 +43,58 @@ class KuraApi(private val config: ServerConfig) {
         val isKura = json.optJSONArray("type") != null && json.opt("favorites") is Number
         if (!isKura) {
             throw ApiException(ApiErrorKind.NOT_KURA, message = "非 Kura 响应：这个地址不是电脑端 Kura 的播放服务")
+        }
+    }
+
+    /** 读取服务端转码/HLS 能力; 旧端缺 hls 字段时返回 null 以便按 0.6.75/.76 兼容处理。 */
+    fun fetchCapabilities(): ServerCapabilities {
+        val text = request("GET", "/api/capabilities")
+        val json = parseJson(text)
+        val hasHls = json.has("hls") && !json.isNull("hls")
+        return ServerCapabilities(
+            ffmpeg = json.optBoolean("ffmpeg", false),
+            ffprobe = json.optBoolean("ffprobe", false),
+            transcode = json.optBoolean("transcode", false),
+            duration = json.optBoolean("duration", false),
+            hls = if (hasHls) json.optBoolean("hls", false) else null,
+        )
+    }
+
+    /**
+     * 旧端 /api/item 缺少 hls 字段时的按需探测: 只对 playlist 发 HEAD,
+     * 连接/读取各 1.5s 上限; 只读状态码, 不读正文、不记录 URL/token。
+     */
+    fun probeHlsPlaylist(fileId: Int): HlsProbeResult {
+        if (fileId <= 0) return HlsProbeResult(HlsProbeOutcome.UNKNOWN)
+        val url = try {
+            URL(authUrl("/hls/$fileId/index.m3u8"))
+        } catch (_: Exception) {
+            return HlsProbeResult(HlsProbeOutcome.UNKNOWN)
+        }
+        val conn = try {
+            url.openConnection() as HttpURLConnection
+        } catch (_: Exception) {
+            return HlsProbeResult(HlsProbeOutcome.UNKNOWN)
+        }
+        return try {
+            conn.requestMethod = "HEAD"
+            conn.connectTimeout = 1500
+            conn.readTimeout = 1500
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "KuraAndroid")
+            val code = conn.responseCode
+            when (code) {
+                in 200..299 -> HlsProbeResult(HlsProbeOutcome.AVAILABLE, code)
+                400, 404, 405, 415, 503 -> HlsProbeResult(HlsProbeOutcome.UNAVAILABLE, code)
+                else -> HlsProbeResult(
+                    if (code in 500..599) HlsProbeOutcome.UNKNOWN else HlsProbeOutcome.UNAVAILABLE,
+                    code,
+                )
+            }
+        } catch (_: Exception) {
+            HlsProbeResult(HlsProbeOutcome.UNKNOWN)
+        } finally {
+            conn.disconnect()
         }
     }
 
@@ -247,6 +307,7 @@ class KuraApi(private val config: ServerConfig) {
     private fun parseFile(obj: JSONObject): MediaFile {
         val id = (obj.opt("id") as? Number)?.toInt() ?: 0
         val rawUrl = obj.str("url").ifEmpty { "/video/$id" }
+        val hasHls = obj.has("hls") && !obj.isNull("hls")
         return MediaFile(
             id = id,
             name = obj.str("name"),
@@ -259,6 +320,23 @@ class KuraApi(private val config: ServerConfig) {
             transcode = obj.optBoolean("transcode", false),
             durationSec = obj.doubleOrNull("durationSec"),
             progress = parseProgress(obj.optJSONObject("progress")),
+            media = parseMediaInfo(obj.optJSONObject("media")),
+            hls = if (hasHls) obj.optBoolean("hls", false) else null,
+            hlsReason = obj.nstr("hlsReason"),
+        )
+    }
+
+    private fun parseMediaInfo(obj: JSONObject?): MediaInfo? {
+        if (obj == null) return null
+        return MediaInfo(
+            videoCodec = obj.nstr("videoCodec"),
+            pixFmt = obj.nstr("pixFmt"),
+            width = obj.intOrNull("width"),
+            height = obj.intOrNull("height"),
+            audioCodec = obj.nstr("audioCodec"),
+            profile = obj.nstr("profile"),
+            level = obj.intOrNull("level"),
+            audioProfile = obj.nstr("audioProfile"),
         )
     }
 

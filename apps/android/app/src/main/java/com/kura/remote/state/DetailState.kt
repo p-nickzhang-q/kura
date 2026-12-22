@@ -4,16 +4,22 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.kura.remote.AppState
+import com.kura.remote.data.HlsProbeOutcome
 import com.kura.remote.data.ItemDetail
 import com.kura.remote.data.KuraApi
 import com.kura.remote.data.MediaFile
 import com.kura.remote.data.PlaybackProgress
+import com.kura.remote.data.ServerCapabilities
+import com.kura.remote.logic.HlsAvailability
+import com.kura.remote.logic.HlsAvailabilityCache
 import com.kura.remote.logic.PlaybackLogic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -28,6 +34,8 @@ class DetailState(private val app: AppState, val key: String) {
     var files by mutableStateOf<List<MediaFile>>(emptyList())
     var loading by mutableStateOf(true)
     var error by mutableStateOf<String?>(null)
+    /** /api/capabilities; 旧端没有 hls 字段时 hls=null。失败为 null 不阻断详情。 */
+    var capabilities by mutableStateOf<ServerCapabilities?>(null)
 
     private var loadSeq = 0
     // 单调递增的本地时间戳: 手机与电脑时钟有偏差时也能保证乐观更新不被旧值覆盖。
@@ -40,13 +48,24 @@ class DetailState(private val app: AppState, val key: String) {
         error = null
         scope.launch {
             try {
-                val detail = withContext(Dispatchers.IO) { KuraApi(cfg).fetchItem(key) }
+                val api = KuraApi(cfg)
+                val (detail, caps) = withContext(Dispatchers.IO) {
+                    coroutineScope {
+                        val itemDeferred = async { api.fetchItem(key) }
+                        val capsDeferred = async {
+                            runCatching { api.fetchCapabilities() }.getOrNull()
+                        }
+                        itemDeferred.await() to capsDeferred.await()
+                    }
+                }
                 if (seq != loadSeq) return@launch
                 item = detail
                 files = detail.files
+                capabilities = caps
                 loading = false
                 error = null
                 app.library?.connected = true
+                probeLegacyHls(cfg, detail.files)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -111,6 +130,36 @@ class DetailState(private val app: AppState, val key: String) {
                 throw e
             } catch (_: Exception) {
                 // 静默: 进度保存失败不能影响播放
+            }
+        }
+    }
+
+    /**
+     * 旧端 /api/item 没有 hls 字段时, 在后台对 playlist 做一次有界 HEAD 探测并缓存;
+     * 不阻塞详情渲染或起播, 失败不缓存、起播仍按旧端兼容假设尝试并自动回退。
+     */
+    private fun probeLegacyHls(cfg: com.kura.remote.data.ServerConfig, list: List<MediaFile>) {
+        for (file in list) {
+            if (file.hls != null || file.id <= 0) continue
+            if (HlsAvailabilityCache.get(cfg.baseUrl, file) != null) continue
+            app.scope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching { KuraApi(cfg).probeHlsPlaylist(file.id) }.getOrNull()
+                } ?: return@launch
+                val availability = when (result.outcome) {
+                    HlsProbeOutcome.AVAILABLE -> HlsAvailability.Available
+                    HlsProbeOutcome.UNAVAILABLE -> HlsAvailability.Unavailable(
+                        when (result.statusCode) {
+                            400 -> "legacy-hls-400"
+                            404 -> "legacy-hls-404"
+                            503 -> "legacy-hls-503"
+                            else -> "legacy-hls-404"
+                        },
+                    )
+                    HlsProbeOutcome.UNKNOWN -> null
+                } ?: return@launch
+                HlsAvailabilityCache.put(cfg.baseUrl, file, availability)
+                withContext(Dispatchers.Main.immediate) { app.markHlsProbeUpdated() }
             }
         }
     }

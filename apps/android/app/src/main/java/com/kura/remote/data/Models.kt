@@ -73,6 +73,27 @@ data class ItemsPage(
     val offset: Int,
 )
 
+/** /api/item 的 files[].media (新端); 旧端没有该字段 → null。 */
+data class MediaInfo(
+    val videoCodec: String? = null,
+    val pixFmt: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    val audioCodec: String? = null,
+    val profile: String? = null,
+    val level: Int? = null,
+    val audioProfile: String? = null,
+)
+
+/** /api/capabilities; hls=null 表示旧端没有该字段 (0.6.75/.76 需兼容按未声明处理)。 */
+data class ServerCapabilities(
+    val ffmpeg: Boolean = false,
+    val ffprobe: Boolean = false,
+    val transcode: Boolean = false,
+    val duration: Boolean = false,
+    val hls: Boolean? = null,
+)
+
 data class MediaFile(
     val id: Int,
     val name: String,
@@ -85,6 +106,11 @@ data class MediaFile(
     val transcode: Boolean,
     val durationSec: Double?,
     val progress: PlaybackProgress?,
+    /** 新端提供的真实编码/分辨率/音频; 旧端字段缺失时 null。 */
+    val media: MediaInfo? = null,
+    /** 新端明确 HLS 可用性; null = 旧端字段缺失 (0.6.75/.76 支持 HLS 但无该字段)。 */
+    val hls: Boolean? = null,
+    val hlsReason: String? = null,
 )
 
 data class ItemDetail(

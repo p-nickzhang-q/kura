@@ -32,6 +32,11 @@ class AppState(app: Application) {
 
     var config by mutableStateOf<ServerConfig?>(settings.load())
         private set
+    /** 播放器质量标签的手动选择 (进程内保留, 默认自动); 跨详情页保留。 */
+    var playbackPreference by mutableStateOf(com.kura.remote.logic.PlaybackPreference.AUTO)
+    /** 旧端 HLS HEAD 探测完成后递增, 触发详情/质量面板刷新。 */
+    var hlsProbeRevision by mutableStateOf(0)
+        private set
     var library by mutableStateOf<LibraryState?>(null)
         private set
     var detail by mutableStateOf<DetailState?>(null)
@@ -58,11 +63,16 @@ class AppState(app: Application) {
     fun applyConfig(newConfig: ServerConfig) {
         settings.save(newConfig)
         config = newConfig
+        com.kura.remote.logic.HlsAvailabilityCache.clear()
         detail?.dispose()
         detail = null
         library?.dispose()
         library = LibraryState(this).also { it.ensureStarted() }
         settingsOpen = false
+    }
+
+    fun markHlsProbeUpdated() {
+        hlsProbeRevision += 1
     }
 
     fun openDetail(key: String) {

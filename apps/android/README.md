@@ -106,21 +106,29 @@ Manifest 声明 `INTERNET` 与 `usesCleartextTraffic="true"`（局域网 HTTP）
 ### 详情 / 播放
 
 - 顶部返回按钮 + 编号 crumb；视频区 16:9 全宽（横屏全屏时铺满屏幕）。
-- 播放源按 `/api/item` 的 `files[]` 字段选择（与服务端语义一致，ADR 0016）：
-  - **非直连文件**（`directPlay=false && transcode=true`，如 HEVC Main10 / mkv）走服务端 HLS 按需转码：
-    `<base>/hls/<fileId>/index.m3u8?token=...`（4 秒一段的 H.264 High 4.2 + AAC MPEG-TS，短 GOP `-g 48`，
-    段间输出时间戳连续：基准 1.4s + index*4s，不再每段从 0 重开），由 Media3 `HlsMediaSource` 播放；
-    服务端拿到 playlist 后预取 0..3 段、每段请求再把 N+1..N+8 排队预取（单飞 + 内存 LRU），
-    播放器顺序拉段时后续基本是缓存命中（毫秒级），不再每段现转等 1~2s；手机上也不再赌 HEVC Main10 弱硬解/长 GOP。
-  - **直连文件**（`directPlay=true`）与转码不可用的文件（`transcode=false`，如电脑端没装 ffmpeg）
-    仍走 `<base>/video/<fileId>?token=...` 原文件 Range 流，依赖系统硬件解码器。
+- 播放源（ADR 0016 + ADR 0017，阶段 1）：
+  - **自动模式（默认推荐）**：按本机 `MediaCodecList` 真实解码能力（视频编码/profile/位深/最大宽高、音频编码）
+    + 容器 + `/api/item` 新增的 `media` 编码信息选择；**兼容原画优先**（浏览器 `directPlay=false` 不代表设备不能解码，
+    例如设备支持 HEVC Main10 时仍走原画）。设备明确不能解码且 HLS 可用时走兼容转码
+    `<base>/hls/<fileId>/index.m3u8?token=...`（4 秒一段 H.264 High 4.2 + AAC MPEG-TS，段间 PTS 连续）。
+  - **自动回退**：原画解码/解析失败且 HLS 可用 → 切兼容转码；HLS 失败（含 playlist 404/503/400、清单解析失败）→
+    回原画；单次会话每条路径最多尝试一次，网络错误不来回切；旧回调按 attempt token 隔离；
+    切换保留绝对进度、原播放/暂停意图、倍速、全屏，未 READY 的续播失败不回写虚假进度。双失败合并显示真实原因。
+  - **手动质量**：顶部质量胶囊（实际路径，如「自动 · 原画直连」「自动 · 兼容转码」）点开可选
+    「自动（推荐）/ 原画直连 / 兼容转码」；强制模式不自动切换，不可用项显示原因
+    （缺 ffmpeg/ffprobe、文件缺失、时长未知、旧端探测 400/404/503 等）。
+  - **旧端兼容**：`/api/item` 没有 `hls/media` 字段时按 0.6.75/.76 兼容为可尝试，详情页后台对 HLS playlist
+    做一次有界 HEAD 探测（各 1.5s，不阻塞起播）并缓存；旧端 `directPlay=false && transcode=true` 仍先试 HLS、
+    404 等失败自动回原画；没有转码可用时仍尝试原文件。
+  - **直连文件**仍走 `<base>/video/<fileId>?token=...` 原文件 Range 流，依赖系统硬件解码器；
+    「复制直链」「外部打开」永远给 `/video/:id` 原文件。
   - UA `KuraAndroid`；ExoPlayer 缓冲调大：`DefaultLoadControl` min 30s / max 120s / 起播 4s / 重缓冲 8s
     （与网页端 MSE 120 秒预读接近；HLS 一段 4s，起播等满一段、重缓冲等 2 段再继续，
     比 v0.6.75 的 2s/4s 更抗抖动）；HTTP 读超时 20s（HLS 分片已预取，首段仍可能要等 ffmpeg）。
 - 自绘控制层（`PlayerView` 关闭原生 controller）：
-  - 顶部胶囊：状态（正在播放 / 已暂停 / 缓冲中）+ 绿点 + 右侧播放源胶囊（HLS 显示「自动转码」，
-    直连显示「原文件直连」）；缓冲中居中提示；
-    播放出错显示错误原因（文件损坏/解码不支持/HTTP/网络，HLS 404/503 会提示电脑端可能缺 ffmpeg 或文件被移动），
+  - 顶部胶囊：状态（正在播放 / 已暂停 / 缓冲中）+ 绿点 + 右侧播放源胶囊（显示实际路径，可点开手动质量选择）；
+    缓冲中居中提示；
+    播放出错显示基于实际原因的错误（解码不支持/容器/profile/分辨率、HLS 404 与 503 区分、网络错误、双失败合并），
     并提供「重试」「外部打开」（`Intent.ACTION_VIEW` 交给 VLC/MX 等，直链始终是原文件 `/video/:id`）。
   - 底部：时间轴（已播主色 + 已缓冲浅色 + knob，点击/拖动定位）、播放/暂停、后退 10 秒、前进 10 秒、
     `当前 / 总时长`（≥1h 为 `h:mm:ss`）、倍速循环 `1×→1.25×→1.5×→2×`、全屏/横屏按钮；按钮与触控目标 44dp+。
@@ -162,21 +170,25 @@ apps/android/
     │   ├── logic/ServerConfig.kt                     # 地址/token 解析、authUrl
     │   ├── logic/Filters.kt                          # 筛选状态 / query 构建 / 类型可见性
     │   ├── logic/Format.kt                           # 时间/大小/编号/进度文案格式化
-    │   ├── logic/PlaybackLogic.kt                    # 进度阈值/续播聚合/scrub 目标/拖动判定/HLS 源选择
+    │   ├── logic/PlaybackLogic.kt                    # 进度阈值/续播聚合/scrub 目标/拖动判定
+    │   ├── logic/PlaybackSource.kt                   # 设备能力模型/选源/回退/质量选项/失败文案 (纯函数)
     │   ├── state/LibraryState.kt                     # 媒体库分页/筛选/facets/错误状态
     │   ├── state/DetailState.kt                      # 详情数据 + 乐观进度更新 + /playback
-    │   ├── player/PlayerController.kt                # ExoPlayer、手势、进度节流、全屏、生命周期
+    │   ├── player/PlayerController.kt                # ExoPlayer、选源/回退/会话 token、手势、进度节流、全屏、生命周期
+    │   ├── player/AndroidDecodeCapabilities.kt       # MediaCodecList 后台探测 + 缓存 (不阻塞主线程)
     │   └── ui/                                       # Theme / Icons / Components / Settings / Library / FilterSheet / Detail / PlayerStage
     └── test/java/com/kura/remote/logic/              # JVM 单元测试
 ```
 
 ## 限制 / 未做范围
 
-- **非直连文件靠电脑端 HLS 按需转码，直连文件仍靠设备解码**：
-  - 非直连（HEVC Main10 / mkv 等）由电脑端 ffmpeg 现转 4s H.264/AAC 分段（`/hls/:id/...`），
-    电脑端没装 ffmpeg 时 `/api/item` 的 `transcode=false`，App 退回直连原文件（能不能播看设备解码器）。
-  - 直连文件（H.264 8-bit + AAC/MP3 MP4/M4V）仍走 `/video/:id` 原文件，依赖设备解码器；
-    RMVB/AVI 等 ExoPlayer 不支持的格式会显示清晰错误并提示复制直链或外部打开。
+- **自动模式按设备能力选原画直连或电脑端 HLS 按需转码（阶段 1）**：
+  - 设备能解码原文件（容器/视频/profile/位深/尺寸/音频都支持）优先 `/video/:id` 原画；
+    不能解码且 HLS 可用时电脑端 ffmpeg 现转 4s H.264/AAC 分段（`/hls/:id/...`）；
+    电脑端没装 ffmpeg/ffprobe 时 `/api/item` 的 `hls=false` 并带原因，App 仍尝试原文件（能不能播看设备解码器）。
+  - 纯重封装（remux）、仅音频转码、连续 HLS 管线是**下一阶段**，本阶段不做；
+    h264 原画设备支持时直连、不支持时走现有 4s HLS 转码。
+  - 旧端字段缺失时按旧语义/HEAD 探测尝试 HLS，失败自动回原画；不再假定 404 就是缺 ffmpeg。
 - **不做网页端 MSE/重封装（`/transcode?mode=copy`）**：App 用 HLS TS 分段（Media3 原生支持），
   不引入 MSE/`MediaSource` 那套客户端合流；服务端 `/transcode` 继续只服务浏览器（ADR 0013/0015）。
 - **无离线下载、无缓存下载**：每次播放都从电脑端流式读取（依赖电脑端 Kura 开着且同一局域网）；
@@ -190,6 +202,9 @@ apps/android/
 ## 已知未实机验证项
 
 构建环境无连接设备/模拟器（`adb devices` 为空），以下需真机验证：
+- `MediaCodecList` 在目标机型上的实际 profile/位深/尺寸声明是否准确（HEVC Main10 等）与选源是否吻合；
+- 原画与 HLS 自动切换后的绝对进度/暂停态/倍速/全屏保持（含续播未 READY 即失败、双失败、前后台切换）；
+- 顶部质量面板在竖屏/横屏的触控手感与不可用原因展示；
 - 实际 ExoPlayer 硬解 HEVC Main10 / MKV / MP4 与 HTTP Range 播放表现；
 - 非直连文件 HLS 播放：`HlsMediaSource` 拉 TS 分段的起播时延、并发拉段行为、拖动/续播 seek；
 - 120 秒 `DefaultLoadControl` 下的内存占用与弱网重缓冲；

@@ -25,6 +25,7 @@ import {
   authorizeLanRequest,
   buildCopyArgs,
   buildCopyCodecs,
+  buildFilePlaybackMeta,
   buildHlsPlaylist,
   buildHlsSegmentArgs,
   buildLanEtag,
@@ -1185,11 +1186,21 @@ describe("按需转码: 新路由的 token 鉴权", () => {
       expect(noTokenTranscode.status).toBe(404);
       const caps = await fetch(`${base}/api/capabilities?token=${encodeURIComponent(token)}`);
       expect(caps.status).toBe(200);
-      const body = (await caps.json()) as { ffmpeg: boolean; ffprobe: boolean; transcode: boolean };
+      const body = (await caps.json()) as {
+        ffmpeg: boolean;
+        ffprobe: boolean;
+        transcode: boolean;
+        duration: boolean;
+        hls: boolean;
+      };
       expect(typeof body.ffmpeg).toBe("boolean");
       expect(typeof body.ffprobe).toBe("boolean");
       expect(typeof body.transcode).toBe("boolean");
       expect(body.transcode).toBe(body.ffmpeg);
+      expect(typeof body.duration).toBe("boolean");
+      expect(body.duration).toBe(body.ffprobe);
+      expect(typeof body.hls).toBe("boolean");
+      expect(body.hls).toBe(body.ffmpeg && body.ffprobe);
     } finally {
       await info.close();
     }
@@ -1622,7 +1633,7 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       rt.close();
       await rm(root, { recursive: true, force: true });
     }
-  });
+  }, 20_000); // 8 段 ffmpeg 分段转码 + ffprobe 在慢机上会超过 bun 默认 5s
 });
 
 describe("局域网播放进度 POST /playback (ADR 0014)", () => {
@@ -1725,6 +1736,9 @@ describe("局域网播放进度 POST /playback (ADR 0014)", () => {
         files: {
           id: number;
           copyCodecs: string | null;
+          hls: boolean;
+          hlsReason: string | null;
+          media: Record<string, unknown> | null;
           progress: { positionSec: number; durationSec: number; finished: boolean; updatedAt: number } | null;
         }[];
       };
@@ -1737,6 +1751,10 @@ describe("局域网播放进度 POST /playback (ADR 0014)", () => {
       });
       // 库文件不存在/探测不到编码时 copyCodecs 必须为 null (退回原生直连)
       expect(detail.files[0]!.copyCodecs).toBeNull();
+      // 新端增量字段: 即使探测不到也明确给出 hls=false + 原因, media=null; 旧客户端可忽略
+      expect(detail.files[0]!.media).toBeNull();
+      expect(detail.files[0]!.hls).toBe(false);
+      expect(detail.files[0]!.hlsReason).toBe("duration-unknown");
       expect(detail.files[0]!.progress).toEqual({
         positionSec: 8,
         durationSec: 30,
@@ -1783,6 +1801,70 @@ describe("局域网播放进度 POST /playback (ADR 0014)", () => {
       rt.close();
       await rm(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("安卓选源增量字段 (阶段 1): buildFilePlaybackMeta", () => {
+  const probe = parseFfprobeJson(
+    JSON.stringify({
+      format: { duration: "123.456" },
+      streams: [
+        {
+          codec_type: "video",
+          codec_name: "hevc",
+          pix_fmt: "yuv420p10le",
+          width: 1920,
+          height: 1080,
+          profile: "Main 10",
+          level: 153,
+        },
+        { codec_type: "audio", codec_name: "aac", profile: "LC" },
+      ],
+    }),
+  );
+  const caps = { ffmpeg: true, ffprobe: true, transcode: true, duration: true, hls: true };
+
+  test("从已有 probe 派生 media 与 hls, 不额外探测", () => {
+    const meta = buildFilePlaybackMeta(probe, true, caps);
+    expect(meta.hls).toBe(true);
+    expect(meta.hlsReason).toBeNull();
+    expect(meta.media).toEqual({
+      videoCodec: "hevc",
+      pixFmt: "yuv420p10le",
+      width: 1920,
+      height: 1080,
+      audioCodec: "aac",
+      profile: "Main 10",
+      level: 153,
+      audioProfile: "LC",
+    });
+  });
+
+  test("HLS 不可用原因区分 ffmpeg / ffprobe / 文件丢失 / 时长未知", () => {
+    const noFfmpeg = buildFilePlaybackMeta(probe, true, { ...caps, ffmpeg: false, hls: false });
+    expect(noFfmpeg).toMatchObject({
+      hls: false,
+      hlsReason: "ffmpeg-missing",
+    });
+    // 已有 probe 时即使不能转码也保留真实编码, 让客户端按设备能力选原画
+    expect(noFfmpeg.media?.videoCodec).toBe("hevc");
+    expect(buildFilePlaybackMeta(probe, true, { ...caps, ffmpeg: true, ffprobe: false, duration: false, hls: false })).toMatchObject({
+      hls: false,
+      hlsReason: "ffprobe-missing",
+    });
+    // ffmpeg 可用但 ffprobe 不可用: transcode 仍 true, hls 必须 false
+    expect(caps.transcode).toBe(true);
+    const onlyFfmpeg = { ffmpeg: true, ffprobe: false, transcode: true, duration: false, hls: false };
+    expect(buildFilePlaybackMeta(null, true, onlyFfmpeg).hlsReason).toBe("ffprobe-missing");
+    expect(buildFilePlaybackMeta(probe, false, caps).hlsReason).toBe("file-missing");
+    expect(buildFilePlaybackMeta(null, true, caps).hlsReason).toBe("duration-unknown");
+  });
+
+  test("media 为 null 时仍保留明确 hls 布尔 (旧端缺字段只能由 Android 区分)", () => {
+    const meta = buildFilePlaybackMeta(null, true, caps);
+    expect(meta.media).toBeNull();
+    expect(meta.hls).toBe(false);
+    expect(meta.hlsReason).toBe("duration-unknown");
   });
 });
 
