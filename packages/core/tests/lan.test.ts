@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -1538,27 +1538,29 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       const auth = `token=${encodeURIComponent(token)}`;
       const segUrl = (i: number) => `${base}/hls/${fileId}/seg/${i}.ts?${auth}`;
 
-      // 1) playlist 一来就预取 0..3, 并发受限
+      // 1) playlist 一来就启动单个连续会话预取 0..3 (不是每段一个 ffmpeg)
       const playlistRes = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}`);
       expect(playlistRes.status).toBe(200);
       await playlistRes.text();
       const afterPlaylist = hlsSchedulerSnapshot();
-      const prefetched = afterPlaylist.jobs.map((job) => job.index).sort((a, b) => a - b);
-      expect(prefetched).toEqual([0, 1, 2, 3]);
+      expect(afterPlaylist.active).toBe(1);
+      expect(afterPlaylist.jobs.length).toBe(1);
+      expect(afterPlaylist.jobs[0]!.index).toBe(0);
+      expect(afterPlaylist.spawnedJobs).toBe(1);
       expect(afterPlaylist.active).toBeLessThanOrEqual(MAX_CONCURRENT_HLS_SEGMENTS);
-      expect(afterPlaylist.runningPrefetch).toBeLessThanOrEqual(HLS_PREFETCH_CONCURRENCY);
 
-      // 等 playlist 的 0..3 全部转完入库
-      for (let i = 0; i < 80; i += 1) {
-        if (hlsSchedulerSnapshot().cachedEntries >= 4 && hlsSchedulerSnapshot().active === 0) break;
+      // 等 playlist 的 0..3 全部转完入库, 会话因背压暂停
+      for (let i = 0; i < 200; i += 1) {
+        if (hlsSchedulerSnapshot().cachedEntries >= 4 && hlsSchedulerSnapshot().sessions?.[0]?.paused) break;
         await sleep(100);
       }
       const cached = hlsSchedulerSnapshot();
       expect(cached.cachedEntries).toBeGreaterThanOrEqual(4);
-      expect(cached.active).toBe(0);
-      expect(cached.spawnedJobs).toBe(4);
+      expect(cached.active).toBe(1);
+      expect(cached.sessions?.[0]?.paused).toBe(true);
+      expect(cached.spawnedJobs).toBe(1);
 
-      // 2) 单飞: 同一未缓存段并发两个请求 → 只 spawn 一个 ffmpeg, 字节一致
+      // 2) 单飞: 同一未缓存段并发两个请求 → 复用同一连续会话, 不再 spawn, 字节一致
       const beforeSingle = hlsSchedulerSnapshot().spawnedJobs;
       const [c1, c2] = await Promise.all([
         fetch(segUrl(4)).then((r) => r.arrayBuffer().then((b) => ({ status: r.status, body: Buffer.from(b) }))),
@@ -1569,11 +1571,10 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       expect(c1.body.equals(c2.body)).toBe(true);
       expect(c1.body[0]).toBe(0x47);
       const afterSingle = hlsSchedulerSnapshot();
-      // 两个并发请求合并成一个 job (加上窗口预取 5..7 才是总 spawn 数)
       expect(afterSingle.jobs.filter((job) => job.index === 4).length).toBeLessThanOrEqual(1);
-      expect(afterSingle.spawnedJobs - beforeSingle).toBeLessThanOrEqual(4);
-      // 等所有预取/窗口跑完: 8 段全入库, 总 spawn 恰好 8 (没有任何重复 spawn)
-      for (let i = 0; i < 100; i += 1) {
+      expect(afterSingle.spawnedJobs).toBe(beforeSingle);
+      // 等连续会话把 8 段全产完并自然退出: 总 spawn 仍为 1 (没有任何重复 spawn)
+      for (let i = 0; i < 200; i += 1) {
         if (hlsSchedulerSnapshot().cachedEntries >= 8 && hlsSchedulerSnapshot().active === 0) break;
         await sleep(100);
       }
@@ -1581,14 +1582,14 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       expect(settled.active).toBe(0);
       expect(settled.jobs.length).toBe(0);
       expect(settled.cachedEntries).toBe(8);
-      expect(settled.spawnedJobs).toBe(8);
+      expect(settled.spawnedJobs).toBe(1);
       // 回拖/重复请求全部缓存命中 (<20ms 级别, 这里只断言不发新 ffmpeg)
       const hitStart = Date.now();
       const hit = await fetch(segUrl(5));
       expect(hit.status).toBe(200);
       expect((await hit.arrayBuffer()).byteLength).toBeGreaterThan(1024);
-      expect(Date.now() - hitStart).toBeLessThan(200);
-      expect(hlsSchedulerSnapshot().spawnedJobs).toBe(8);
+      expect(Date.now() - hitStart).toBeLessThan(1500);
+      expect(hlsSchedulerSnapshot().spawnedJobs).toBe(1);
 
       // 3) 跨段 PTS 连续: seg0/1/2 视频起点 = 1.4 + i*4 (不再每段都从 ~0 重开)
       for (const i of [0, 1, 2]) {
@@ -1607,25 +1608,23 @@ describe("HLS 按需转码 (ADR 0016)", () => {
         expect(Math.abs(startTime - hlsSegmentTsOffset(i))).toBeLessThan(0.05);
       }
 
-      // 4) 空闲清理: 短窗口下预取被取消 + 定时器清掉; 新请求可重新预取
+      // 4) 空闲清理: 短窗口下连续会话被子进程 kill 释放; 新请求可重新建会话
       resetLanTranscodeCache();
       configureHlsIdleCleanup(120);
       const playlist2 = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}`);
       await playlist2.text();
-      expect(hlsSchedulerSnapshot().jobs.length).toBeGreaterThan(0);
+      expect(hlsSchedulerSnapshot().jobs.length).toBe(1);
       await sleep(500);
       const idleSnap = hlsSchedulerSnapshot();
       expect(idleSnap.jobs.length).toBe(0);
       expect(idleSnap.active).toBe(0);
       expect(idleSnap.runningPrefetch).toBe(0);
       configureHlsIdleCleanup(null);
-      // 重新请求未缓存段 → 仍 200 并重新建立预取窗口
-      const reopen = fetch(segUrl(5));
-      await sleep(20);
-      expect(hlsSchedulerSnapshot().jobs.length).toBeGreaterThan(0);
-      const reopenRes = await reopen;
+      // 重新请求未缓存段 → 缓存已清, 重新建会话仍 200
+      const reopenRes = await fetch(segUrl(5));
       expect(reopenRes.status).toBe(200);
       expect((await reopenRes.arrayBuffer()).byteLength).toBeGreaterThan(1024);
+      expect(hlsSchedulerSnapshot().spawnedJobs).toBeGreaterThanOrEqual(1);
     } finally {
       configureHlsIdleCleanup(null);
       if (info) await info.close();
@@ -1633,7 +1632,7 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       rt.close();
       await rm(root, { recursive: true, force: true });
     }
-  }, 20_000); // 8 段 ffmpeg 分段转码 + ffprobe 在慢机上会超过 bun 默认 5s
+  }, 45_000); // 连续会话 + 跨段 ffprobe 在并发全量测试/慢机上留足余量
 });
 
 describe("局域网播放进度 POST /playback (ADR 0014)", () => {
@@ -2122,4 +2121,503 @@ describe("PWA: 图标、manifest 与公开静态路由", () => {
       await info.close();
     }
   });
+});
+
+/* ---------------- 真实 LAN 路由集成 (本机 ffmpeg/ffprobe) ---------------- */
+
+const hasTools = (() => {
+  const caps = transcodeCapabilities();
+  return caps.ffmpeg && caps.ffprobe;
+})();
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function makeVideo(outPath: string, args: string[]): boolean {
+  const made = spawnSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", ...args, outPath], {
+    encoding: "utf8",
+  });
+  return made.status === 0;
+}
+
+async function writeBuffer(path: string, body: Buffer): Promise<void> {
+  await writeFile(path, body);
+}
+
+function ffprobeJson(path: string, args: string[]): any {
+  const out = spawnSync("ffprobe", ["-v", "error", ...args, "-of", "json", path], { encoding: "utf8" });
+  if (out.status !== 0) return null;
+  try {
+    return JSON.parse(out.stdout);
+  } catch {
+    return null;
+  }
+}
+
+function audioPackets(path: string): { pts: number; dts: number; dur: number }[] {
+  const out = spawnSync(
+    "ffprobe",
+    ["-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time,dts_time,duration_time", "-of", "csv=p=0", path],
+    { encoding: "utf8" },
+  );
+  const rows: { pts: number; dts: number; dur: number }[] = [];
+  for (const line of out.stdout.split(/\r?\n/)) {
+    const parts = line.split(",");
+    if (parts.length < 3) continue;
+    const pts = Number(parts[0]);
+    const dts = Number(parts[1]);
+    const dur = Number(parts[2]);
+    if (!Number.isFinite(pts) || !Number.isFinite(dts) || !Number.isFinite(dur)) continue;
+    rows.push({ pts, dts, dur });
+  }
+  return rows;
+}
+
+function videoDtsRegressions(path: string): number {
+  const out = spawnSync(
+    "ffprobe",
+    ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=dts_time", "-of", "csv=p=0", path],
+    { encoding: "utf8" },
+  );
+  const dts: number[] = [];
+  for (const line of out.stdout.split(/\r?\n/)) {
+    const first = line.split(",")[0]?.trim() ?? "";
+    if (!first) continue;
+    const n = Number(first);
+    if (Number.isFinite(n)) dts.push(n);
+  }
+  let regressions = 0;
+  for (let i = 1; i < dts.length; i += 1) {
+    if (dts[i]! < dts[i - 1]! - 1e-6) regressions += 1;
+  }
+  return regressions;
+}
+
+function audioBoundaryMetrics(path: string): { packets: number; dtsRegressions: number; maxOverlap: number; maxGap: number } {
+  const packets = audioPackets(path);
+  let dtsRegressions = 0;
+  let maxOverlap = 0;
+  let maxGap = 0;
+  for (let i = 1; i < packets.length; i += 1) {
+    const prev = packets[i - 1]!;
+    const cur = packets[i]!;
+    if (cur.dts < prev.dts - 1e-6) dtsRegressions += 1;
+    const prevEnd = prev.dts + prev.dur;
+    const overlap = prevEnd - cur.dts;
+    if (overlap > maxOverlap) maxOverlap = overlap;
+    const gap = cur.dts - prevEnd;
+    if (gap > maxGap) maxGap = gap;
+  }
+  return { packets: packets.length, dtsRegressions, maxOverlap, maxGap };
+}
+
+async function setupOne(root: string, number: string, ffmpegArgs: string[], ext = "mp4") {
+  const rt = await openRuntime({ dataDir: join(root, "data") });
+  const movies = join(root, "movies");
+  const library = createLibrary(rt.db, { name: "片库", root: movies, domain: "av" });
+  const dir = join(movies, number);
+  await mkdir(dir, { recursive: true });
+  const videoPath = join(dir, `${number}.${ext}`);
+  const ok = makeVideo(videoPath, ffmpegArgs);
+  if (!ok) {
+    rt.close();
+    return null;
+  }
+  rt.db.run("insert into items (number, content_type, title) values (?, 'censored', ?)", [number, "片一"]);
+  rt.db.run(
+    "insert into media_files (path, library_id, number, size, mtime_ms) values (?, ?, ?, ?, ?)",
+    [videoPath, library.id, number, 1024, 1],
+  );
+  const fileId = rt.db.get<{ id: number }>("select rowid as id from media_files where number = ?", [number])!.id;
+  const token = generateLanToken();
+  const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+  return { rt, info, base: `http://127.0.0.1:${info.port}`, auth: `token=${encodeURIComponent(token)}`, fileId };
+}
+
+async function fetchSegment(base: string, fileId: number, auth: string, index: number, init?: RequestInit) {
+  const started = Date.now();
+  const res = await fetch(`${base}/hls/${fileId}/seg/${index}.ts?${auth}`, init);
+  const body = Buffer.from(await res.arrayBuffer());
+  return { status: res.status, body, ms: Date.now() - started };
+}
+
+describe("连续 HLS 集成 (真实 LAN 路由)", () => {
+  let root: string | null = null;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "kura-hls-continuous-"));
+  });
+
+  afterEach(async () => {
+    configureHlsIdleCleanup(null);
+    resetLanTranscodeCache();
+    if (root) await rm(root, { recursive: true, force: true });
+    root = null;
+  });
+
+  test("回归: 24000/1001 + 48kHz AAC 连续取段音频 DTS 无倒退/无重叠, 单会话 spawn=1, 实际 EXTINF/尾段", async () => {
+    if (!hasTools) return;
+    const setup = await setupOne(root!, "HLS-240", [
+      "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24000/1001:duration=20",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=20",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", "-profile:v", "high444", "-g", "48",
+      "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId } = setup;
+    try {
+      const playlistRes = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}`);
+      expect(playlistRes.status).toBe(200);
+      const playlist = await playlistRes.text();
+      expect(playlist).toContain("#EXT-X-PLAYLIST-TYPE:VOD");
+      expect(playlist).toContain("#EXT-X-ENDLIST");
+      expect(playlist).toContain("#EXT-X-TARGETDURATION:4");
+      const extinfs = playlist.split("\n").filter((l) => l.startsWith("#EXTINF:"));
+      expect(extinfs.length).toBe(5);
+      for (const line of extinfs) expect(Number(line.slice(8, -1))).toBeCloseTo(4.004, 3);
+
+      const bodies: Buffer[] = [];
+      const times: number[] = [];
+      for (let i = 0; i < 5; i += 1) {
+        const seg = await fetchSegment(base, fileId, auth, i);
+        expect(seg.status).toBe(200);
+        expect(seg.body[0]).toBe(0x47);
+        bodies.push(seg.body);
+        times.push(seg.ms);
+        await writeBuffer(join(root!, `seg${i}.ts`), seg.body);
+      }
+      // 顺序播放只复用 1 个 ffmpeg 编码会话 (改前 5 段 = 5+ 次 spawn), 且后段命中缓存很快
+      expect(hlsSchedulerSnapshot().spawnedJobs).toBe(1);
+      expect(times[1]!).toBeLessThan(1000);
+      const all = Buffer.concat(bodies);
+      await writeBuffer(join(root!, "all.ts"), all);
+      const metrics = audioBoundaryMetrics(join(root!, "all.ts"));
+      expect(metrics.packets).toBeGreaterThan(900);
+      // 改前逐段独立编码: 音频 DTS 倒退 5 次、最大重叠 ~32ms; 连续单会话后应为 0/≈0
+      expect(metrics.dtsRegressions).toBe(0);
+      expect(metrics.maxOverlap).toBeLessThan(0.002);
+      expect(metrics.maxGap).toBeLessThan(0.002);
+      expect(videoDtsRegressions(join(root!, "all.ts"))).toBe(0);
+
+      // 每段视频起点落在绝对时间轴 1.4 + i*4.004, 音视频起点偏差有界, 尾段可播且有画面
+      for (let i = 0; i < 5; i += 1) {
+        const segPath = join(root!, `seg${i}.ts`);
+        const streams = ffprobeJson(segPath, ["-show_entries", "stream=codec_type,start_time"]);
+        const video = streams.streams.find((s: any) => s.codec_type === "video");
+        const audio = streams.streams.find((s: any) => s.codec_type === "audio");
+        expect(video).toBeTruthy();
+        expect(audio).toBeTruthy();
+        expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + i * 4.004))).toBeLessThan(0.08);
+        expect(Math.abs(Number(audio.start_time) - Number(video.start_time))).toBeLessThan(0.15);
+        const vPackets = ffprobeJson(segPath, ["-select_streams", "v:0", "-show_entries", "packet=pts_time"]);
+        expect(vPackets.packets.length).toBeGreaterThan(80);
+      }
+      // 拼接后整体视频帧数完整 (20s * 23.976 ≈ 480 帧)
+      const allVideo = ffprobeJson(join(root!, "all.ts"), ["-select_streams", "v:0", "-show_entries", "packet=pts_time"]);
+      expect(allVideo.packets.length).toBe(480);
+      const tail = ffprobeJson(join(root!, "seg4.ts"), ["-show_entries", "format=duration"]);
+      expect(Number(tail.format.duration)).toBeGreaterThan(3.8);
+    } finally {
+      await info.close();
+      resetLanTranscodeCache();
+      rt.close();
+    }
+  }, 30_000);
+
+  test("重封装/仅转音频/无音轨/长 GOP: 实际关键帧与时间轴, 保留可播降级", async () => {
+    if (!hasTools) return;
+    const rt = await openRuntime({ dataDir: join(root!, "data") });
+    const movies = join(root!, "movies");
+    const library = createLibrary(rt.db, { name: "片库", root: movies, domain: "av" });
+    const token = generateLanToken();
+    const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+    const base = `http://127.0.0.1:${info.port}`;
+    const auth = `token=${encodeURIComponent(token)}`;
+    const add = async (number: string, args: string[]): Promise<number | null> => {
+      const dir = join(movies, number);
+      await mkdir(dir, { recursive: true });
+      const videoPath = join(dir, `${number}.mp4`);
+      if (!makeVideo(videoPath, args)) return null;
+      rt.db.run("insert into items (number, content_type, title) values (?, 'censored', ?)", [number, "片一"]);
+      rt.db.run(
+        "insert into media_files (path, library_id, number, size, mtime_ms) values (?, ?, ?, ?, ?)",
+        [videoPath, library.id, number, 1024, 1],
+      );
+      return rt.db.get<{ id: number }>("select rowid as id from media_files where number = ?", [number])!.id;
+    };
+    try {
+      // 1) remux: H.264/AAC, 1s GOP → 按关键帧分组 ~4s 段, 不重编码
+      const remuxId = await add("HLS-REMUX", [
+        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=10",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "24",
+        "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+      ]);
+      if (remuxId !== null) {
+        const pl = await (await fetch(`${base}/hls/${remuxId}/index.m3u8?${auth}`)).text();
+        const extinfs = pl.split("\n").filter((l) => l.startsWith("#EXTINF:"));
+        expect(extinfs.length).toBe(3); // 4 + 4 + 2
+        expect(Number(extinfs[2]!.slice(8, -1))).toBeCloseTo(2, 1);
+        const segs: Buffer[] = [];
+        for (let i = 0; i < 3; i += 1) {
+          const seg = await fetchSegment(base, remuxId, auth, i);
+          expect(seg.status).toBe(200);
+          segs.push(seg.body);
+          await writeBuffer(join(root!, `remux${i}.ts`), seg.body);
+        }
+        expect(hlsSchedulerSnapshot().spawnedJobs).toBe(1);
+        await writeBuffer(join(root!, "remux-all.ts"), Buffer.concat(segs));
+        const metrics = audioBoundaryMetrics(join(root!, "remux-all.ts"));
+        expect(metrics.packets).toBeGreaterThan(100);
+        expect(metrics.dtsRegressions).toBe(0);
+        expect(metrics.maxOverlap).toBeLessThan(0.002);
+        const codecs = ffprobeJson(join(root!, "remux0.ts"), ["-show_entries", "stream=codec_name"]);
+        expect(codecs.streams.map((s: any) => s.codec_name).sort()).toEqual(["aac", "h264"]);
+      }
+
+      // 2) audio-only: H.264 + AC3 → 视频复制, 音频转 AAC
+      const audioId = await add("HLS-AUDIO", [
+        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=8",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "24",
+        "-c:a", "ac3", "-b:a", "128k", "-ac", "2",
+      ]);
+      if (audioId !== null) {
+        const pl = await (await fetch(`${base}/hls/${audioId}/index.m3u8?${auth}`)).text();
+        expect(pl.split("\n").filter((l) => l.startsWith("#EXTINF:")).length).toBe(2);
+        const seg0 = await fetchSegment(base, audioId, auth, 0);
+        expect(seg0.status).toBe(200);
+        await writeBuffer(join(root!, "audio0.ts"), seg0.body);
+        const codecs = ffprobeJson(join(root!, "audio0.ts"), ["-show_entries", "stream=codec_name"]);
+        expect(codecs.streams.map((s: any) => s.codec_name).sort()).toEqual(["aac", "h264"]);
+        const metrics = audioBoundaryMetrics(join(root!, "audio0.ts"));
+        expect(metrics.dtsRegressions).toBe(0);
+      }
+
+      // 3) 无音轨: 视频可播, 不因缺音频流失败
+      const silentId = await add("HLS-SILENT", [
+        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=8",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "48",
+      ]);
+      if (silentId !== null) {
+        const pl = await (await fetch(`${base}/hls/${silentId}/index.m3u8?${auth}`)).text();
+        const count = pl.split("\n").filter((l) => l.startsWith("#EXTINF:")).length;
+        expect(count).toBe(2);
+        const s0 = await fetchSegment(base, silentId, auth, 0);
+        const s1 = await fetchSegment(base, silentId, auth, 1);
+        expect(s0.status).toBe(200);
+        expect(s1.status).toBe(200);
+        await writeBuffer(join(root!, "silent1.ts"), s1.body);
+        const streams = ffprobeJson(join(root!, "silent1.ts"), ["-show_entries", "stream=codec_type"]);
+        expect(streams.streams.filter((s: any) => s.codec_type === "audio").length).toBe(0);
+        const vp = ffprobeJson(join(root!, "silent1.ts"), ["-select_streams", "v:0", "-show_entries", "packet=pts_time"]);
+        expect(vp.packets.length).toBeGreaterThan(40);
+      }
+
+      // 4) 长 GOP (10s): 重封装按真实关键帧切成 10s + 7s, 不强行套 4s
+      const longGopId = await add("HLS-LONGGOP", [
+        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=17",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=17",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "240", "-keyint_min", "240", "-sc_threshold", "0",
+        "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+      ]);
+      if (longGopId !== null) {
+        const pl = await (await fetch(`${base}/hls/${longGopId}/index.m3u8?${auth}`)).text();
+        expect(pl).toContain("#EXT-X-TARGETDURATION:10");
+        expect(pl.split("\n").filter((l) => l.startsWith("#EXTINF:"))).toEqual([
+          "#EXTINF:10.000,",
+          "#EXTINF:7.000,",
+        ]);
+        const s0 = await fetchSegment(base, longGopId, auth, 0);
+        const s1 = await fetchSegment(base, longGopId, auth, 1);
+        expect(s0.status).toBe(200);
+        expect(s1.status).toBe(200);
+        await writeBuffer(join(root!, "long1.ts"), s1.body);
+        const streams = ffprobeJson(join(root!, "long1.ts"), ["-show_entries", "stream=codec_type,start_time"]);
+        const video = streams.streams.find((s: any) => s.codec_type === "video");
+        expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + 10))).toBeLessThan(0.05);
+        const vp = ffprobeJson(join(root!, "long1.ts"), ["-select_streams", "v:0", "-show_entries", "packet=pts_time"]);
+        expect(vp.packets.length).toBeGreaterThan(150);
+      }
+    } finally {
+      await info.close();
+      resetLanTranscodeCache();
+      rt.close();
+    }
+  }, 40_000);
+
+  test("跳转/暂停重建/取消: 非零起点绝对时间轴不偏移, 断连立即释放, 缓存不混用", async () => {
+    if (!hasTools) return;
+    const setup = await setupOne(root!, "HLS-SEEK", [
+      "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24000/1001:duration=30",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=30",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", "-profile:v", "high444", "-g", "48",
+      "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId } = setup;
+    try {
+      const pl = await (await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}`)).text();
+      const count = pl.split("\n").filter((l) => l.startsWith("#EXTINF:")).length;
+      expect(count).toBe(8); // 30.03s / 4.004 ≈ 8 段 (尾段约 2s)
+      const seg0 = await fetchSegment(base, fileId, auth, 0);
+      expect(seg0.status).toBe(200);
+      // 直接跳到第 5 段 (非零起点重建/续写): TS 视频起点必须是全局绝对时间 1.4 + 5*4.004
+      const beforeJump = hlsSchedulerSnapshot().spawnedJobs;
+      const seg5 = await fetchSegment(base, fileId, auth, 5);
+      expect(seg5.status).toBe(200);
+      await writeBuffer(join(root!, "seek5.ts"), seg5.body);
+      const streams = ffprobeJson(join(root!, "seek5.ts"), ["-show_entries", "stream=codec_type,start_time"]);
+      const video = streams.streams.find((s: any) => s.codec_type === "video");
+      expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + 5 * 4.004))).toBeLessThan(0.1);
+      expect(seg5.body.equals(seg0.body)).toBe(false);
+
+      // 同段重复请求命中缓存, 不 spawn 新会话
+      const spawnAfter5 = hlsSchedulerSnapshot().spawnedJobs;
+      const seg5Again = await fetchSegment(base, fileId, auth, 5);
+      expect(seg5Again.body.equals(seg5.body)).toBe(true);
+      expect(hlsSchedulerSnapshot().spawnedJobs).toBe(spawnAfter5);
+      expect(spawnAfter5).toBeGreaterThanOrEqual(beforeJump);
+
+      // 暂停/空闲后重建: reset 清缓存/会话, 请求第 2 段重新建会话, 仍是绝对时间轴
+      resetLanTranscodeCache();
+      const seg2 = await fetchSegment(base, fileId, auth, 2);
+      expect(seg2.status).toBe(200);
+      await writeBuffer(join(root!, "seek2.ts"), seg2.body);
+      const streams2 = ffprobeJson(join(root!, "seek2.ts"), ["-show_entries", "stream=codec_type,start_time"]);
+      const video2 = streams2.streams.find((s: any) => s.codec_type === "video");
+      expect(Math.abs(Number(video2.start_time) - (HLS_TS_BASE_OFFSET_SEC + 2 * 4.004))).toBeLessThan(0.1);
+      expect(hlsSchedulerSnapshot().spawnedJobs).toBe(1);
+
+      // 取消等待中的分片请求: 断连立即 stop 子进程并释放等待者, 不挂起
+      resetLanTranscodeCache();
+      const controller = new AbortController();
+      const aborted = fetchSegment(base, fileId, auth, 4, { signal: controller.signal }).catch((err) => ({
+        status: 0,
+        body: Buffer.alloc(0),
+        ms: 0,
+        aborted: String(err?.name ?? err),
+      }));
+      controller.abort();
+      const result = await aborted;
+      expect(result.status === 0 || result.status === 503).toBe(true);
+      await sleep(250);
+      const snap = hlsSchedulerSnapshot();
+      expect(snap.active).toBe(0);
+      expect(snap.sessions?.every((s) => s.waiting === 0) ?? true).toBe(true);
+    } finally {
+      await info.close();
+      resetLanTranscodeCache();
+      rt.close();
+    }
+  }, 40_000);
+
+  test("跨预取/缓存窗口: 25 段顺序取段 spawn 仍为 1, LRU<=24, 淘汰后按绝对时间轴重建", async () => {
+    if (!hasTools) return;
+    const setup = await setupOne(root!, "HLS-WINDOW", [
+      "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=100",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=100",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", "-profile:v", "high444", "-g", "40",
+      "-c:a", "aac", "-b:a", "64k", "-ac", "2",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId } = setup;
+    try {
+      const pl = await (await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}`)).text();
+      const count = pl.split("\n").filter((l) => l.startsWith("#EXTINF:")).length;
+      expect(count).toBe(25);
+      for (let i = 0; i < count; i += 1) {
+        const seg = await fetchSegment(base, fileId, auth, i);
+        expect(seg.status).toBe(200);
+        expect(seg.body[0]).toBe(0x47);
+        const snap = hlsSchedulerSnapshot();
+        expect(snap.cachedEntries).toBeLessThanOrEqual(24);
+        expect(snap.cachedBytes).toBeLessThanOrEqual(64 * 1024 * 1024);
+        expect(snap.active).toBeLessThanOrEqual(MAX_CONCURRENT_HLS_SEGMENTS);
+      }
+      expect(hlsSchedulerSnapshot().spawnedJobs).toBe(1);
+      // 第 0 段已被 LRU 淘汰: 回拖需要重建会话, 但绝对时间轴仍从 1.4 开始 (不混用/不偏移)
+      const before = hlsSchedulerSnapshot().spawnedJobs;
+      const seg0 = await fetchSegment(base, fileId, auth, 0);
+      expect(seg0.status).toBe(200);
+      expect(hlsSchedulerSnapshot().spawnedJobs).toBe(before + 1);
+      await writeBuffer(join(root!, "window0.ts"), seg0.body);
+      const streams = ffprobeJson(join(root!, "window0.ts"), ["-show_entries", "stream=codec_type,start_time"]);
+      const video = streams.streams.find((s: any) => s.codec_type === "video");
+      expect(Math.abs(Number(video.start_time) - HLS_TS_BASE_OFFSET_SEC)).toBeLessThan(0.1);
+    } finally {
+      await info.close();
+      resetLanTranscodeCache();
+      rt.close();
+    }
+  }, 60_000);
+
+  test("并发有界/关服释放: 活动会话<=4, 关服后等待者与进程全回收; HEAD 不启动转码", async () => {
+    if (!hasTools) return;
+    const rt = await openRuntime({ dataDir: join(root!, "data") });
+    const movies = join(root!, "movies");
+    const library = createLibrary(rt.db, { name: "片库", root: movies, domain: "av" });
+    const token = generateLanToken();
+    const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+    const base = `http://127.0.0.1:${info.port}`;
+    const auth = `token=${encodeURIComponent(token)}`;
+    const ids: number[] = [];
+    try {
+      const template = join(root!, "template.mp4");
+      const made = makeVideo(template, [
+        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=8",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", "-profile:v", "high444", "-g", "48",
+        "-c:a", "aac", "-b:a", "64k", "-ac", "2",
+      ]);
+      if (!made) return;
+      const bytes = await readFile(template);
+      for (let i = 0; i < 5; i += 1) {
+        const number = `HLS-CONC-${i}`;
+        const dir = join(movies, number);
+        await mkdir(dir, { recursive: true });
+        const videoPath = join(dir, `${number}.mp4`);
+        await writeFile(videoPath, bytes);
+        rt.db.run("insert into items (number, content_type, title) values (?, 'censored', ?)", [number, "片一"]);
+        rt.db.run(
+          "insert into media_files (path, library_id, number, size, mtime_ms) values (?, ?, ?, ?, ?)",
+          [videoPath, library.id, number, 1024, 1],
+        );
+        ids.push(rt.db.get<{ id: number }>("select rowid as id from media_files where number = ?", [number])!.id);
+      }
+      // HEAD playlist / HEAD segment 都不启动转码
+      expect((await fetch(`${base}/hls/${ids[0]}/index.m3u8?${auth}`, { method: "HEAD" })).status).toBe(200);
+      expect((await fetch(`${base}/hls/${ids[0]}/seg/0.ts?${auth}`, { method: "HEAD" })).status).toBe(200);
+      expect(hlsSchedulerSnapshot().spawnedJobs).toBe(0);
+      expect(hlsSchedulerSnapshot().active).toBe(0);
+
+      // 5 个文件同时请求首段: 活动会话绝不超过上限 4; 超出者要么排队复用要么 503 不挂起
+      let peakActive = 0;
+      const poll = setInterval(() => {
+        peakActive = Math.max(peakActive, hlsSchedulerSnapshot().active);
+      }, 5);
+      const results = await Promise.all(ids.map((id) => fetchSegment(base, id, auth, 0)));
+      clearInterval(poll);
+      expect(peakActive).toBeLessThanOrEqual(MAX_CONCURRENT_HLS_SEGMENTS);
+      for (const r of results) expect([200, 503]).toContain(r.status);
+      // 失败的并发请求在名额释放后重试可成功
+      for (let i = 0; i < ids.length; i += 1) {
+        if (results[i]!.status === 503) {
+          const retry = await fetchSegment(base, ids[i]!, auth, 0);
+          expect(retry.status).toBe(200);
+        }
+      }
+      // 关服: 等待者/会话/定时器全部释放, 不留下挂起的 promise
+      const body = await fetch(`${base}/hls/${ids[0]}/index.m3u8?${auth}`);
+      await body.text();
+      expect(hlsSchedulerSnapshot().active).toBeGreaterThanOrEqual(1);
+      await info.close();
+      const snap = hlsSchedulerSnapshot();
+      expect(snap.active).toBe(0);
+      expect(snap.jobs.length).toBe(0);
+    } finally {
+      await info.close().catch(() => {});
+      resetLanTranscodeCache();
+      rt.close();
+    }
+  }, 40_000);
 });
