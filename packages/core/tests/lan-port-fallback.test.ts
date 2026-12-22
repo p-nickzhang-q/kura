@@ -1,22 +1,26 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Server } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AppError } from "../src/exit";
-import { loadSettings, saveSettings } from "../src/config";
+import { loadSettings, saveSettings, settingsPath } from "../src/config";
 import {
   DEFAULT_LAN_PORT,
   LAN_PORT_ATTEMPTS,
   generateLanToken,
   startLanServer,
-  type LanServerInfo,
   type StartLanServerOptions,
 } from "../src/lan";
 import { LanServiceController } from "../src/lan-service";
 import { openRuntime, type Runtime } from "../src/runtime";
 
 const DEFAULT_RANGE = Array.from({ length: LAN_PORT_ATTEMPTS }, (_, i) => DEFAULT_LAN_PORT + i);
+// 每个文件/用例用互不重叠的固定测试端口, 都在 48620–48639 内; 不依赖系统随机端口。
+const REAL_PORT = 48620;
+const CONTROLLER_PORT_A = 48631;
+const CONTROLLER_PORT_B = 48632;
+const CONTROLLER_PORT_C = 48633;
 
 function realListen(server: Server, port: number, host: string): Promise<void> {
   return new Promise((resolveListen, rejectListen) => {
@@ -40,42 +44,42 @@ function busyError(code: "EADDRINUSE" | "EACCES"): NodeJS.ErrnoException {
 
 const minimalRt = { db: { all: () => [], get: () => null } } as never;
 
-async function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<T>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), ms);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-describe("startLanServer 端口回退 (ADR 0022)", () => {
-  test("默认 48620–48639 全部 EADDRINUSE/EACCES 后走系统分配端口: 200 页面/API 且 URL 用真实端口", async () => {
+describe("startLanServer 固定端口范围与旧 Kura 清理 (ADR 0022)", () => {
+  test("旧 Kura 占用 48620: 诊断确认后清理旧进程, 回到 48620 重试并正常监听", async () => {
     const token = generateLanToken();
-    const failed: number[] = [];
+    let oldKuraAlive = true;
+    const attempts: number[] = [];
+    const terminated: number[] = [];
     const info = await startLanServer(minimalRt, {
       token,
       host: "127.0.0.1",
+      platform: "win32",
       listen: async (server, port, host) => {
-        if (port > 0) {
-          failed.push(port);
-          throw busyError(port === DEFAULT_LAN_PORT ? "EACCES" : "EADDRINUSE");
-        }
-        await realListen(server, 0, host);
+        attempts.push(port);
+        if (oldKuraAlive) throw busyError("EADDRINUSE");
+        await realListen(server, port, host);
+      },
+      diagnosePortOccupancy: async () => [
+        { pid: 4242, ports: [48620], processName: "Kura.exe", kind: "kura" },
+      ],
+      selfPid: 100,
+      protectedPids: [100, 50],
+      terminateOldKura: async (target, context) => {
+        terminated.push(target.pid);
+        expect(target.processName).toBe("Kura.exe");
+        expect(context.platform).toBe("win32");
+        expect(context.gracefulTimeoutMs).toBeGreaterThan(0);
+        expect(context.forceTimeoutMs).toBeGreaterThan(0);
+        oldKuraAlive = false;
+        return { pid: target.pid, ok: true, method: "graceful" };
       },
     });
     try {
-      expect(failed).toEqual(DEFAULT_RANGE);
-      expect(info.port).toBeGreaterThan(0);
+      expect(attempts).toEqual([REAL_PORT, REAL_PORT]);
+      expect(terminated).toEqual([4242]);
+      expect(info.port).toBe(REAL_PORT);
       expect(info.urls.length).toBeGreaterThan(0);
-      for (const url of info.urls) {
-        expect(url).toContain(`:${info.port}/?token=`);
-      }
+      for (const url of info.urls) expect(url).toContain(`:${REAL_PORT}/?token=`);
 
       const base = `http://127.0.0.1:${info.port}`;
       const auth = `token=${encodeURIComponent(token)}`;
@@ -89,68 +93,225 @@ describe("startLanServer 端口回退 (ADR 0022)", () => {
       const body = (await api.json()) as { ffmpeg: boolean };
       expect(typeof body.ffmpeg).toBe("boolean");
 
-      // token 鉴权语义不回退: 无 token 一律 404
+      // token 鉴权语义不变: 无 token 一律 404
       expect((await fetch(`${base}/`)).status).toBe(404);
       expect((await fetch(`${base}/api/capabilities`)).status).toBe(404);
     } finally {
       await info.close();
     }
 
-    // 关掉后端口真的释放, 记住并优先用这个实际端口能立刻重新绑定
-    const reused = await startLanServer(minimalRt, {
+    // 关闭后端口真的释放, 可直接重新绑定 48620
+    const again = await startLanServer(minimalRt, {
       token,
       host: "127.0.0.1",
-      preferredPort: info.port,
+      port: REAL_PORT,
+      portAttempts: 1,
     });
     try {
-      expect(reused.port).toBe(info.port);
+      expect(again.port).toBe(REAL_PORT);
     } finally {
-      await reused.close();
+      await again.close();
     }
   });
 
-  test("优先保存端口 → 默认范围 → 系统分配的顺序固定, 诊断不阻塞回退", async () => {
+  test("多个旧 Kura 进程占用范围: 全部结束后再回到 48620", async () => {
+    const token = generateLanToken();
+    let oldKuraAlive = true;
+    const order: string[] = [];
+    let attempts = 0;
+    const info = await startLanServer(minimalRt, {
+      token,
+      host: "127.0.0.1",
+      platform: "win32",
+      listen: async (server, port, host) => {
+        attempts += 1;
+        order.push(`listen:${port}`);
+        if (oldKuraAlive) throw busyError("EADDRINUSE");
+        await realListen(server, port, host);
+      },
+      diagnosePortOccupancy: async () => [
+        { pid: 4242, ports: [48620], processName: "Kura.exe", kind: "kura" },
+        { pid: 4243, ports: [48621], processName: "kura.exe", kind: "kura" },
+      ],
+      selfPid: 100,
+      protectedPids: [100, 50],
+      terminateOldKura: async (target) => {
+        order.push(`kill:${target.pid}`);
+        // 终止两个 PID 后才释放端口 (模拟旧进程直到最后一个结束才退出)
+        if (target.pid === 4243) oldKuraAlive = false;
+        return { pid: target.pid, ok: true, method: "forced" };
+      },
+    });
+    try {
+      expect(info.port).toBe(REAL_PORT);
+      expect(order).toEqual([
+        `listen:${REAL_PORT}`,
+        "kill:4242",
+        "kill:4243",
+        `listen:${REAL_PORT}`,
+      ]);
+      expect(attempts).toBe(2);
+    } finally {
+      await info.close();
+    }
+  });
+
+  test("非 Kura 占用整个范围: 不结束进程, 不尝试系统端口, 给出 PID/进程名诊断", async () => {
     const token = generateLanToken();
     const attempts: number[] = [];
-    let releaseDiagnostic!: () => void;
-    const diagnosticGate = new Promise<void>((resolveGate) => {
-      releaseDiagnostic = resolveGate;
-    });
-    let diagnosticCalled = false;
-    let diagnosticPorts: readonly number[] = [];
-    let info: LanServerInfo | null = null;
+    let terminated = 0;
+    let error: unknown = null;
     try {
-      const started = startLanServer(minimalRt, {
+      await startLanServer(minimalRt, {
         token,
-        preferredPort: 50123,
         host: "127.0.0.1",
         platform: "win32",
-        diagnosePortOccupancy: async ({ ports }) => {
-          diagnosticCalled = true;
-          diagnosticPorts = ports;
-          await diagnosticGate;
-          return null;
-        },
-        listen: async (server, port, host) => {
+        listen: async (_server, port) => {
           attempts.push(port);
-          if (port > 0) throw busyError("EADDRINUSE");
-          await realListen(server, 0, host);
+          throw busyError("EADDRINUSE");
+        },
+        diagnosePortOccupancy: async () => [
+          { pid: 9999, ports: [48620, 48621], processName: "chrome.exe", kind: "other" },
+          { pid: 321, ports: [48625], processName: null, kind: "unknown" },
+        ],
+        selfPid: 100,
+        protectedPids: [100, 50],
+        terminateOldKura: async (target) => {
+          terminated += 1;
+          return { pid: target.pid, ok: true, method: "graceful" };
         },
       });
-      info = await withTimeout(started, 400, "诊断阻塞了系统端口回退");
-      await new Promise((resolveTick) => setTimeout(resolveTick, 0));
-      expect(diagnosticCalled).toBe(true);
-      expect(diagnosticPorts).toContain(50123);
-      expect(attempts).toEqual([50123, ...DEFAULT_RANGE, 0]);
-      expect(info.port).toBeGreaterThan(0);
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(AppError);
+    expect(terminated).toBe(0);
+    expect(attempts).toEqual(DEFAULT_RANGE);
+    expect(attempts.every((port) => port >= 48620 && port <= 48639)).toBe(true);
+    expect(attempts).not.toContain(0);
+    const message = (error as Error).message;
+    expect(message).toContain("局域网播放端口 48620–48639 均不可用");
+    expect(message).toContain("chrome.exe (PID 9999，占用端口 48620–48621)");
+    expect(message).toContain("无法确认占用进程身份");
+    expect(message).toContain("不会自动结束无关进程");
+    expect(message).toContain("Kura 不会结束未知进程");
+    expect(message).toContain("netsh interface ipv4 show excludedportrange protocol=tcp");
+    expect(message).not.toContain("系统分配");
+    expect(message).not.toContain(token);
+    expect(message).not.toContain("/home/");
+  });
+
+  test("非 Kura 只占用起始端口: 仍在原固定范围内继续绑定后续端口, 不碰系统端口", async () => {
+    const token = generateLanToken();
+    const attempts: number[] = [];
+    const info = await startLanServer(minimalRt, {
+      token,
+      host: "127.0.0.1",
+      platform: "win32",
+      listen: async (server, port, host) => {
+        attempts.push(port);
+        if (port === DEFAULT_LAN_PORT) throw busyError("EADDRINUSE");
+        await realListen(server, port, host);
+      },
+      diagnosePortOccupancy: async () => [
+        { pid: 9999, ports: [DEFAULT_LAN_PORT], processName: "chrome.exe", kind: "other" },
+      ],
+      selfPid: 100,
+      protectedPids: [100, 50],
+      terminateOldKura: async () => {
+        throw new Error("不应该结束非 Kura 进程");
+      },
+    });
+    try {
+      expect(attempts).toEqual([48620, 48621]);
+      expect(info.port).toBe(48621);
     } finally {
-      releaseDiagnostic();
-      if (info) await info.close();
+      await info.close();
     }
   });
 
-  test("固定范围与系统端口都失败: 错误说明尝试过的端口/可能原因/建议, 不泄漏 token", async () => {
+  test("无权限结束旧 Kura: 不假装解决, 立即报清晰错误且不换系统端口", async () => {
     const token = generateLanToken();
+    const attempts: number[] = [];
+    let terminated = 0;
+    let error: unknown = null;
+    try {
+      await startLanServer(minimalRt, {
+        token,
+        host: "127.0.0.1",
+        platform: "win32",
+        listen: async (_server, port) => {
+          attempts.push(port);
+          throw busyError("EADDRINUSE");
+        },
+        diagnosePortOccupancy: async () => [
+          { pid: 4242, ports: [48620], processName: "Kura.exe", kind: "kura" },
+        ],
+        selfPid: 100,
+        protectedPids: [100, 50],
+        terminateOldKura: async (target) => {
+          terminated += 1;
+          return { pid: target.pid, ok: false, method: "none", reason: "permission" };
+        },
+      });
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(AppError);
+    expect(terminated).toBe(1);
+    // 确认无法清理旧 Kura 就直接给清晰错误, 不再静默换其它端口/系统端口
+    expect(attempts).toEqual([48620]);
+    const message = (error as Error).message;
+    expect(message).toContain("Kura.exe (PID 4242，占用端口 48620)");
+    expect(message).toContain("自动结束失败");
+    expect(message).toContain("权限不足");
+    expect(message).toContain("管理员身份");
+    expect(message).not.toContain("系统分配");
+    expect(message).not.toContain(token);
+  });
+
+  test("调试/仅诊断模式: 不结束旧 Kura, 给出明确模式与 PID 错误", async () => {
+    const token = generateLanToken();
+    const attempts: number[] = [];
+    let terminated = 0;
+    let error: unknown = null;
+    try {
+      await startLanServer(minimalRt, {
+        token,
+        host: "127.0.0.1",
+        platform: "win32",
+        allowTerminateOldKura: false,
+        listen: async (_server, port) => {
+          attempts.push(port);
+          throw busyError("EADDRINUSE");
+        },
+        diagnosePortOccupancy: async () => [
+          { pid: 4242, ports: [48620, 48621], processName: "Kura.exe", kind: "kura" },
+        ],
+        selfPid: 100,
+        protectedPids: [100, 50],
+        terminateOldKura: async () => {
+          terminated += 1;
+          return { pid: 4242, ok: true, method: "graceful" };
+        },
+      });
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(AppError);
+    expect(terminated).toBe(0);
+    expect(attempts).toEqual([48620]);
+    expect(attempts.every((port) => port >= 48620 && port <= 48639)).toBe(true);
+    const message = (error as Error).message;
+    expect(message).toContain("Kura.exe (PID 4242，占用端口 48620–48621)");
+    expect(message).toContain("调试/仅诊断模式");
+    expect(message).toContain("未自动结束");
+    expect(message).not.toContain("系统分配");
+  });
+
+  test("父/祖先进程与系统 PID 即使名字像 Kura 也绝不结束, 给清晰错误", async () => {
+    const token = generateLanToken();
+    let terminated = 0;
     let error: unknown = null;
     try {
       await startLanServer(minimalRt, {
@@ -161,55 +322,106 @@ describe("startLanServer 端口回退 (ADR 0022)", () => {
           throw busyError("EADDRINUSE");
         },
         diagnosePortOccupancy: async () => [
-          { pid: 4242, ports: [48620, 48621], processName: "Kura.exe", kind: "kura" },
+          { pid: 4100, ports: [48620], processName: "Kura.exe", kind: "kura" },
+          { pid: 4, ports: [48621], processName: "Kura.exe", kind: "kura" },
         ],
+        selfPid: 100,
+        protectedPids: [100, 4100, 4000],
+        terminateOldKura: async () => {
+          terminated += 1;
+          return { pid: 4100, ok: true, method: "graceful" };
+        },
       });
     } catch (err) {
       error = err;
     }
     expect(error).toBeInstanceOf(AppError);
+    expect(terminated).toBe(0);
     const message = (error as Error).message;
-    expect(message).toContain("48620–48639");
-    expect(message).toContain("系统分配端口");
-    expect(message).toContain("EADDRINUSE");
-    expect(message).toContain("Kura.exe (PID 4242");
-    expect(message).toContain("完全退出所有 Kura 进程");
-    expect(message).toContain("重启电脑");
-    expect(message).not.toContain(token);
-    expect(message).not.toContain("/home/");
-    expect(message).not.toContain("token=");
+    expect(message).toContain("Kura.exe (PID 4100，占用端口 48620)");
+    expect(message).toContain("Kura.exe (PID 4，占用端口 48621)");
+    expect(message).toContain("当前进程/父祖先进程/系统进程");
+    expect(message).toContain("Kura 不会结束它");
   });
 
-  test("非法端口选项被明确拒绝或忽略, 不把非法值传给绑定", async () => {
+  test("诊断失败/异常静默降级, 仍只走固定范围并报错, 不尝试系统端口", async () => {
     const token = generateLanToken();
+    const attempts: number[] = [];
+    let error: unknown = null;
+    try {
+      await startLanServer(minimalRt, {
+        token,
+        host: "127.0.0.1",
+        platform: "win32",
+        listen: async (_server, port) => {
+          attempts.push(port);
+          throw port % 2 === 0 ? busyError("EADDRINUSE") : busyError("EACCES");
+        },
+        diagnosePortOccupancy: async () => {
+          throw new Error("netstat unavailable");
+        },
+      });
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(AppError);
+    expect(attempts).toEqual(DEFAULT_RANGE);
+    expect(attempts).not.toContain(0);
+    const message = (error as Error).message;
+    expect(message).toContain("48620–48639");
+    expect(message).toContain("EACCES");
+    expect(message).toContain("Windows 保留了这些端口");
+    expect(message).not.toContain("系统分配");
+  });
+
+  test("非法端口/尝试次数被明确拒绝; 显式端口只在给定范围内试, 不回退 0", async () => {
+    const token = generateLanToken();
+    await expect(startLanServer(minimalRt, { token, port: 0 })).rejects.toThrow("端口参数无效");
     await expect(startLanServer(minimalRt, { token, port: -1 })).rejects.toThrow("端口参数无效");
     await expect(startLanServer(minimalRt, { token, port: 70000 })).rejects.toThrow("端口参数无效");
+    await expect(startLanServer(minimalRt, { token, portAttempts: 0 })).rejects.toThrow("尝试次数无效");
     await expect(startLanServer(minimalRt, { token, portAttempts: -1 })).rejects.toThrow("尝试次数无效");
 
     const attempts: number[] = [];
-    const info = await startLanServer(minimalRt, {
-      token,
-      port: 50100,
-      portAttempts: 1,
-      // 手改坏的/来自旧客户端的非法优先端口: 必须忽略, 不尝试绑定 80/NaN 等
-      preferredPort: 80,
-      host: "127.0.0.1",
-      listen: async (server, port, host) => {
-        attempts.push(port);
-        if (port === 50100) throw busyError("EADDRINUSE");
-        await realListen(server, 0, host);
-      },
-    });
-    try {
-      expect(attempts).toEqual([50100, 0]);
-      expect(info.port).toBeGreaterThan(0);
-    } finally {
-      await info.close();
-    }
+    await expect(
+      startLanServer(minimalRt, {
+        token,
+        host: "127.0.0.1",
+        platform: "win32",
+        port: 50100,
+        portAttempts: 1,
+        listen: async (_server, port) => {
+          attempts.push(port);
+          throw busyError("EADDRINUSE");
+        },
+        diagnosePortOccupancy: async () => [],
+      }),
+    ).rejects.toThrow(AppError);
+    expect(attempts).toEqual([50100]);
+    expect(attempts).not.toContain(0);
+  });
+
+  test("默认端口计划就是 48620–48639 顺序尝试, 不含范围外任何端口", async () => {
+    const attempts: number[] = [];
+    await expect(
+      startLanServer(minimalRt, {
+        token: generateLanToken(),
+        host: "127.0.0.1",
+        platform: "win32",
+        listen: async (_server, port) => {
+          attempts.push(port);
+          throw busyError("EADDRINUSE");
+        },
+        diagnosePortOccupancy: async () => [],
+      }),
+    ).rejects.toThrow(AppError);
+    expect(attempts).toEqual(DEFAULT_RANGE);
+    expect(attempts[0]).toBe(48620);
+    expect(attempts[attempts.length - 1]).toBe(48639);
   });
 });
 
-describe("LanServiceController 端口持久化与并发清理 (ADR 0022)", () => {
+describe("LanServiceController 生命周期串行、持久化与清理 (ADR 0022)", () => {
   let root: string;
   let rt: Runtime;
 
@@ -231,14 +443,15 @@ describe("LanServiceController 端口持久化与并发清理 (ADR 0022)", () =>
       onClose?: (port: number) => void;
     } = {},
   ) {
-    const preferredSeen: (number | null)[] = [];
     const closed: number[] = [];
     const events: string[] = [];
+    let startCount = 0;
     const controller = new LanServiceController({
       runtime: rt,
       ...(hooks.save ? { save: hooks.save } : {}),
       startServer: async (_runtime, options) => {
-        preferredSeen.push(options.preferredPort ?? null);
+        startCount += 1;
+        expect("preferredPort" in options).toBe(false);
         await hooks.onStart?.(options);
         const port = ports.shift();
         if (port === undefined) throw new Error("no fake port left");
@@ -255,76 +468,58 @@ describe("LanServiceController 端口持久化与并发清理 (ADR 0022)", () =>
         };
       },
     });
-    return { controller, preferredSeen, closed, events };
+    return { controller, closed, events, getStartCount: () => startCount };
   }
 
-  test("启动成功保存实际端口; 下次优先尝试; 关闭不清端口; 端口变了更新保存", async () => {
-    const { controller, preferredSeen, closed } = fakeController([51234, 51235]);
+  test("启动成功只保存 lanPlay 与 token, 不保存端口; 重复 start 复用, stop 保留关闭状态", async () => {
+    const { controller, closed, getStartCount } = fakeController([48620, 48621]);
     let snap = await controller.start();
-    expect(snap).toMatchObject({ running: true, port: 51234, error: null });
-    expect(snap.urls[0]).toContain(":51234/");
-    expect(loadSettings(rt.paths)).toMatchObject({ lanPlay: true, lanPort: 51234 });
-    expect(rt.settings.lanPort).toBe(51234);
+    expect(snap).toMatchObject({ running: true, port: 48620, error: null });
+    expect(snap.urls[0]).toContain(":48620/");
+    expect(loadSettings(rt.paths)).toMatchObject({ lanPlay: true });
+    expect("lanPort" in loadSettings(rt.paths)).toBe(false);
+    expect("lanPort" in rt.settings).toBe(false);
+    const raw = await readFile(settingsPath(rt.paths), "utf8");
+    expect(raw).not.toContain("lanPort");
+    expect(raw).toContain("lanToken");
 
-    // 重复 start 复用现有服务, 不建第二个
+    // 重复 start 复用现有服务, 不建第二个、不重新启动底层
     snap = await controller.start();
-    expect(snap.port).toBe(51234);
-    expect(preferredSeen).toEqual([null]);
+    expect(snap.port).toBe(48620);
+    expect(getStartCount()).toBe(1);
 
     await controller.stop();
-    expect(closed).toEqual([51234]);
-    expect(loadSettings(rt.paths)).toMatchObject({ lanPlay: false, lanPort: 51234 });
+    expect(closed).toEqual([48620]);
+    expect(loadSettings(rt.paths)).toMatchObject({ lanPlay: false });
+    expect("lanToken" in loadSettings(rt.paths)).toBe(true);
 
-    // 再开启优先用记住端口; 这次假设不可用回退到新端口并更新
+    // 再开启重新走固定范围启动, 不记忆上次端口
     snap = await controller.start();
-    expect(preferredSeen).toEqual([null, 51234]);
-    expect(snap.port).toBe(51235);
-    expect(loadSettings(rt.paths).lanPort).toBe(51235);
+    expect(getStartCount()).toBe(2);
+    expect(snap.port).toBe(48621);
+    expect("lanPort" in loadSettings(rt.paths)).toBe(false);
     await controller.stop();
-    expect(loadSettings(rt.paths).lanPort).toBe(51235);
   });
 
-  test("启动前已保存端口被传给 startLanServer; 保存失败降级让服务继续运行", async () => {
-    saveSettings(rt.paths, { lanPort: 52345 });
-    rt.settings = loadSettings(rt.paths);
-
-    const { controller, preferredSeen } = fakeController([52345], {
-      save: () => {
-        throw Object.assign(new Error("EACCES: permission denied, open '/home/user/secret/config.json'"), {
-          code: "EACCES",
-        });
-      },
-    });
-    const snap = await controller.start();
-    expect(preferredSeen).toEqual([52345]);
-    expect(snap.running).toBe(true);
-    expect(snap.port).toBe(52345);
-    expect(snap.error).toBeNull();
-    expect(snap.urls[0]).toContain(":52345/");
-
-    const stopped = await controller.stop();
-    expect(stopped.running).toBe(false);
-  });
-
-  test("启动失败保留错误且落成关闭, 不清记住的端口", async () => {
-    saveSettings(rt.paths, { lanPort: 51234, lanPlay: true });
+  test("启动失败保留错误且落成关闭, 不清 token", async () => {
+    saveSettings(rt.paths, { lanPlay: true, lanToken: "tok-keep" });
     rt.settings = loadSettings(rt.paths);
     const controller = new LanServiceController({
       runtime: rt,
       startServer: async () => {
-        throw new AppError("局域网播放启动失败：端口范围 48620–48639 和系统分配端口都不可用 (EADDRINUSE)。", 3);
+        throw new AppError("局域网播放端口 48620–48639 均不可用，无法启动 (EADDRINUSE)。", 3);
       },
     });
     const snap = await controller.start();
     expect(snap.running).toBe(false);
     expect(snap.error).toContain("48620–48639");
-    expect(snap.error).toContain("系统分配端口");
-    expect(loadSettings(rt.paths)).toMatchObject({ lanPlay: false, lanPort: 51234 });
-    // 错误不会因为保存失败或下一次查询被静默抹掉
-    expect(controller.snapshot().error).toContain("系统分配端口");
+    expect(loadSettings(rt.paths)).toMatchObject({ lanPlay: false, lanToken: "tok-keep" });
+    expect("lanPort" in loadSettings(rt.paths)).toBe(false);
+    // 错误不会因为下一次查询被静默抹掉
+    expect(controller.snapshot().error).toContain("48620–48639");
   });
 
-  test("启动期间关闭: stop 等启动完成再真正关闭, 不留 listener; dispose 关掉晚到启动", async () => {
+  test("启动期间关闭 / dispose 晚到启动: 都真正关闭 listener 并释放端口", async () => {
     let announceListening!: () => void;
     const listening = new Promise<void>((resolveListening) => {
       announceListening = resolveListening;
@@ -337,12 +532,9 @@ describe("LanServiceController 端口持久化与并发清理 (ADR 0022)", () =>
     let listeningPort = 0;
     const controller = new LanServiceController({
       runtime: rt,
+      serverOverrides: { port: CONTROLLER_PORT_A, portAttempts: 1, host: "127.0.0.1" },
       startServer: async (_runtime, options) => {
-        const info = await startLanServer(rt, {
-          ...options,
-          host: "127.0.0.1",
-          port: 0,
-        });
+        const info = await startLanServer(rt, options);
         listeningPort = info.port;
         announceListening();
         await gate;
@@ -374,10 +566,11 @@ describe("LanServiceController 端口持久化与并发清理 (ADR 0022)", () =>
     expect(stopSnap.running).toBe(false);
     expect(closed).toEqual([listeningPort]);
 
-    // 端口确实释放, 能绑定回同一端口
+    // 端口确实释放, 能在同一固定端口重新监听
     const probe = await startLanServer(rt, {
       token: generateLanToken(),
-      preferredPort: listeningPort,
+      port: listeningPort,
+      portAttempts: 1,
       host: "127.0.0.1",
     });
     try {
@@ -386,7 +579,7 @@ describe("LanServiceController 端口持久化与并发清理 (ADR 0022)", () =>
       await probe.close();
     }
 
-    // dispose 在启动中途触发时, 晚到的 server 也必须立刻关闭
+    // dispose 在启动中途触发: 晚到的 server 也必须立刻关闭
     let announceSecond!: () => void;
     const secondListening = new Promise<void>((resolveListening) => {
       announceSecond = resolveListening;
@@ -399,8 +592,9 @@ describe("LanServiceController 端口持久化与并发清理 (ADR 0022)", () =>
     let latePort = 0;
     const lateController = new LanServiceController({
       runtime: rt,
+      serverOverrides: { port: CONTROLLER_PORT_B, portAttempts: 1, host: "127.0.0.1" },
       startServer: async (_runtime, options) => {
-        const info = await startLanServer(rt, { ...options, host: "127.0.0.1", port: 0 });
+        const info = await startLanServer(rt, options);
         latePort = info.port;
         announceSecond();
         await secondGate;
@@ -422,7 +616,8 @@ describe("LanServiceController 端口持久化与并发清理 (ADR 0022)", () =>
     expect(closedLate).toEqual([latePort]);
     const probeLate = await startLanServer(rt, {
       token: generateLanToken(),
-      preferredPort: latePort,
+      port: latePort,
+      portAttempts: 1,
       host: "127.0.0.1",
     });
     try {
@@ -430,27 +625,44 @@ describe("LanServiceController 端口持久化与并发清理 (ADR 0022)", () =>
     } finally {
       await probeLate.close();
     }
+    // dispose 之后不再启动
+    const afterDispose = await lateController.start();
+    expect(afterDispose.running).toBe(false);
   });
 
-  test("快速 start/stop/start: 旧 server 先关再建新 server, 最终状态与持久化正确", async () => {
-    const { controller, events } = fakeController([51001, 51002]);
+  test("dispose 当前已在运行的 server 立即可见 false 并关闭", async () => {
+    const { controller, closed } = fakeController([CONTROLLER_PORT_C]);
+    const snap = await controller.start();
+    expect(snap.running).toBe(true);
+    controller.dispose();
+    expect(controller.snapshot().running).toBe(false);
+    await controller.whenIdle();
+    expect(closed).toEqual([CONTROLLER_PORT_C]);
+    // 已关闭后 start 不会偷偷重启
+    const again = await controller.start();
+    expect(again.running).toBe(false);
+  });
+
+  test("快速 start/stop/start: 旧 server 先关再建新 server, 最终状态正确", async () => {
+    const { controller, events } = fakeController([48620, 48621]);
     const p1 = controller.start();
     const p2 = controller.stop();
     const p3 = controller.start();
     const [s1, s2, s3] = await Promise.all([p1, p2, p3]);
     expect(s1.running).toBe(true);
-    expect(s1.port).toBe(51001);
+    expect(s1.port).toBe(48620);
     expect(s2.running).toBe(false);
     expect(s3.running).toBe(true);
-    expect(s3.port).toBe(51002);
+    expect(s3.port).toBe(48621);
     // 旧 server 在关掉后才启动第二个; 不会被晚到的旧启动覆盖
-    expect(events).toEqual(["start:51001", "close:51001", "start:51002"]);
-    expect(controller.snapshot().port).toBe(51002);
-    expect(loadSettings(rt.paths)).toMatchObject({ lanPlay: true, lanPort: 51002 });
+    expect(events).toEqual(["start:48620", "close:48620", "start:48621"]);
+    expect(controller.snapshot().port).toBe(48621);
+    expect(loadSettings(rt.paths)).toMatchObject({ lanPlay: true });
+    expect("lanPort" in loadSettings(rt.paths)).toBe(false);
 
     // 同时重复 start 只触发一次底层启动
     let releases = 0;
-    const another = fakeController([51003], {
+    const another = fakeController([48622], {
       onStart: async () => {
         releases += 1;
         await new Promise((resolveTick) => setTimeout(resolveTick, 10));
@@ -458,14 +670,14 @@ describe("LanServiceController 端口持久化与并发清理 (ADR 0022)", () =>
     });
     const [a, b] = await Promise.all([another.controller.start(), another.controller.start()]);
     expect(releases).toBe(1);
-    expect(a.port).toBe(51003);
-    expect(b.port).toBe(51003);
+    expect(a.port).toBe(48622);
+    expect(b.port).toBe(48622);
     await another.controller.stop();
     await controller.stop();
   });
 
-  test("启动过程中其它配置并发写入不会被端口/开关保存覆盖", async () => {
-    const { controller } = fakeController([51999], {
+  test("启动过程中其它配置并发写入不会被开关保存覆盖", async () => {
+    const { controller } = fakeController([48620], {
       onStart: async () => {
         // 模拟启动 await 期间主进程/CLI 保存了别的设置
         saveSettings(rt.paths, { proxy: "http://127.0.0.1:7890", translate: true });
@@ -476,9 +688,13 @@ describe("LanServiceController 端口持久化与并发清理 (ADR 0022)", () =>
     const saved = loadSettings(rt.paths);
     expect(saved.proxy).toBe("http://127.0.0.1:7890");
     expect(saved.translate).toBe(true);
-    expect(saved.lanPort).toBe(51999);
     expect(saved.lanPlay).toBe(true);
     await controller.stop();
-    expect(loadSettings(rt.paths).proxy).toBe("http://127.0.0.1:7890");
+    const after = loadSettings(rt.paths);
+    expect(after.proxy).toBe("http://127.0.0.1:7890");
+    expect(after.translate).toBe(true);
+    expect(after.lanPlay).toBe(false);
+    const raw = await readFile(settingsPath(rt.paths), "utf8");
+    expect(raw).not.toContain("lanPort");
   });
 });

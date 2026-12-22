@@ -297,8 +297,6 @@ interface KuraConfig {
     lanPlay: boolean;
     lanHardwareTranscode: boolean;
     lanToken: string;
-    /** 上次成功监听的实际端口 (1024–65535); null = 还没记住。 */
-    lanPort: number | null;
   };
   dmmConfigured: boolean;
   dmmFromEnv: boolean;
@@ -315,7 +313,7 @@ interface KuraLanPlayStatus {
   /** 可选硬件转码偏好 (默认 false = 软件 libx264 兼容优先)。 */
   hardwareTranscode: boolean;
   running: boolean;
-  /** 实际监听端口 (可能是保存端口、默认范围或系统分配端口)。 */
+  /** 实际监听端口 (固定范围 48620–48639)。 */
   port: number | null;
   /** 完整访问链接 (含 token), 只在设置页展示给用户。 */
   urls: string[];

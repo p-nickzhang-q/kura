@@ -1407,7 +1407,7 @@ describe("按需转码: 新路由的 token 鉴权", () => {
     const token = generateLanToken();
     // 这几个请求在鉴权阶段就被挡下, 不会碰 DB / ffmpeg, 所以用最小桩
     const rt = { db: { all: () => [], get: () => null } } as never;
-    const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+    const info = await startLanServer(rt, { token, port: 48621, portAttempts: 1, host: "127.0.0.1" });
     try {
       const base = `http://127.0.0.1:${info.port}`;
       const noTokenCaps = await fetch(`${base}/api/capabilities`);
@@ -1633,7 +1633,7 @@ describe("HLS 按需转码 (ADR 0016)", () => {
   test("无 token 的 /hls 先返回 404; 非法分片序号 400", async () => {
     const token = generateLanToken();
     const rt = { db: { all: () => [], get: () => null } } as never;
-    const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+    const info = await startLanServer(rt, { token, port: 48622, portAttempts: 1, host: "127.0.0.1" });
     try {
       const base = `http://127.0.0.1:${info.port}`;
       const auth = `token=${encodeURIComponent(token)}`;
@@ -1681,7 +1681,7 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       );
       const fileId = rt.db.get<{ id: number }>("select rowid as id from media_files where number = 'HLS-001'")!.id;
       const token = generateLanToken();
-      info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+      info = await startLanServer(rt, { token, port: 48623, portAttempts: 1, host: "127.0.0.1" });
       const base = `http://127.0.0.1:${info.port}`;
       const auth = `token=${encodeURIComponent(token)}`;
 
@@ -1763,7 +1763,7 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       );
       const fileId = rt.db.get<{ id: number }>("select rowid as id from media_files where number = 'HLS-030'")!.id;
       const token = generateLanToken();
-      info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+      info = await startLanServer(rt, { token, port: 48624, portAttempts: 1, host: "127.0.0.1" });
       const base = `http://127.0.0.1:${info.port}`;
       const auth = `token=${encodeURIComponent(token)}`;
       const segUrl = (i: number) => `${base}/hls/${fileId}/seg/${i}.ts?${auth}`;
@@ -1897,7 +1897,7 @@ describe("局域网播放进度 POST /playback (ADR 0014)", () => {
     const token = generateLanToken();
     const root = await mkdtemp(join(tmpdir(), "kura-lan-playback-"));
     const rt = await openRuntime({ dataDir: join(root, "data") });
-    const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+    const info = await startLanServer(rt, { token, port: 48625, portAttempts: 1, host: "127.0.0.1" });
     try {
       const library = createLibrary(rt.db, { name: "片库", root: join(root, "movies"), domain: "av" });
       rt.db.run("insert into items (number, content_type, title) values (?, 'censored', '片一')", ["ABC-001"]);
@@ -2263,7 +2263,7 @@ describe("PWA: 图标、manifest 与公开静态路由", () => {
     const token = generateLanToken();
     // 这些请求要么只碰固定常量, 要么在鉴权阶段被挡下, 不会碰 DB, 用最小桩即可
     const rt = { db: { all: () => [], get: () => null } } as never;
-    const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+    const info = await startLanServer(rt, { token, port: 48626, portAttempts: 1, host: "127.0.0.1" });
     try {
       const base = `http://127.0.0.1:${info.port}`;
 
@@ -2459,7 +2459,7 @@ async function setupOne(root: string, number: string, ffmpegArgs: string[], ext 
   );
   const fileId = rt.db.get<{ id: number }>("select rowid as id from media_files where number = ?", [number])!.id;
   const token = generateLanToken();
-  const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+  const info = await startLanServer(rt, { token, port: 48627, portAttempts: 1, host: "127.0.0.1" });
   return { rt, info, base: `http://127.0.0.1:${info.port}`, auth: `token=${encodeURIComponent(token)}`, fileId };
 }
 
@@ -2559,7 +2559,7 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
     const movies = join(root!, "movies");
     const library = createLibrary(rt.db, { name: "片库", root: movies, domain: "av" });
     const token = generateLanToken();
-    const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+    const info = await startLanServer(rt, { token, port: 48628, portAttempts: 1, host: "127.0.0.1" });
     const base = `http://127.0.0.1:${info.port}`;
     const auth = `token=${encodeURIComponent(token)}`;
     const add = async (number: string, args: string[]): Promise<number | null> => {
@@ -2787,7 +2787,7 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
     const movies = join(root!, "movies");
     const library = createLibrary(rt.db, { name: "片库", root: movies, domain: "av" });
     const token = generateLanToken();
-    const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+    const info = await startLanServer(rt, { token, port: 48629, portAttempts: 1, host: "127.0.0.1" });
     const base = `http://127.0.0.1:${info.port}`;
     const auth = `token=${encodeURIComponent(token)}`;
     const ids: number[] = [];
@@ -3354,7 +3354,7 @@ describe("阶段 4: 播放诊断纯函数与配置 (可选硬件转码)", () => 
     expect(authorizeLanRequest(`/api/playback-info?fileId=1&token=${encodeURIComponent(token)}`, token)).toBe(true);
     expect(authorizeLanRequest("/api/playback-info?fileId=1", token)).toBe(false);
     const rt = { db: { all: () => [], get: () => null }, settings: {} } as never;
-    const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+    const info = await startLanServer(rt, { token, port: 48630, portAttempts: 1, host: "127.0.0.1" });
     try {
       const base = `http://127.0.0.1:${info.port}`;
       const auth = `token=${encodeURIComponent(token)}`;

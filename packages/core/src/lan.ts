@@ -34,11 +34,19 @@ import {
   type HardwareEncoder,
 } from "./hardware-encode";
 import type { Runtime } from "./runtime";
-import { normalizeLanPort } from "./config";
 import {
   buildLanStartFailureMessage,
+  buildOldKuraCleanupFailureMessage,
+  collectProtectedPids,
+  decideOldKuraCleanup,
   diagnoseWindowsLanPortOccupancy,
+  resolveLanCleanupTimeouts,
+  terminateLanProcess,
+  type LanCleanupTimeouts,
   type LanPortOccupant,
+  type OldKuraCleanupTarget,
+  type TerminateLanProcessContext,
+  type TerminateLanProcessResult,
 } from "./lan-port-diagnostic";
 import { listLibraries } from "./db/rows";
 import { CONTENT_TYPES, CONTENT_TYPE_LABEL, DOMAIN_LABEL } from "./domain/types";
@@ -2625,23 +2633,41 @@ export interface LanServerInfo {
 
 export interface StartLanServerOptions {
   token: string;
-  /** 固定范围起始端口; 缺省 DEFAULT_LAN_PORT。传 0 = 直接让系统分配端口。 */
+  /**
+   * 起始端口; 缺省 DEFAULT_LAN_PORT (48620)。只供测试/内部覆盖, 必须是 1–65535
+   * 的整数 (传 0 明确拒绝, 不允许系统随机/临时端口)。
+   */
   port?: number;
-  /** 固定范围尝试个数; 缺省 LAN_PORT_ATTEMPTS。 */
+  /** 连续尝试个数; 缺省 LAN_PORT_ATTEMPTS (20)。 */
   portAttempts?: number;
-  /** 已保存的优先端口 (1024–65535); 非法值忽略, 失败后再走固定范围与系统分配。 */
-  preferredPort?: number | null;
   host?: string;
-  /** 固定范围全部失败后是否让系统分配端口; 默认 true。 */
-  fallbackToEphemeral?: boolean;
   /** 测试注入: 实际监听实现 (默认 node server.listen)。 */
   listen?: (server: Server, port: number, host: string) => Promise<void>;
-  /** 测试注入: 平台判断/端口占用诊断; 默认仅 win32 做有界 netstat/tasklist。 */
+  /** 平台判断/端口占用诊断; 默认仅 win32 做有界 netstat/tasklist。 */
   platform?: NodeJS.Platform;
+  /** 测试注入: 只读诊断占用者。 */
   diagnosePortOccupancy?: (input: {
     ports: readonly number[];
     platform: NodeJS.Platform;
   }) => Promise<LanPortOccupant[] | null>;
+  /**
+   * 调试/仅诊断模式传 false: 确认旧 Kura 时只给清晰错误, 不结束进程。
+   * 默认 true (仅确认是 Kura 且不在保护名单时才会结束)。
+   */
+  allowTerminateOldKura?: boolean;
+  /** 测试注入: 当前进程 PID; 默认 process.pid。 */
+  selfPid?: number;
+  /** 测试注入: 父进程 PID (沿此向上收集祖先进程); 默认 process.ppid。 */
+  parentPid?: number;
+  /** 测试注入: 保护 PID 集合 (当前/父/祖先进程与系统 PID); 默认自动收集。 */
+  protectedPids?: readonly number[];
+  /** 测试注入: 结束已确认旧 Kura 进程; 默认按平台先优雅再强制。 */
+  terminateOldKura?: (
+    target: OldKuraCleanupTarget,
+    context: TerminateLanProcessContext,
+  ) => Promise<TerminateLanProcessResult>;
+  /** 清理各阶段超时 (有界); 测试可缩短。 */
+  cleanup?: Partial<LanCleanupTimeouts>;
 }
 
 function listen(server: Server, port: number, host: string): Promise<void> {
@@ -2681,42 +2707,58 @@ interface FixedPortPlan {
   ports: number[];
   rangeStart: number;
   rangeEnd: number;
-  preferredPort: number | null;
-}
-
-/** 候选顺序: 已保存优先端口 → 固定范围 (默认 48620–48639) → 系统分配 0。 */
-function planFixedPorts(options: StartLanServerOptions): FixedPortPlan {
-  const attempts = options.portAttempts ?? LAN_PORT_ATTEMPTS;
-  if (!Number.isInteger(attempts) || attempts < 0) {
-    throw new AppError("局域网播放端口尝试次数无效", EXIT.INTERNAL);
-  }
-  const explicit = options.port;
-  if (explicit !== undefined && (!Number.isInteger(explicit) || explicit < 0 || explicit > 65535)) {
-    throw new AppError("局域网播放端口参数无效", EXIT.INTERNAL);
-  }
-  const preferred = normalizeLanPort(options.preferredPort);
-  // port=0 是"直接让系统给一个可用端口"的老用法 (测试也依赖), 不再叠默认范围。
-  if (explicit === 0) {
-    return { ports: [0], rangeStart: 0, rangeEnd: 0, preferredPort: null };
-  }
-  const rangeStart = explicit ?? DEFAULT_LAN_PORT;
-  const range: number[] = [];
-  for (let i = 0; i < attempts; i++) {
-    const port = rangeStart + i;
-    if (port > 65535) break;
-    if (port >= 1) range.push(port);
-  }
-  const rangeEnd = range.length > 0 ? range[range.length - 1]! : rangeStart - 1;
-  const ports = preferred !== null ? [preferred, ...range.filter((port) => port !== preferred)] : range;
-  return { ports, rangeStart, rangeEnd, preferredPort: preferred };
 }
 
 /**
- * 启动内嵌服务。
+ * 固定端口计划: 默认 48620–48639, 顺序不变; 不生成范围外的系统/随机端口。
+ * `port` 只作显式覆盖 (测试/自定义起始端口), 0 与非法值直接拒绝。
+ */
+function planFixedPorts(options: StartLanServerOptions): FixedPortPlan {
+  const attempts = options.portAttempts ?? LAN_PORT_ATTEMPTS;
+  if (!Number.isInteger(attempts) || attempts < 1) {
+    throw new AppError("局域网播放端口尝试次数无效", EXIT.INTERNAL);
+  }
+  const explicit = options.port;
+  let rangeStart: number;
+  if (explicit === undefined) {
+    rangeStart = DEFAULT_LAN_PORT;
+  } else {
+    if (!Number.isInteger(explicit) || explicit < 1 || explicit > 65535) {
+      throw new AppError("局域网播放端口参数无效", EXIT.INTERNAL);
+    }
+    rangeStart = explicit;
+  }
+  const ports: number[] = [];
+  for (let i = 0; i < attempts; i++) {
+    const port = rangeStart + i;
+    if (port > 65535) break;
+    ports.push(port);
+  }
+  if (ports.length === 0) throw new AppError("局域网播放端口参数无效", EXIT.INTERNAL);
+  return { ports, rangeStart: ports[0]!, rangeEnd: ports[ports.length - 1]! };
+}
+
+async function diagnoseSafe(
+  diagnose: (input: { ports: readonly number[]; platform: NodeJS.Platform }) => Promise<LanPortOccupant[] | null>,
+  ports: readonly number[],
+  platform: NodeJS.Platform,
+): Promise<LanPortOccupant[] | null> {
+  try {
+    return await diagnose({ ports, platform });
+  } catch {
+    // 诊断失败静默降级, 不阻塞固定范围继续尝试/最终报错。
+    return null;
+  }
+}
+
+/**
+ * 启动内嵌服务 (ADR 0012 / ADR 0022)。
  *
- * 端口选择: 优先已保存端口 (ADR 0022) → 默认 48620–48639 (兼容旧行为) →
- * 固定范围全部 EADDRINUSE/EACCES 时让操作系统分配可用端口。绑定始终只监听 host
- * (默认 0.0.0.0), token 鉴权/白名单/路由不变; 返回和 URL 都使用实际端口。
+ * 端口只走固定范围: 默认 48620–48639 顺序尝试, 尽量总是用 48620 让手机既有地址可用;
+ * 不再回退系统随机/临时端口。某个候选端口 EADDRINUSE/EACCES 时做一次有界只读诊断:
+ * 若确认是旧 Kura 进程 (非当前/父祖先/系统 PID), 先优雅后强制结束它, 再从范围第一个
+ * 端口 (优先 48620) 重试并验证可正常监听; 非 Kura/未知进程与系统保留端口绝不结束,
+ * 只给清晰诊断。token 鉴权/白名单/只读边界不变。
  */
 export async function startLanServer(
   rt: Runtime,
@@ -2732,7 +2774,28 @@ export async function startLanServer(
   const token = options.token;
   const listenImpl = options.listen ?? listen;
   const platform = options.platform ?? process.platform;
-  const fallbackToEphemeral = options.fallbackToEphemeral !== false && !(plan.ports.length === 1 && plan.ports[0] === 0);
+  const allowTerminate = options.allowTerminateOldKura !== false;
+  const selfPid = options.selfPid ?? process.pid;
+  const cleanupTimeouts = resolveLanCleanupTimeouts(options.cleanup);
+  const diagnose =
+    options.diagnosePortOccupancy ??
+    ((input: { ports: readonly number[]; platform: NodeJS.Platform }) =>
+      diagnoseWindowsLanPortOccupancy({
+        ports: input.ports,
+        platform: input.platform,
+        timeoutMs: cleanupTimeouts.diagnoseTimeoutMs,
+      }));
+  const terminateOldKura =
+    options.terminateOldKura ??
+    ((target: OldKuraCleanupTarget, context: TerminateLanProcessContext) =>
+      terminateLanProcess(target.pid, {
+        platform: context.platform,
+        processName: target.processName,
+        commandTimeoutMs: context.commandTimeoutMs,
+        gracefulTimeoutMs: context.gracefulTimeoutMs,
+        forceTimeoutMs: context.forceTimeoutMs,
+        pollIntervalMs: context.pollIntervalMs,
+      }));
 
   const createLanHttpServer = (): Server =>
     createServer((req, res) => {
@@ -2779,58 +2842,125 @@ export async function startLanServer(
   };
 
   let lastCode: string | undefined;
-  for (const port of plan.ports) {
+  let cleanupRounds = 0;
+  // undefined = 还没诊断过; null = 诊断失败/不可用; 数组 = 最近一次诊断结果。
+  let latestOccupants: LanPortOccupant[] | null | undefined;
+  let index = 0;
+
+  while (index < plan.ports.length) {
+    const port = plan.ports[index]!;
     const server = createLanHttpServer();
+    let listenError: unknown = null;
     try {
       await listenImpl(server, port, host);
     } catch (err) {
-      lastCode = errorCode(err);
-      discardServer(server);
-      if (lastCode === "EADDRINUSE" || lastCode === "EACCES") continue;
-      throw err;
+      listenError = err;
     }
-    return succeed(server, port);
-  }
-
-  // 固定端口/优先端口全失败后, 先不 await 诊断 (诊断绝不能拖慢系统端口回退)。
-  const portsForDiagnostic = plan.ports.filter((port) => port > 0);
-  let diagnosticPromise: Promise<LanPortOccupant[] | null> | null = null;
-  if (portsForDiagnostic.length > 0) {
-    const diagnose = options.diagnosePortOccupancy
-      ?? ((input: { ports: readonly number[]; platform: NodeJS.Platform }) =>
-        diagnoseWindowsLanPortOccupancy({ ports: input.ports, platform: input.platform }));
-    diagnosticPromise = Promise.resolve()
-      .then(() => diagnose({ ports: portsForDiagnostic, platform }))
-      .catch(() => null);
-  }
-
-  if (fallbackToEphemeral) {
-    const server = createLanHttpServer();
-    try {
-      await listenImpl(server, 0, host);
-      // 系统分配成功: 不等待诊断 (有界后台自然结束), 直接用实际端口返回。
-      return succeed(server, 0);
-    } catch (err) {
-      lastCode = errorCode(err) ?? lastCode;
-      discardServer(server);
+    if (listenError === null) {
+      return succeed(server, port);
     }
+
+    lastCode = errorCode(listenError) ?? lastCode;
+    discardServer(server);
+    if (lastCode !== "EADDRINUSE" && lastCode !== "EACCES") throw listenError;
+
+    if (cleanupRounds < 1) {
+      cleanupRounds += 1;
+      const occupants = await diagnoseSafe(diagnose, plan.ports, platform);
+      latestOccupants = occupants;
+      if (occupants && occupants.length > 0) {
+        // 只有存在可能是 Kura 的候选时才收集父/祖先进程链 (Windows 上有界), 避免每次冲突都耗时。
+        const hasKuraCandidate = occupants.some((occupant) => occupant.kind === "kura");
+        const protectedPids =
+          options.protectedPids ??
+          (hasKuraCandidate
+            ? await collectProtectedPids({
+                selfPid,
+                parentPid: options.parentPid ?? process.ppid,
+                platform,
+                timeoutMs: cleanupTimeouts.diagnoseTimeoutMs,
+              })
+            : [selfPid, process.ppid]);
+        const decision = decideOldKuraCleanup({
+          occupants,
+          selfPid,
+          protectedPids,
+          allowTerminate,
+        });
+        if (decision.refused.length > 0) {
+          const first = decision.refused[0]!;
+          throw new AppError(
+            buildOldKuraCleanupFailureMessage({ targets: decision.refused, reason: first.reason }),
+            EXIT.RETRYABLE,
+            {
+              rangeStart: plan.rangeStart,
+              rangeEnd: plan.rangeEnd,
+              ...(lastCode ? { code: lastCode } : {}),
+              pids: decision.refused.map((target) => target.pid),
+            },
+          );
+        }
+        if (decision.targets.length > 0) {
+          const failures: Array<{ target: OldKuraCleanupTarget; result: TerminateLanProcessResult }> = [];
+          for (const target of decision.targets) {
+            let result: TerminateLanProcessResult;
+            try {
+              result = await terminateOldKura(target, {
+                platform,
+                processName: target.processName,
+                commandTimeoutMs: cleanupTimeouts.commandTimeoutMs,
+                gracefulTimeoutMs: cleanupTimeouts.gracefulTimeoutMs,
+                forceTimeoutMs: cleanupTimeouts.forceTimeoutMs,
+                pollIntervalMs: cleanupTimeouts.pollIntervalMs,
+              });
+            } catch {
+              result = { pid: target.pid, ok: false, method: "none", reason: "failed" };
+            }
+            if (!result.ok) failures.push({ target, result });
+          }
+          if (failures.length > 0) {
+            throw new AppError(
+              buildOldKuraCleanupFailureMessage({
+                targets: failures.map((failure) => failure.target),
+                reason: "terminate-failed",
+                detail: failures[0]!.result.reason ?? "failed",
+              }),
+              EXIT.RETRYABLE,
+              {
+                rangeStart: plan.rangeStart,
+                rangeEnd: plan.rangeEnd,
+                ...(lastCode ? { code: lastCode } : {}),
+                pids: failures.map((failure) => failure.target.pid),
+              },
+            );
+          }
+          // 旧 Kura 已退出: 丢弃旧诊断, 从固定范围的第一个端口 (优先 48620) 重试并验证能监听。
+          latestOccupants = undefined;
+          index = 0;
+          continue;
+        }
+      }
+    }
+    index += 1;
   }
 
-  const occupants = diagnosticPromise ? await diagnosticPromise : null;
-  const explicitEphemeral = plan.ports.length === 1 && plan.ports[0] === 0;
+  if (latestOccupants === undefined) {
+    latestOccupants = await diagnoseSafe(diagnose, plan.ports, platform);
+  }
+  const occupants = latestOccupants ?? [];
   const message = buildLanStartFailureMessage({
-    preferredPort: plan.preferredPort,
-    rangeStart: explicitEphemeral ? 0 : plan.rangeStart,
-    rangeEnd: explicitEphemeral ? -1 : plan.rangeEnd,
-    systemPortTried: fallbackToEphemeral || explicitEphemeral,
+    rangeStart: plan.rangeStart,
+    rangeEnd: plan.rangeEnd,
     lastCode,
-    occupants: occupants ?? [],
+    occupants,
+    platform,
+    cleanupAttempted: cleanupRounds > 0,
   });
   throw new AppError(message, EXIT.RETRYABLE, {
     startPort: plan.rangeStart,
     attempts: plan.ports.length,
     ...(lastCode ? { code: lastCode } : {}),
-    ...(occupants && occupants.length > 0
+    ...(occupants.length > 0
       ? {
           occupants: occupants.map((occupant) => ({
             pid: occupant.pid,

@@ -45,18 +45,38 @@ export type {
 export {
   buildLanPortOccupants,
   buildLanStartFailureMessage,
+  buildOldKuraCleanupFailureMessage,
   classifyLanPortProcessName,
+  collectProtectedPids,
+  decideOldKuraCleanup,
   diagnoseWindowsLanPortOccupancy,
+  parseLinuxProcStatParentPid,
   parseWindowsNetstatListeners,
   parseWindowsTasklistProcesses,
+  resolveLanCleanupTimeouts,
   sanitizeProcessName,
+  SYSTEM_PIDS,
+  terminateLanProcess,
 } from "./lan-port-diagnostic";
 export type {
+  CollectProtectedPidsOptions,
   ExecFileText,
+  LanCleanupTimeouts,
   LanPortDiagnosticOptions,
   LanPortOccupant,
   LanPortProcessKind,
   LanStartFailureInput,
+  OldKuraCleanupDecision,
+  OldKuraCleanupFailureReason,
+  OldKuraCleanupRefusalReason,
+  OldKuraCleanupRefused,
+  OldKuraCleanupTarget,
+  TerminateFailureDetail,
+  TerminateFailureReason,
+  TerminateLanProcessContext,
+  TerminateLanProcessOptions,
+  TerminateLanProcessResult,
+  TerminateMethod,
   WindowsPortListener,
 } from "./lan-port-diagnostic";
 export {
@@ -81,7 +101,7 @@ export type {
   RecordPlaybackInput,
 } from "./playback";
 export { resolveLlm, resolveTmdbEnv, translateEnabled } from "./config";
-export { AUTO_PROXY, DEFAULT_SCRAPE_CONCURRENCY, EMPTY_SETTINGS, MAX_LAN_PORT, MAX_SCRAPE_CONCURRENCY, MIN_LAN_PORT, isDmmConfigured, isValidLanPort, loadSettings, maskSecret, maskSettings, normalizeCookie, normalizeLanPort, normalizeScrapeConcurrency, proxyCandidates, resetProxyCache, resolveDmmEnv, resolveJavdbCookie, resolveProxy, resolveProxyUrl, saveSettings, settingsPath } from "./config";
+export { AUTO_PROXY, DEFAULT_SCRAPE_CONCURRENCY, EMPTY_SETTINGS, MAX_SCRAPE_CONCURRENCY, isDmmConfigured, loadSettings, maskSecret, maskSettings, normalizeCookie, normalizeScrapeConcurrency, proxyCandidates, resetProxyCache, resolveDmmEnv, resolveJavdbCookie, resolveProxy, resolveProxyUrl, saveSettings, settingsPath } from "./config";
 export type { ProbeOptions } from "./config";
 export type { Settings } from "./config";
 export type { Paths } from "./paths";

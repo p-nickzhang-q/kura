@@ -168,7 +168,6 @@ let settings: Settings = {
   lanPlay: false,
   lanHardwareTranscode: false,
   lanToken: "",
-  lanPort: null,
 };
 
 /** 手机局域网播放: 只在主进程里跑的只读 HTTP 服务 (ADR 0012 / ADR 0022)。 */
@@ -197,6 +196,10 @@ function getLanService(): LanServiceController {
       onSettings: (next) => {
         settings = next;
         if (runtime) runtime.settings = next;
+      },
+      // 调试/未打包开发模式或 KURA_LAN_NO_KILL=1: 只给占用诊断, 不结束任何旧进程。
+      serverOverrides: {
+        allowTerminateOldKura: app.isPackaged && process.env.KURA_LAN_NO_KILL !== "1",
       },
     });
   }

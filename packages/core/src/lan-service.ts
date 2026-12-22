@@ -1,17 +1,17 @@
 import { AppError, EXIT } from "./exit";
-import { loadSettings, normalizeLanPort, saveSettings, type Settings } from "./config";
+import { loadSettings, saveSettings, type Settings } from "./config";
 import { generateLanToken, startLanServer, type LanServerInfo, type StartLanServerOptions } from "./lan";
 import type { Paths } from "./paths";
 import type { Runtime } from "./runtime";
 
 /**
- * 手机局域网播放服务的生命周期管理器 (ADR 0022)。
+ * 手机局域网播放服务的生命周期管理器 (ADR 0012 / ADR 0022)。
  *
  * 所有 start/stop 串行排队:
  * - 启动未完成时再点开启不会建出第二个 server;
  * - 启动未完成时关闭会等它完成再真正关闭, 不会留下晚到 listener;
  * - 旧 server 永远先关掉才轮到新 server, 不会出现"旧 server 覆盖新 server";
- * - 启动成功持久化实际端口 (失败只降级, 不影响本次运行); 关闭开关不清端口;
+ * - 只持久化开关 lanPlay 与 token, 不持久化端口 (端口固定范围 48620–48639);
  * - dispose (退出/关窗) 立刻关当前 server, 晚到的启动结果也直接关闭。
  */
 export interface LanServiceSnapshot {
@@ -24,19 +24,10 @@ export interface LanServiceSnapshot {
 
 export interface LanSettingsPatch {
   lanPlay?: boolean;
-  lanPort?: number | null;
   lanToken?: string;
 }
 
-export interface LanServerOverrides {
-  host?: string;
-  port?: number;
-  portAttempts?: number;
-  fallbackToEphemeral?: boolean;
-  listen?: StartLanServerOptions["listen"];
-  platform?: NodeJS.Platform;
-  diagnosePortOccupancy?: StartLanServerOptions["diagnosePortOccupancy"];
-}
+export type LanServerOverrides = Partial<Omit<StartLanServerOptions, "token">>;
 
 export interface LanServiceOptions {
   runtime: Runtime;
@@ -45,7 +36,7 @@ export interface LanServiceOptions {
   load?: (paths: Paths) => Settings;
   save?: (paths: Paths, patch: LanSettingsPatch) => Settings;
   generateToken?: () => string;
-  /** 只给测试缩小绑定地址/端口; 生产不传。 */
+  /** 启动参数覆盖 (测试缩小/模拟; 生产传清理策略 allowTerminateOldKura)。 */
   serverOverrides?: LanServerOverrides;
   /** 配置保存成功后同步宿主内存 (main.ts 的 settings / rt.settings)。 */
   onSettings?: (next: Settings) => void;
@@ -156,9 +147,7 @@ export class LanServiceController {
     if (this.server) {
       this.error = null;
       const current = this.load(this.rt.paths);
-      if (current.lanPlay !== true || normalizeLanPort(current.lanPort) !== this.server.port) {
-        this.persist({ lanPlay: true, lanPort: this.server.port });
-      }
+      if (current.lanPlay !== true) this.persist({ lanPlay: true });
       return this.snapshot();
     }
     let started: LanServerInfo | null = null;
@@ -169,7 +158,6 @@ export class LanServiceController {
       started = await this.startServerFn(this.rt, {
         ...this.serverOverrides,
         token,
-        preferredPort: normalizeLanPort(current.lanPort),
       });
       if (this.disposed) {
         await safeClose(started);
@@ -177,7 +165,7 @@ export class LanServiceController {
       }
       this.server = started;
       this.error = null;
-      this.persist({ lanPlay: true, lanPort: started.port });
+      this.persist({ lanPlay: true });
     } catch (err) {
       if (started) await safeClose(started);
       this.server = null;
@@ -194,7 +182,6 @@ export class LanServiceController {
     const current = this.server;
     this.server = null;
     if (current) await safeClose(current);
-    // 关闭开关不扑掉 lanPort: 下次开启继续优先用同一端口, 安卓 baseURL 不漂移。
     if (!this.disposed) this.persist({ lanPlay: false });
     return this.snapshot();
   }
