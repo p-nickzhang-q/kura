@@ -425,9 +425,21 @@ object PlaybackSourceLogic {
         SourcePath.HLS -> "兼容转码"
     }
 
-    fun playbackPath(file: MediaFile, path: SourcePath): String = when (path) {
+    /**
+     * 实际播放路径。HLS 可选携带绝对起点提示 `?start=<秒>`: 服务端据此从覆盖目标的
+     * 真实分段开始预取, 不先预取片头也不改变完整 VOD 时间轴; 旧服务端会忽略该 query,
+     * 旧客户端不带提示仍按 0 起播。start<=0/非法时不加参数。
+     */
+    fun playbackPath(file: MediaFile, path: SourcePath, startSec: Double = 0.0): String = when (path) {
         SourcePath.DIRECT -> "/video/${file.id}"
-        SourcePath.HLS -> "/hls/${file.id}/index.m3u8"
+        SourcePath.HLS -> {
+            val base = "/hls/${file.id}/index.m3u8"
+            if (startSec.isFinite() && startSec > 0.0) {
+                base + "?start=" + String.format(Locale.US, "%.3f", startSec)
+            } else {
+                base
+            }
+        }
     }
 
     /** 顶部质量胶囊: 自动模式带「自动 · 」前缀并显示实际路径; 强制模式显示所选路径。 */

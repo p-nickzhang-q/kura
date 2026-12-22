@@ -162,8 +162,10 @@ class PlayerController(
 
     private var scrubStartAbs = 0.0
     private var scrubWasPlaying = false
-    private var timelineDragWasPlaying = false
-    private var lastTimelineSeekAt = 0L
+    private val timelineDragState = PlaybackLogic.TimelineDragState()
+    private val pendingSeekState = PlaybackLogic.PendingSeekState()
+    private var pendingSeekJob: Job? = null
+    private var pendingSeekPreview by mutableStateOf<Double?>(null)
 
     private var releasedByStop = false
     private var resumePositionAfterStop = 0.0
@@ -180,8 +182,8 @@ class PlayerController(
         return if (fallback.isFinite() && fallback > 0) fallback else 0.0
     }
 
-    /** 画面上显示的绝对秒: 拖动预览/中间态优先于播放器当前位置。 */
-    fun displayPosition(): Double = timelinePreview ?: scrubTarget ?: positionSec
+    /** 画面上显示的绝对秒: 拖动/连续 ±10 预览优先于播放器当前位置。 */
+    fun displayPosition(): Double = timelinePreview ?: scrubTarget ?: pendingSeekPreview ?: positionSec
 
     /** 当前实际播放位置 (scrub 起点)。 */
     fun currentAbsPosition(): Double {
@@ -262,7 +264,13 @@ class PlayerController(
                     if (p != null && !p.playWhenReady) playIntent = false
                     // 只有真正暂停 (playWhenReady=false) 才落盘; 缓冲中不算暂停。
                     if (!ended && p != null && !p.playWhenReady && playbackState == Player.STATE_READY) {
-                        flushProgress(force = true)
+                        if (pendingSeekState.target != null) {
+                            // 暂停前先落定待提交的 ±10 目标 (保持暂停), 不把旧位置写进进度。
+                            flushPendingSeek(wasPlayingOverride = false)
+                            scheduleSeekSave()
+                        } else {
+                            flushProgress(force = true)
+                        }
                     }
                     showControls()
                 }
@@ -368,6 +376,8 @@ class PlayerController(
         keepDurationSec: Double = 0.0,
     ) {
         app.config ?: return
+        cancelPendingSeek()
+        timelineDragState.cancel()
         if (flushPrevious) flushProgress(force = true)
         selectionJob?.cancel()
         selectionJob = null
@@ -448,6 +458,9 @@ class PlayerController(
         keepDurationSec: Double = 0.0,
     ) {
         val cfg = app.config ?: return
+        cancelPendingSeek()
+        timelineDragState.cancel()
+        timelinePreview = null
         val p = ensurePlayer()
         playbackToken += 1
         val token = playbackToken
@@ -475,7 +488,7 @@ class PlayerController(
         bufferedPositionSec = 0.0
         playIntent = autoPlay
 
-        val url = authUrl(cfg.baseUrl, cfg.token, PlaybackSourceLogic.playbackPath(file, path))
+        val url = authUrl(cfg.baseUrl, cfg.token, PlaybackSourceLogic.playbackPath(file, path, start))
         val mediaItem = MediaItem.fromUri(url)
         val source: MediaSource? = if (path == SourcePath.HLS) {
             hlsSourceFactory?.createMediaSource(mediaItem)
@@ -507,15 +520,18 @@ class PlayerController(
         updateFromPlayer()
     }
 
-    /** 当前失败/切换时保留的绝对进度: 未 READY 时保留请求起点, 不用播放器 0 覆盖。 */
+    /** 当前失败/切换时保留的绝对进度: 待提交目标优先, 未 READY 时保留请求起点, 不用播放器 0 覆盖。 */
     private fun captureSwitchPosition(): Double {
+        val pending = pendingSeekState.target
+        val duration = currentDuration()
+        if (pending != null && duration > 0) return pending.coerceIn(0.0, duration)
         val p = player
         val playerPos = if (p != null && p.playbackState != Player.STATE_IDLE) p.currentPosition / 1000.0 else null
         return PlaybackSourceLogic.switchPosition(
             readyForProgress = readyForProgress,
             playerPositionSec = playerPos,
             currentPositionSec = positionSec,
-            durationSec = currentDuration(),
+            durationSec = duration,
         )
     }
 
@@ -631,8 +647,10 @@ class PlayerController(
         val failure = classifyFailure(error)
         val reason = PlaybackSourceLogic.describeFailure(path, failure)
         failureReasons[path] = reason
-        // 失败点也保留（READY 后用播放器当前位置；未 READY 保留请求起点），供重试/回退使用。
-        positionSec = captureSwitchPosition()
+        // 失败点也保留（待提交目标优先；READY 后用播放器当前位置；未 READY 保留请求起点），供重试/回退使用。
+        val failurePos = captureSwitchPosition()
+        positionSec = failurePos
+        cancelPendingSeek()
         val cfg = app.config
         if (path == SourcePath.HLS && file.hls == null && cfg != null &&
             failure.kind == FailureKind.HTTP &&
@@ -656,7 +674,7 @@ class PlayerController(
         )
         if (next != null) {
             markAttempt(next)
-            val pos = captureSwitchPosition()
+            val pos = failurePos
             val auto = playIntent
             val keepDur = durationSec
             errorMessage = null
@@ -670,6 +688,7 @@ class PlayerController(
             )
             return
         }
+        cancelPendingSeek()
         isBuffering = false
         isPlaying = false
         errorMessage = if (attemptedOrder.size > 1) {
@@ -736,12 +755,83 @@ class PlayerController(
         )
     }
 
+    private fun cancelPendingSeek() {
+        pendingSeekJob?.cancel()
+        pendingSeekJob = null
+        pendingSeekState.clear()
+        pendingSeekPreview = null
+    }
+
+    private fun isTargetBufferedNow(target: Double, current: Double): Boolean {
+        val p = player ?: return false
+        if (activePath == null) return false
+        val raw = p.bufferedPosition / 1000.0
+        val buffered = when {
+            raw.isFinite() && bufferedPositionSec > 0.0 -> maxOf(bufferedPositionSec, raw)
+            raw.isFinite() -> raw
+            else -> bufferedPositionSec
+        }
+        return PlaybackLogic.isForwardTargetBuffered(current, buffered, target)
+    }
+
+    private fun schedulePendingSeek() {
+        pendingSeekJob?.cancel()
+        val token = playbackToken
+        pendingSeekJob = mainScope.launch {
+            delay(PlaybackLogic.SEEK_COALESCE_MS)
+            pendingSeekJob = null
+            if (token != playbackToken || !hasSource || activePath == null) {
+                pendingSeekState.clear()
+                pendingSeekPreview = null
+                return@launch
+            }
+            val taken = pendingSeekState.take() ?: return@launch
+            pendingSeekPreview = null
+            if (currentDuration() > 0) seekTo(taken.first, wasPlaying = taken.second)
+        }
+    }
+
+    private fun flushPendingSeek(wasPlayingOverride: Boolean? = null): Boolean {
+        val taken = pendingSeekState.take()
+        pendingSeekJob?.cancel()
+        pendingSeekJob = null
+        pendingSeekPreview = null
+        if (taken == null) return false
+        if (activePath != null && currentDuration() > 0) {
+            val was = wasPlayingOverride ?: taken.second
+            seekTo(taken.first, wasPlaying = was)
+            return true
+        }
+        return false
+    }
+
+    /** 连续 ±10s: 缓冲内立即跳; 缓冲外把意图累加到预览目标, 短暂合并后只提交一次真实 seek。 */
     fun seekBy(deltaSec: Double) {
-        if (!hasSource) return
-        seekTo(currentAbsPosition() + deltaSec)
+        if (!hasSource || activePath == null) return
+        val p = player ?: return
+        val duration = currentDuration()
+        if (!duration.isFinite() || duration <= 0) return
+        if (scrubTarget != null || timelinePreview != null) return
+        val current = currentAbsPosition()
+        val playing = if (ended || p.playbackState == Player.STATE_ENDED) true else p.playWhenReady
+        val previewTarget = PlaybackLogic.accumulateSeekTarget(pendingSeekState.target, current, deltaSec, duration)
+        val buffered = isTargetBufferedNow(previewTarget, current)
+        val result = pendingSeekState.next(deltaSec, current, duration, buffered, playing)
+        if (result.immediate) {
+            pendingSeekJob?.cancel()
+            pendingSeekJob = null
+            pendingSeekPreview = null
+            seekTo(result.target, wasPlaying = result.wasPlaying)
+            showControls()
+            return
+        }
+        pendingSeekPreview = result.target
+        schedulePendingSeek()
+        showControls()
     }
 
     fun seekTo(target: Double, wasPlaying: Boolean? = null) {
+        cancelPendingSeek()
         if (activePath == null) return
         val p = player ?: return
         val duration = currentDuration()
@@ -807,6 +897,7 @@ class PlayerController(
     }
 
     fun beginScrub(startAbs: Double, wasPlaying: Boolean) {
+        cancelPendingSeek()
         scrubStartAbs = startAbs
         scrubWasPlaying = wasPlaying
         scrubTarget = startAbs
@@ -863,10 +954,14 @@ class PlayerController(
     /* ---------- 时间轴拖动 ---------- */
 
     fun beginTimelineDrag() {
-        if (currentDuration() <= 0) return
+        val duration = currentDuration()
+        if (duration <= 0) return
+        cancelPendingSeek()
         val p = player
-        timelineDragWasPlaying = p != null && p.playWhenReady && !ended
-        timelinePreview = positionSec
+        val wasPlaying = p != null && p.playWhenReady && !ended
+        // 按下/移动只更新预览, 不实际 seek; 松手时真实定位一次, 取消零次。
+        timelineDragState.begin(currentAbsPosition(), wasPlaying)
+        timelinePreview = timelineDragState.preview
         clearAutoHide()
         controlsHidden = false
     }
@@ -874,29 +969,23 @@ class PlayerController(
     fun updateTimelineDrag(ratio: Double) {
         val duration = currentDuration()
         if (duration <= 0) return
-        val target = ratio.coerceIn(0.0, 1.0) * duration
-        timelinePreview = target
-        val p = player ?: return
-        // 直连流上边拖边 seek, 80ms 节流; 松手时再做最终定位。
-        val now = System.currentTimeMillis()
-        if (now - lastTimelineSeekAt > 80) {
-            lastTimelineSeekAt = now
-            p.seekTo((PlaybackLogic.clampSeekTarget(target, duration) * 1000).toLong())
-        }
+        val preview = timelineDragState.update(ratio, duration) ?: return
+        timelinePreview = preview
     }
 
     fun endTimelineDrag() {
-        val target = timelinePreview
-        timelinePreview = null
         val duration = currentDuration()
-        if (target == null || duration <= 0) {
+        val commit = timelineDragState.commit(duration)
+        timelinePreview = null
+        if (commit == null) {
             showControls()
             return
         }
-        seekTo(target, wasPlaying = timelineDragWasPlaying)
+        seekTo(commit.target, wasPlaying = commit.wasPlaying)
     }
 
     fun cancelTimelineDrag() {
+        timelineDragState.cancel()
         timelinePreview = null
         showControls()
     }
@@ -980,7 +1069,7 @@ class PlayerController(
 
     private fun maybePeriodicSave() {
         if (!tracking || !readyForProgress) return
-        if (scrubTarget != null || timelinePreview != null) return
+        if (scrubTarget != null || timelinePreview != null || pendingSeekState.target != null) return
         val p = player ?: return
         if (!p.isPlaying || ended) return
         if (System.currentTimeMillis() - lastSaveAt < PlaybackLogic.SAVE_INTERVAL_MS) return
@@ -1052,7 +1141,7 @@ class PlayerController(
             delay(PlaybackLogic.SEEK_SAVE_DELAY_MS)
             seekSaveJob = null
             if (!tracking || !readyForProgress) return@launch
-            if (scrubTarget != null || timelinePreview != null) return@launch
+            if (scrubTarget != null || timelinePreview != null || pendingSeekState.target != null) return@launch
             saveCurrentProgress(force = true)
         }
     }
@@ -1086,6 +1175,9 @@ class PlayerController(
 
     /** 离开详情前调用: 保存最后位置后停止跟踪, 避免 dispose 时重复 POST。 */
     fun flushBeforeLeave() {
+        cancelPendingSeek()
+        timelineDragState.cancel()
+        timelinePreview = null
         flushProgress(force = true)
         stopProgressTracking()
         clearAutoHide()
@@ -1094,13 +1186,15 @@ class PlayerController(
 
     fun onHostStop() {
         if (releasedByStop) return
+        cancelPendingSeek()
+        timelineDragState.cancel()
+        timelinePreview = null
         flushProgress(force = true)
         resumePositionAfterStop = captureSwitchPosition()
         wasPlayingBeforeStop = !ended && playIntent
         stopProgressTracking()
         clearAutoHide()
         clearHud(immediate = true)
-        timelinePreview = null
         scrubTarget = null
         selectionJob?.cancel()
         selectionJob = null
@@ -1114,6 +1208,7 @@ class PlayerController(
     fun onHostStart() {
         if (!releasedByStop) return
         releasedByStop = false
+        cancelPendingSeek()
         val file = activeFile ?: return
         if (detail.item == null) return
         val keepDur = durationSec
@@ -1144,6 +1239,9 @@ class PlayerController(
     fun onHostDispose() {
         selectionJob?.cancel()
         selectionJob = null
+        cancelPendingSeek()
+        timelineDragState.cancel()
+        timelinePreview = null
         playbackToken += 1
         flushProgress(force = true)
         stopProgressTracking()

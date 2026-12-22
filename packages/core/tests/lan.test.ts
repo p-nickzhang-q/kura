@@ -73,6 +73,12 @@ import {
   renderLanPlayerPage,
   resolveRegisteredVideoPath,
   relativeSeekInBuffered,
+  SEEK_COALESCE_MS,
+  SEEK_STEP_SEC,
+  accumulateSeekTarget,
+  isForwardTargetBuffered,
+  pickHlsStartSegmentIndex,
+  normalizeKeyframePts,
   resetLanTranscodeCache,
   siblingProbeBinary,
   startLanServer,
@@ -1159,6 +1165,217 @@ describe("转码播放: 缓冲内秒跳", () => {
     expect(LAN_CONTROLS_AUTOHIDE_MS).toBe(3000);
     expect(LAN_TAP_TOGGLE_DELAY_MS).toBe(280);
     expect(LAN_HUD_FADE_MS).toBe(250);
+  });
+});
+
+describe("阶段 3: 连续 ±10s 合并、缓冲判定与 HLS 起点提示 (纯函数)", () => {
+  test("连续 ±10s: 用预览目标累加并钳制, 反向修正落在最终位置", () => {
+    expect(SEEK_COALESCE_MS).toBe(200);
+    expect(SEEK_STEP_SEC).toBe(10);
+    // 缓冲外: 从当前位置累加到预览目标
+    expect(accumulateSeekTarget(null, 100, 10, 600)).toBe(110);
+    expect(accumulateSeekTarget(110, 100, 10, 600)).toBe(120);
+    expect(accumulateSeekTarget(120, 100, -10, 600)).toBe(110);
+    // 尾部钳制后再反向, 基于钳制后的预览目标
+    expect(accumulateSeekTarget(null, 595, 10, 600)).toBe(599.9);
+    expect(accumulateSeekTarget(599.9, 595, 10, 600)).toBe(599.9);
+    expect(accumulateSeekTarget(599.9, 595, -10, 600)).toBe(589.9);
+    // 头部钳制
+    expect(accumulateSeekTarget(0, 5, -10, 600)).toBe(0);
+    // 非法输入安全回退
+    expect(accumulateSeekTarget(null, 100, Number.NaN, 600)).toBe(100);
+    expect(accumulateSeekTarget(null, 100, 10, 0)).toBe(0);
+    expect(accumulateSeekTarget(Number.NaN, Number.NaN, 10, 600)).toBe(10);
+  });
+
+  test("Android/ExoPlayer 只认 [current, buffered] 正向缓冲, 不假定未知历史缓冲", () => {
+    expect(isForwardTargetBuffered(100, 130, 110)).toBe(true);
+    expect(isForwardTargetBuffered(100, 130, 129.9)).toBe(true);
+    // 往回跳 (历史缓冲未知) 不能算已缓存
+    expect(isForwardTargetBuffered(100, 130, 90)).toBe(false);
+    expect(isForwardTargetBuffered(100, 130, 100)).toBe(true);
+    // 贴缓冲前沿/超出前沿不算
+    expect(isForwardTargetBuffered(100, 130, 130)).toBe(false);
+    expect(isForwardTargetBuffered(100, 130, 140)).toBe(false);
+    // 缓冲长度不足 2*tolerance / 非法值
+    expect(isForwardTargetBuffered(100, 100.05, 100.02)).toBe(false);
+    expect(isForwardTargetBuffered(Number.NaN, 130, 110)).toBe(false);
+    expect(isForwardTargetBuffered(100, Number.NaN, 110)).toBe(false);
+    expect(isForwardTargetBuffered(100, 130, Number.NaN)).toBe(false);
+  });
+
+  test("pickHlsStartSegmentIndex: 覆盖段边界/中间/长 GOP/超尾/非法", () => {
+    const fixed = [
+      { index: 0, startSec: 0, endSec: 4, durationSec: 4 },
+      { index: 1, startSec: 4, endSec: 8, durationSec: 4 },
+      { index: 2, startSec: 8, endSec: 12, durationSec: 4 },
+    ];
+    expect(pickHlsStartSegmentIndex(fixed, 0)).toBe(0);
+    expect(pickHlsStartSegmentIndex(fixed, 3.9)).toBe(0);
+    // 恰好落在段边界 → 下一段
+    expect(pickHlsStartSegmentIndex(fixed, 4)).toBe(1);
+    expect(pickHlsStartSegmentIndex(fixed, 8.0001)).toBe(2);
+    expect(pickHlsStartSegmentIndex(fixed, 11.9)).toBe(2);
+    // 超尾 → 最后一段 (不越界)
+    expect(pickHlsStartSegmentIndex(fixed, 12)).toBe(2);
+    expect(pickHlsStartSegmentIndex(fixed, 999)).toBe(2);
+    // 负数/NaN → 第一段
+    expect(pickHlsStartSegmentIndex(fixed, -5)).toBe(0);
+    expect(pickHlsStartSegmentIndex(fixed, Number.NaN)).toBe(0);
+    expect(pickHlsStartSegmentIndex([], 5)).toBe(0);
+    // 长 GOP 可变段长: [0,10) + [10,17)
+    const longGop = [
+      { index: 0, startSec: 0, endSec: 10, durationSec: 10 },
+      { index: 1, startSec: 10, endSec: 17, durationSec: 7 },
+    ];
+    expect(pickHlsStartSegmentIndex(longGop, 9.5)).toBe(0);
+    expect(pickHlsStartSegmentIndex(longGop, 10)).toBe(1);
+    expect(pickHlsStartSegmentIndex(longGop, 12.5)).toBe(1);
+    expect(pickHlsStartSegmentIndex(longGop, 17)).toBe(1);
+    expect(pickHlsStartSegmentIndex(longGop, 999)).toBe(1);
+  });
+
+  test("normalizeKeyframePts: 非零原始 PTS 归一化成从 0 起的时间轴", () => {
+    expect(normalizeKeyframePts([0, 2, 4], 0)).toEqual([0, 2, 4]);
+    expect(normalizeKeyframePts([10, 12, 14], 10)).toEqual([0, 2, 4]);
+    expect(normalizeKeyframePts([9.978, 12.1], 9.978)).toEqual([0, 2.122]);
+    // 负值/重复/非法过滤
+    expect(normalizeKeyframePts([-1, 10, 10.0004, 12], 10)).toEqual([0, 2]);
+    expect(normalizeKeyframePts([], 10)).toEqual([]);
+    expect(normalizeKeyframePts([5, 7], Number.NaN)).toEqual([5, 7]);
+    expect(normalizeKeyframePts([5, 7], null)).toEqual([5, 7]);
+  });
+});
+
+describe("阶段 3: 网页连续 ±10s 合并与时间轴拖动 (从渲染页面提取生产函数)", () => {
+  function extractFn(html: string, name: string): string {
+    const start = html.indexOf(`function ${name}(`);
+    expect(start).toBeGreaterThanOrEqual(0);
+    const end = html.indexOf("\n  }", start);
+    expect(end).toBeGreaterThan(start);
+    return html.slice(start, end + 4);
+  }
+  function buildHarness(html: string, opts: { mse: boolean; ranges: { start: number; end: number }[]; offset?: number }) {
+    const code = [
+      extractFn(html, "clampSeekTarget"),
+      extractFn(html, "relativeSeekInBuffered"),
+      extractFn(html, "accumulateSeekTarget"),
+      extractFn(html, "cancelPendingSeek"),
+      extractFn(html, "isTargetBufferedNow"),
+      extractFn(html, "requestSeekBy"),
+      extractFn(html, "flushPendingSeek"),
+    ].join("\n");
+    const calls: { target: number; wasPlaying: boolean | undefined }[] = [];
+    const pendingSeek = { timer: 0, target: null as number | null, wasPlaying: false };
+    const playerState = {
+      hasSrc: true,
+      scrubbing: false,
+      duration: 600,
+      offset: opts.offset ?? 0,
+      dragging: false,
+      mode: opts.mse ? "transcode" : "direct",
+    };
+    const player = {
+      paused: false,
+      ended: false,
+      buffered: {
+        length: opts.ranges.length,
+        start: (i: number) => opts.ranges[i]!.start,
+        end: (i: number) => opts.ranges[i]!.end,
+      },
+      currentTime: 0,
+    };
+    const current = { value: 100 };
+    const factory = new Function(
+      "pendingSeek", "playerState", "player", "seekTo", "showControls", "formatTime", "setTimeline",
+      "computeBuffered", "timeCurrent", "SEEK_COALESCE_MS", "isMseMode", "absCurrentTime",
+      code + "\nreturn { requestSeekBy, cancelPendingSeek, flushPendingSeek, pendingSeek };",
+    );
+    const api = factory(
+      pendingSeek,
+      playerState,
+      player,
+      (target: number, wasPlaying?: boolean) => { calls.push({ target, wasPlaying }); },
+      () => {},
+      (t: number) => String(t),
+      () => {},
+      () => 0,
+      { textContent: "" },
+      200,
+      () => opts.mse,
+      () => current.value,
+    ) as {
+      requestSeekBy: (delta: number) => void;
+      cancelPendingSeek: () => void;
+      flushPendingSeek: (was?: boolean) => boolean;
+      pendingSeek: { timer: number; target: number | null; wasPlaying: boolean };
+    };
+    return { api, calls, player, playerState, current };
+  }
+
+  test("页面脚本: 缓冲外连按 ±10 累加并钳制, 200ms 后只提交一次; 反向修正落在最终位置", async () => {
+    const html = renderLanPlayerPage("tok");
+    expect(html).toContain("SEEK_COALESCE_MS = 200");
+    expect(html).toContain("SEEK_STEP_SEC = 10");
+    const h = buildHarness(html, { mse: true, ranges: [{ start: 0, end: 30 }] });
+    h.current.value = 100;
+    h.api.requestSeekBy(10);
+    h.api.requestSeekBy(10);
+    h.api.requestSeekBy(-10);
+    expect(h.api.pendingSeek.target).toBe(110);
+    expect(h.calls.length).toBe(0);
+    await sleep(260);
+    expect(h.calls.length).toBe(1);
+    expect(h.calls[0]!.target).toBe(110);
+    expect(h.calls[0]!.wasPlaying).toBe(true);
+  });
+
+  test("页面脚本: 缓冲内立即跳 (不合并), 缓冲外多次快进只触发一次请求/重建", async () => {
+    const html = renderLanPlayerPage("tok");
+    // 缓冲内: target 110 在 [0,130] 内 → 立即一次
+    const inside = buildHarness(html, { mse: true, ranges: [{ start: 0, end: 130 }] });
+    inside.current.value = 100;
+    inside.api.requestSeekBy(10);
+    expect(inside.calls.length).toBe(1);
+    expect(inside.calls[0]!.target).toBe(110);
+    expect(inside.api.pendingSeek.target).toBeNull();
+
+    // 缓冲外: 连按 3 次只提交 1 次 (生产路径里对应 1 次 MSE 重建/HTTP 请求)
+    const outside = buildHarness(html, { mse: true, ranges: [{ start: 0, end: 30 }] });
+    outside.current.value = 100;
+    outside.api.requestSeekBy(10);
+    outside.api.requestSeekBy(10);
+    outside.api.requestSeekBy(10);
+    await sleep(260);
+    expect(outside.calls.length).toBe(1);
+    expect(outside.calls[0]!.target).toBe(130);
+    // 取消/暂停落定: 待提交目标可取消, 暂停时 flush 保持暂停意图
+    const paused = buildHarness(html, { mse: true, ranges: [{ start: 0, end: 30 }] });
+    paused.player.paused = true;
+    paused.current.value = 100;
+    paused.api.requestSeekBy(10);
+    expect(paused.api.pendingSeek.wasPlaying).toBe(false);
+    expect(paused.api.flushPendingSeek(false)).toBe(true);
+    expect(paused.calls.length).toBe(1);
+    expect(paused.calls[0]!.target).toBe(110);
+    expect(paused.calls[0]!.wasPlaying).toBe(false);
+    const canceled = buildHarness(html, { mse: true, ranges: [{ start: 0, end: 30 }] });
+    canceled.current.value = 100;
+    canceled.api.requestSeekBy(10);
+    canceled.api.cancelPendingSeek();
+    await sleep(260);
+    expect(canceled.calls.length).toBe(0);
+  });
+
+  test("页面脚本: 时间轴拖动只预览, 松手提交一次, 取消零次; 无 80ms 实际 seek", () => {
+    const html = renderLanPlayerPage("tok");
+    expect(html).toContain("function endTimelineDrag(event, commit)");
+    expect(html).toContain('timeline.addEventListener("pointerup", function (event) { endTimelineDrag(event, true); });');
+    expect(html).toContain('timeline.addEventListener("pointercancel", function (event) { endTimelineDrag(event, false); });');
+    expect(html).not.toContain("now - playerState.lastSeekAt > 80");
+    // 程序内部切源/重建的 pause 不触发进度保存, 避免新 offset 与旧 currentTime 拼出错误进度
+    expect(html).toContain("function pausePlayerForSwitch");
+    expect(html).toContain("programmaticPausePending");
   });
 });
 
@@ -2620,4 +2837,245 @@ describe("连续 HLS 集成 (真实 LAN 路由)", () => {
       rt.close();
     }
   }, 40_000);
+});
+
+
+describe("阶段 3: HLS 续播起点提示与网页 copy 冷启动 (真实 LAN 路由)", () => {
+  let root: string | null = null;
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "kura-stage3-"));
+  });
+
+  afterEach(async () => {
+    delete process.env.KURA_FFMPEG;
+    delete process.env.KURA_TOOL_LOG;
+    resetLanTranscodeCache();
+    if (root) await rm(root, { recursive: true, force: true });
+    root = null;
+  });
+
+  test("HLS playlist start 提示: 从覆盖目标的段开始预取, 不预取片头/不缩短 VOD/不额外起进程", async () => {
+    if (!hasTools) return;
+    const setup = await setupOne(root!, "HLS-HINT", [
+      "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24000/1001:duration=30",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=30",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", "-profile:v", "high444", "-g", "48",
+      "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId } = setup;
+    try {
+      const expectedExtinf = 8; // 30.03s / 4.004 ≈ 8 段
+      // 13s 落在第 3 段 (4.004*3=12.012 .. 16.016)
+      const plRes = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}&start=13`);
+      expect(plRes.status).toBe(200);
+      const playlist = await plRes.text();
+      // 播放列表仍是完整 VOD 时间轴 (不缩短/不加偏移)
+      expect(playlist).toContain("#EXT-X-PLAYLIST-TYPE:VOD");
+      expect(playlist).toContain("#EXT-X-MEDIA-SEQUENCE:0");
+      expect(playlist.split("\n").filter((l) => l.startsWith("#EXTINF:")).length).toBe(expectedExtinf);
+      expect(playlist).toContain(`seg/0.ts?token=${encodeURIComponent(plRes.url ? new URL(plRes.url).searchParams.get("token") ?? "" : "")}`);
+      expect(playlist).toContain("seg/7.ts");
+      // 只起 1 个会话, 从第 3 段开始 (不是 0), 预取 3..6
+      const snap = hlsSchedulerSnapshot();
+      expect(snap.spawnedJobs).toBe(1);
+      expect(snap.jobs.length).toBe(1);
+      expect(snap.jobs[0]!.index).toBe(3);
+      expect(snap.sessions?.[0]?.startIndex).toBe(3);
+      for (let i = 0; i < 200; i += 1) {
+        if (hlsSchedulerSnapshot().cachedEntries >= 4 || hlsSchedulerSnapshot().active === 0) break;
+        await sleep(100);
+      }
+      const cached = hlsSchedulerSnapshot();
+      expect(cached.cachedEntries).toBeGreaterThanOrEqual(4);
+      // 片头 0..2 没有被预取 (最多只可能有 3..7 五段)
+      expect(cached.cachedEntries).toBeLessThan(8);
+      expect(cached.spawnedJobs).toBe(1);
+      // 取第 3 段: 绝对时间轴仍是 1.4 + 3*4.004
+      const seg3 = await fetchSegment(base, fileId, auth, 3);
+      expect(seg3.status).toBe(200);
+      await writeBuffer(join(root!, "hint3.ts"), seg3.body);
+      const streams = ffprobeJson(join(root!, "hint3.ts"), ["-show_entries", "stream=codec_type,start_time"]);
+      const video = streams.streams.find((s: any) => s.codec_type === "video");
+      expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + 3 * 4.004))).toBeLessThan(0.1);
+      // 片头段 0 没有被预取: 请求它需要新起会话 (缓存里没有)
+      const before0 = hlsSchedulerSnapshot().spawnedJobs;
+      const seg0 = await fetchSegment(base, fileId, auth, 0);
+      expect(seg0.status).toBe(200);
+      expect(hlsSchedulerSnapshot().spawnedJobs).toBeGreaterThan(before0);
+    } finally {
+      await info.close();
+      resetLanTranscodeCache();
+      rt.close();
+    }
+  }, 45_000);
+
+  test("HLS start 提示: 长 GOP 边界/中间/超尾/非法与 HEAD 不转码", async () => {
+    if (!hasTools) return;
+    const setup = await setupOne(root!, "HLS-HINT-LONG", [
+      "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=17",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=17",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "240", "-keyint_min", "240", "-sc_threshold", "0",
+      "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId } = setup;
+    try {
+      const cases: { start: string; expectIndex: number }[] = [
+        { start: "9.5", expectIndex: 0 },
+        { start: "10", expectIndex: 1 },
+        { start: "12.5", expectIndex: 1 },
+        { start: "999", expectIndex: 1 },
+        { start: "abc", expectIndex: 0 },
+        { start: "-5", expectIndex: 0 },
+      ];
+      for (const item of cases) {
+        resetLanTranscodeCache();
+        const res = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}&start=${item.start}`);
+        expect(res.status).toBe(200);
+        const pl = await res.text();
+        // 完整 VOD 时间轴: 10s + 7s 两段
+        expect(pl.split("\n").filter((l) => l.startsWith("#EXTINF:"))).toEqual(["#EXTINF:10.000,", "#EXTINF:7.000,"]);
+        const snap = hlsSchedulerSnapshot();
+        expect(snap.spawnedJobs).toBe(1);
+        expect(snap.sessions?.[0]?.startIndex).toBe(item.expectIndex);
+      }
+      // HEAD 即使带 start 提示也不启动转码会话
+      resetLanTranscodeCache();
+      const head = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}&start=10`, { method: "HEAD" });
+      expect(head.status).toBe(200);
+      expect((await head.arrayBuffer()).byteLength).toBe(0);
+      expect(hlsSchedulerSnapshot().spawnedJobs).toBe(0);
+      expect(hlsSchedulerSnapshot().active).toBe(0);
+    } finally {
+      await info.close();
+      resetLanTranscodeCache();
+      rt.close();
+    }
+  }, 45_000);
+
+  test("网页 copy 从头播: 零关键帧扫描/响应偏移 0/非零 PTS 归一化/seek 精度/缓存", async () => {
+    if (!hasTools) return;
+    // 包装 ffprobe 统计 -skip_frame nokey 调用次数 (真实 LAN 路由, 合成素材)
+    const binDir = join(root!, "bin");
+    await mkdir(binDir, { recursive: true });
+    const logPath = join(root!, "tools.log");
+    const ffmpegWrap = join(binDir, "ffmpeg");
+    const ffprobeWrap = join(binDir, "ffprobe");
+    await writeFile(ffmpegWrap, `#!/bin/sh\necho "ffmpeg $*" >> "$KURA_TOOL_LOG"\nexec /usr/bin/ffmpeg "$@"\n`, { mode: 0o755 });
+    await writeFile(ffprobeWrap, `#!/bin/sh\necho "ffprobe $*" >> "$KURA_TOOL_LOG"\nexec /usr/bin/ffprobe "$@"\n`, { mode: 0o755 });
+    process.env.KURA_FFMPEG = ffmpegWrap;
+    process.env.KURA_TOOL_LOG = logPath;
+    resetLanTranscodeCache();
+
+    const setup = await setupOne(root!, "CPY-NONZERO", [
+      "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=6",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
+      "-vf", "setpts=PTS+10/TB",
+      "-af", "asetpts=PTS+10/TB",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "48",
+      "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId } = setup;
+    const countKeyframeScans = async (): Promise<number> => {
+      try {
+        const text = await readFile(logPath, "utf8");
+        return text.split("\n").filter((l) => l.includes("-skip_frame nokey")).length;
+      } catch {
+        return 0;
+      }
+    };
+    try {
+      // 1) 从头播 (start=0): 非零原始 PTS 源也不等待关键帧扫描, 偏移 0, 输出首帧从 0 开始
+      const t0 = Date.now();
+      const zeroRes = await fetch(`${base}/transcode/${fileId}?mode=copy&start=0&${auth}`);
+      const zeroHeadersMs = Date.now() - t0;
+      expect(zeroRes.status).toBe(200);
+      expect(zeroRes.headers.get("x-kura-stream-offset")).toBe("0");
+      const zeroBody = Buffer.from(await zeroRes.arrayBuffer());
+      expect(zeroBody.byteLength).toBeGreaterThan(1024);
+      expect(await countKeyframeScans()).toBe(0);
+      expect(zeroHeadersMs).toBeLessThan(3000);
+      await writeBuffer(join(root!, "copy-zero.mp4"), zeroBody);
+      const zeroProbe = ffprobeJson(join(root!, "copy-zero.mp4"), [
+        "-select_streams", "v:0", "-show_entries", "packet=pts_time",
+      ]);
+      const firstZeroPts = Number(zeroProbe.packets[0]?.pts_time);
+      expect(Math.abs(firstZeroPts)).toBeLessThan(0.05);
+      const zeroDur = Number(ffprobeJson(join(root!, "copy-zero.mp4"), ["-show_entries", "format=duration"]).format.duration);
+      expect(zeroDur).toBeGreaterThan(5.8);
+
+      // 2) 非零续播/seek (3s): 扫描一次关键帧并把非零 PTS 归一化, 关键帧 2s → 响应偏移 2
+      const seekRes = await fetch(`${base}/transcode/${fileId}?mode=copy&start=3&${auth}`);
+      expect(seekRes.status).toBe(200);
+      // 非零 PTS 源 format start_time=9.978: 2s 关键帧在相对时间轴 2.022s
+      const seekOffset = Number(seekRes.headers.get("x-kura-stream-offset"));
+      expect(seekOffset).toBeGreaterThan(1.9);
+      expect(seekOffset).toBeLessThan(2.2);
+      const seekBody = Buffer.from(await seekRes.arrayBuffer());
+      expect(await countKeyframeScans()).toBe(1);
+      await writeBuffer(join(root!, "copy-seek.mp4"), seekBody);
+      const seekDur = Number(ffprobeJson(join(root!, "copy-seek.mp4"), ["-show_entries", "format=duration"]).format.duration);
+      expect(seekDur).toBeGreaterThan(3.7);
+      expect(seekDur).toBeLessThan(4.4);
+      const seekProbe = ffprobeJson(join(root!, "copy-seek.mp4"), [
+        "-select_streams", "v:0", "-show_entries", "packet=pts_time",
+      ]);
+      expect(Math.abs(Number(seekProbe.packets[0]?.pts_time))).toBeLessThan(0.05);
+
+      // 3) 关键帧索引缓存命中: 第二次非零定位不再扫描
+      const seek2Res = await fetch(`${base}/transcode/${fileId}?mode=copy&start=3.5&${auth}`);
+      expect(seek2Res.status).toBe(200);
+      expect(Number(seek2Res.headers.get("x-kura-stream-offset"))).toBeCloseTo(seekOffset, 3);
+      await seek2Res.arrayBuffer();
+      expect(await countKeyframeScans()).toBe(1);
+    } finally {
+      await info.close();
+      resetLanTranscodeCache();
+      rt.close();
+    }
+  }, 45_000);
+
+  test("网页 copy: 关键帧扫描失败时非零定位 415 回退原文件, 从头播仍可起播", async () => {
+    if (!hasTools) return;
+    const binDir = join(root!, "bin-fail");
+    await mkdir(binDir, { recursive: true });
+    const ffmpegWrap = join(binDir, "ffmpeg");
+    const ffprobeWrap = join(binDir, "ffprobe");
+    await writeFile(ffmpegWrap, `#!/bin/sh\nexec /usr/bin/ffmpeg "$@"\n`, { mode: 0o755 });
+    // 仅让关键帧扫描失败, 普通 probe 正常
+    await writeFile(
+      ffprobeWrap,
+      `#!/bin/sh\nfor a in "$@"; do if [ "$a" = "nokey" ]; then exit 1; fi; done\nexec /usr/bin/ffprobe "$@"\n`,
+      { mode: 0o755 },
+    );
+    process.env.KURA_FFMPEG = ffmpegWrap;
+    resetLanTranscodeCache();
+    const setup = await setupOne(root!, "CPY-FAIL", [
+      "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=6",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "48",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId } = setup;
+    try {
+      const failSeek = await fetch(`${base}/transcode/${fileId}?mode=copy&start=5&${auth}`);
+      expect(failSeek.status).toBe(415);
+      await failSeek.text();
+      // 从头播不依赖关键帧扫描: 仍返回 200 + 偏移 0
+      const okZero = await fetch(`${base}/transcode/${fileId}?mode=copy&start=0&${auth}`);
+      expect(okZero.status).toBe(200);
+      expect(okZero.headers.get("x-kura-stream-offset")).toBe("0");
+      await okZero.arrayBuffer();
+      // 原文件直链仍可降级
+      const original = await fetch(`${base}/video/${fileId}?${auth}`, { headers: { Range: "bytes=0-1023" } });
+      expect(original.status).toBe(206);
+      await original.arrayBuffer();
+    } finally {
+      await info.close();
+      resetLanTranscodeCache();
+      rt.close();
+    }
+  }, 45_000);
 });

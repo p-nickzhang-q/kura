@@ -23,6 +23,134 @@ object PlaybackLogic {
     const val SCRUB_DRAG_THRESHOLD_DP = 10.0
     const val CONTROLS_AUTOHIDE_MS = 3000L
     const val HUD_FADE_MS = 250L
+    const val SEEK_COALESCE_MS = 200L
+    const val SEEK_STEP_SEC = 10.0
+
+    data class SeekIntentResult(
+        val target: Double,
+        val immediate: Boolean,
+        val wasPlaying: Boolean,
+    )
+
+    /**
+     * 连续 ±10s 按键/按钮的待提交状态:
+     * 缓冲外把连续意图累加到预览目标 (钳制到 [0, duration-0.1]), 短暂合并后只提交一次;
+     * 缓冲内立即跳并清空待提交目标。反向修正基于已钳制的预览目标。
+     */
+    class PendingSeekState {
+        var target: Double? = null
+            private set
+        var wasPlaying: Boolean = false
+            private set
+
+        fun next(
+            delta: Double,
+            currentPosition: Double,
+            duration: Double,
+            buffered: Boolean,
+            playing: Boolean,
+        ): SeekIntentResult {
+            val nextTarget = accumulateSeekTarget(target, currentPosition, delta, duration)
+            val resume = if (target != null) wasPlaying else playing
+            if (buffered) {
+                target = null
+                wasPlaying = false
+                return SeekIntentResult(nextTarget, immediate = true, wasPlaying = resume)
+            }
+            target = nextTarget
+            wasPlaying = resume
+            return SeekIntentResult(nextTarget, immediate = false, wasPlaying = resume)
+        }
+
+        fun take(): Pair<Double, Boolean>? {
+            val current = target
+            val was = wasPlaying
+            target = null
+            wasPlaying = false
+            return if (current == null) null else current to was
+        }
+
+        fun clear() {
+            target = null
+            wasPlaying = false
+        }
+    }
+
+    data class DragCommit(val target: Double, val wasPlaying: Boolean)
+
+    /**
+     * 时间轴拖动状态: 按下/移动只更新预览, 松手才产生一次提交目标, 取消不产生提交。
+     * 保留按下时的播放/暂停意图, 供松手真实 seek 时恢复。
+     */
+    class TimelineDragState {
+        var preview: Double? = null
+            private set
+        private var wasPlaying = false
+        private var active = false
+
+        fun begin(startAbs: Double, wasPlaying: Boolean) {
+            active = true
+            preview = startAbs
+            this.wasPlaying = wasPlaying
+        }
+
+        fun update(ratio: Double, duration: Double): Double? {
+            if (!active || !duration.isFinite() || duration <= 0) return preview
+            val safeRatio = if (ratio.isFinite()) ratio.coerceIn(0.0, 1.0) else 0.0
+            val target = safeRatio * duration
+            preview = target
+            return target
+        }
+
+        fun commit(duration: Double): DragCommit? {
+            if (!active) return null
+            val target = preview
+            val was = wasPlaying
+            active = false
+            preview = null
+            wasPlaying = false
+            if (target == null || !duration.isFinite() || duration <= 0) return null
+            return DragCommit(clampSeekTarget(target, duration), was)
+        }
+
+        fun cancel() {
+            active = false
+            preview = null
+            wasPlaying = false
+        }
+    }
+
+    /** 连续 ±10s 意图累加: 有待提交预览目标时从它继续, 每次钳制到 [0, duration-0.1]。 */
+    fun accumulateSeekTarget(
+        pendingTarget: Double?,
+        currentPosition: Double,
+        delta: Double,
+        duration: Double,
+    ): Double {
+        val base = when {
+            pendingTarget != null && pendingTarget.isFinite() -> pendingTarget
+            currentPosition.isFinite() -> currentPosition
+            else -> 0.0
+        }
+        val step = if (delta.isFinite()) delta else 0.0
+        return clampSeekTarget(base + step, duration)
+    }
+
+    /**
+     * ExoPlayer 只有 bufferedPosition 前沿, 历史缓冲区间未知:
+     * 只把 [current - tol, bufferedPosition - tol] 视为可立即跳, 往回跳一律不假定已缓存。
+     */
+    fun isForwardTargetBuffered(
+        current: Double,
+        bufferedPosition: Double,
+        target: Double,
+        tolerance: Double = 0.05,
+    ): Boolean {
+        if (!current.isFinite() || !bufferedPosition.isFinite() || !target.isFinite()) return false
+        val tol = if (tolerance.isFinite() && tolerance > 0) tolerance else 0.0
+        if (bufferedPosition - current <= tol * 2) return false
+        return target >= current - tol && target <= bufferedPosition - tol
+    }
 
     /** 已看: 显式 finished=true, 或位置 >= 时长 * 0.95; 显式 false 不推翻 95% 兜底。 */
     fun resolveFinished(positionSec: Double, durationSec: Double, explicitFinished: Boolean? = null): Boolean {

@@ -545,6 +545,8 @@ export interface MediaProbeInfo {
   videoDurationSec?: number | null;
   videoStartTime?: number | null;
   audioStartTime?: number | null;
+  /** 容器格式起点 (ffprobe format.start_time); 非零原始 PTS 时用于把关键帧归一化成相对时间轴。 */
+  formatStartTime?: number | null;
 }
 
 interface TranscodeTools {
@@ -757,6 +759,8 @@ export function parseFfprobeJson(text: string): MediaProbeInfo | null {
   if (Number.isFinite(videoStartRaw)) info.videoStartTime = Number(videoStartRaw.toFixed(6));
   const audioStartRaw = Number(audio?.start_time);
   if (Number.isFinite(audioStartRaw)) info.audioStartTime = Number(audioStartRaw.toFixed(6));
+  const formatStartRaw = Number((root.format as { start_time?: unknown } | undefined)?.start_time);
+  if (Number.isFinite(formatStartRaw)) info.formatStartTime = Number(formatStartRaw.toFixed(6));
   return info;
 }
 
@@ -860,6 +864,34 @@ export function pickKeyframe(keyframes: readonly number[] | null | undefined, st
   }
   if (best > startSec) return 0;
   return best;
+}
+
+/**
+ * 把 ffprobe 给出的绝对 PTS 关键帧时间归一化成从文件开头 0 起的相对时间轴:
+ * 非零原始 PTS 的源 (如 MP4 start_time=10s) 若直接拿来和 startSec 比, 会误判成
+ * 「所有关键帧都在目标之后」而回退到 0; 减去容器格式起点 (ffmpeg -ss 的参考零点) 后 seek 偏移才准确。
+ * 只用于网页 copy MSE 的定位; 阶段 2 HLS 的真实分段索引仍用原始关键帧列表。
+ */
+export function normalizeKeyframePts(
+  keyframes: readonly number[] | null | undefined,
+  startTimeSec: number | null | undefined,
+): number[] {
+  if (!keyframes || keyframes.length === 0) return [];
+  const offset =
+    typeof startTimeSec === "number" && Number.isFinite(startTimeSec) ? startTimeSec : 0;
+  const out: number[] = [];
+  for (const value of keyframes) {
+    if (!Number.isFinite(value)) continue;
+    const relative = Number((value - offset).toFixed(3));
+    if (relative < -0.05) continue;
+    out.push(Math.max(0, relative));
+  }
+  out.sort((a, b) => a - b);
+  const unique: number[] = [];
+  for (const value of out) {
+    if (unique.length === 0 || value - unique[unique.length - 1]! > 0.0005) unique.push(value);
+  }
+  return unique;
 }
 
 /** 服务端响应头 `X-Kura-Stream-Offset` 的十进制秒格式 (最多 3 位小数, 0 输出 "0")。 */
@@ -1078,6 +1110,49 @@ export function clampPlaybackTarget(target: number, duration: number): number {
   const max = Math.max(0, duration - 0.1);
   if (!Number.isFinite(target)) return 0;
   return Math.min(max, Math.max(0, target));
+}
+
+/** 连续 ±10s 快速按键/按钮时, 缓冲外短暂合并意图的窗口 (ms)。 */
+export const SEEK_COALESCE_MS = 200;
+/** ±10s 按键/按钮步长 (秒)。 */
+export const SEEK_STEP_SEC = 10;
+
+/**
+ * 连续 ±10s 意图累加: 已有待提交预览目标时从它继续累加, 否则从当前位置起,
+ * 每次累加后都按 clampPlaybackTarget 钳制到 `[0, duration-0.1]`。
+ * 反向修正因此基于钳制后的预览目标 (与页面/Android 同一规则)。
+ */
+export function accumulateSeekTarget(
+  pendingTarget: number | null | undefined,
+  currentPosition: number,
+  delta: number,
+  duration: number,
+): number {
+  const base =
+    typeof pendingTarget === "number" && Number.isFinite(pendingTarget)
+      ? pendingTarget
+      : Number.isFinite(currentPosition)
+        ? currentPosition
+        : 0;
+  const step = Number.isFinite(delta) ? delta : 0;
+  return clampPlaybackTarget(base + step, duration);
+}
+
+/**
+ * 原生/ExoPlayer 的缓冲判定: 只知道 bufferedPosition 前沿, 不知道历史区间,
+ * 所以只把 `[current - tolerance, bufferedPosition - tolerance]` 视为可立即跳;
+ * 往回跳 (未知历史缓冲) 一律返回 false, 由调用方合并后真实 seek。
+ */
+export function isForwardTargetBuffered(
+  current: number,
+  bufferedPosition: number,
+  target: number,
+  tolerance: number = SEEK_BUFFER_TOLERANCE,
+): boolean {
+  if (!Number.isFinite(current) || !Number.isFinite(bufferedPosition) || !Number.isFinite(target)) return false;
+  const tol = Number.isFinite(tolerance) && tolerance > 0 ? tolerance : 0;
+  if (bufferedPosition - current <= tol * 2) return false;
+  return target >= current - tol && target <= bufferedPosition - tol;
 }
 
 /** 画面内横拖一整屏宽度覆盖的时长上限 (秒): 短片全屏宽=全片, 中长片≈3 分钟,
@@ -1314,6 +1389,24 @@ export function hlsSegmentCount(durationSec: number | null | undefined, segSec: 
   const seg = Number.isFinite(segSec) && segSec > 0 ? segSec : HLS_SEGMENT_SEC;
   if (typeof durationSec !== "number" || !Number.isFinite(durationSec) || durationSec <= 0) return 1;
   return Math.max(1, Math.ceil(durationSec / seg));
+}
+
+/**
+ * 按实际 HLS 分段计划找覆盖 `startSec` 的段序号 (纯函数):
+ * 段边界恰好命中时归下一段, 段中间归当前段; 超尾/非法/负值钳到首尾有效段。
+ * 长 GOP 重封装的可变段长同样按 [startSec, endSec) 判断, 不假设固定 4 秒。
+ */
+export function pickHlsStartSegmentIndex(
+  segments: ReadonlyArray<{ startSec: number; endSec: number }> | null | undefined,
+  startSec: number,
+): number {
+  if (!segments || segments.length === 0) return 0;
+  if (!Number.isFinite(startSec) || startSec <= 0) return 0;
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    if (startSec < seg.endSec - 1e-6) return i;
+  }
+  return segments.length - 1;
 }
 
 /**
@@ -2616,13 +2709,25 @@ async function handleCopyStreamRequest(
     sendText(res, 415, "该文件不支持原文件重封装缓冲，请改用普通播放", head);
     return;
   }
-  const keyframes = await getKeyframeIndex(tools.ffprobe, path, size, mtimeMs);
-  if (!keyframes) {
-    sendText(res, 415, "无法读取原文件关键帧，请改用普通播放", head);
-    return;
-  }
   const startSec = clampTranscodeStart(url.searchParams.get("start"), probe.durationSec);
-  const kf = pickKeyframe(keyframes, startSec);
+  // 从头播 (start<=0) 永远从关键帧 0 起, 不需要全片关键帧扫描:
+  // 网页直连 H.264 冷启动/重播因此不等待 ffprobe 扫完整个文件, 也不因扫描失败而无法起播。
+  // 非零续播/seek 才需要真实关键帧索引; 阶段 2 HLS 的分段索引仍走 getKeyframeIndex 原列表。
+  let kf = 0;
+  if (startSec > 0) {
+    const keyframes = await getKeyframeIndex(tools.ffprobe, path, size, mtimeMs);
+    if (!keyframes) {
+      sendText(res, 415, "无法读取原文件关键帧，请改用普通播放", head);
+      return;
+    }
+    // 非零原始 PTS 的源: 关键帧绝对时间减去容器格式起点后再与相对 startSec 比较,
+    // 否则会误回退到 0, 响应偏移与客户端定位都不准确。
+    const relativeKeyframes = normalizeKeyframePts(
+      keyframes,
+      probe.formatStartTime ?? probe.videoStartTime ?? null,
+    );
+    kf = pickKeyframe(relativeKeyframes, startSec);
+  }
   const offsetHeader = formatStreamOffset(kf);
   const headers: Record<string, string> = {
     ...LAN_TRANSCODE_HEADERS,
@@ -2665,6 +2770,7 @@ async function handleCopyStreamRequest(
  */
 async function handleHlsPlaylistRequest(
   rt: Runtime,
+  url: URL,
   token: string,
   res: ServerResponse,
   fileId: number | null,
@@ -2711,14 +2817,20 @@ async function handleHlsPlaylistRequest(
   if (head || fileId === null) return;
   const identity = hlsFileIdentity(fileId, size, mtimeMs);
   touchHlsActivity(identity);
-  const lastAllowed = Math.min(plan.segments.length - 1, HLS_PLAYLIST_PREFETCH_SEGMENTS - 1);
+  // 可选续播/非零起点提示: 只影响服务端从哪一段开始预取, 不改变播放列表的完整 VOD 时间轴,
+  // 也不改变分片 URL/绝对时间戳; 旧客户端不带 start 时仍是 0..3 片头预取。
+  const startSec = clampTranscodeStart(url.searchParams.get("start"), duration);
+  const startIndex = pickHlsStartSegmentIndex(plan.segments, startSec);
+  const lastAllowed = Math.min(plan.segments.length - 1, startIndex + HLS_PLAYLIST_PREFETCH_SEGMENTS - 1);
   const cacheIdentity = hlsCacheIdentity(fileId, size, mtimeMs, plan.mode);
   const existing = hlsSessions.find(
     (rec) =>
       rec.cacheIdentity === cacheIdentity &&
       !rec.session.finished &&
       !rec.session.cancelled &&
-      rec.session.startIndex === 0,
+      rec.session.startIndex <= startIndex &&
+      startIndex <= rec.session.endIndex &&
+      (rec.session.startIndex === startIndex || startIndex <= rec.session.lastEmittedIndex + 1),
   );
   if (existing) {
     existing.session.allowThrough(lastAllowed);
@@ -2731,7 +2843,7 @@ async function handleHlsPlaylistRequest(
     path,
     probe,
     plan,
-    startIndex: 0,
+    startIndex,
     allowedThrough: lastAllowed,
   });
 }
@@ -3082,7 +3194,7 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
     return;
   }
   if (route.name === "hls-playlist") {
-    await handleHlsPlaylistRequest(rt, token, res, route.id, head);
+    await handleHlsPlaylistRequest(rt, url, token, res, route.id, head);
     return;
   }
   if (route.name === "hls-segment") {
@@ -5211,6 +5323,12 @@ svg { display: block; flex: none; }
     pendingStartSec: null,
     pendingAutoPlay: false
   };
+  // 连续 ±10 秒按键/按钮: 缓冲内立即跳, 缓冲外短暂合并连续意图后再提交一次真实 seek。
+  var SEEK_COALESCE_MS = 200;
+  var SEEK_STEP_SEC = 10;
+  var pendingSeek = { timer: 0, target: null, wasPlaying: false };
+  // 切源/重建/清理时程序内部 pause 不应被当成用户暂停去落进度 (否则 offset 已切换会写错位置)。
+  var programmaticPausePending = 0;
   // 画面手势 / 沉浸式控件 (VidHub 风格) 的阈值与计时。
   // computeScrubTarget / classifyDragAxis 与 core 导出的同名函数同一规则。
   var SCRUB_SEEK_SPAN_SEC = 180;
@@ -5457,7 +5575,7 @@ svg { display: block; flex: none; }
     playbackState.seekTimer = setTimeout(function () {
       playbackState.seekTimer = null;
       if (!playbackState.active || !playbackState.ready) return;
-      if (playerState.dragging || playerState.scrubbing) return;
+      if (playerState.dragging || playerState.scrubbing || pendingSeek.target !== null) return;
       saveCurrentProgress({ force: true });
     }, PLAYBACK_SEEK_SAVE_DELAY_MS);
   }
@@ -5514,16 +5632,30 @@ svg { display: block; flex: none; }
     }
     return current;
   }
+  /** UI 显示用当前位置: 待提交的 ±10 预览目标优先; 进度保存仍只用 absCurrentTime (真实位置)。 */
+  function uiCurrentTime() {
+    if (!playerState.dragging && !playerState.scrubbing && pendingSeek.target !== null) {
+      return pendingSeek.target;
+    }
+    return absCurrentTime();
+  }
   function setQualityLabel() {
     qualityLabel.textContent = playerState.mode === "transcode" ? "自动转码" : "原文件直连";
   }
 
+  /** 程序内部 pause (切源/重建/清理): 让紧随的 pause 事件不触发进度保存。 */
+  function pausePlayerForSwitch() {
+    if (player.paused) return;
+    programmaticPausePending += 1;
+    try { player.pause(); } catch (err) { programmaticPausePending = Math.max(0, programmaticPausePending - 1); }
+  }
   /**
    * 停掉当前转码会话: 中止 fetch、释放 MediaSource/objectURL、清定时器。
    * 先 bump generation, 旧会话的所有回调从此失效, 不会污染新状态。
    */
   function stopTranscode() {
     transcode.generation++;
+    cancelPendingSeek();
     var session = transcode.session;
     transcode.session = null;
     playerState.offset = 0;
@@ -5643,7 +5775,7 @@ svg { display: block; flex: none; }
   }
   function syncTimeUi() {
     var duration = playerState.duration;
-    var current = absCurrentTime();
+    var current = uiCurrentTime();
     timeCurrent.textContent = formatTime(current);
     timeTotal.textContent = "/ " + (duration > 0 ? formatTime(duration) : "--:--");
     if (!playerState.dragging && !playerState.scrubbing) setTimeline(current, duration, computeBuffered());
@@ -5662,7 +5794,7 @@ svg { display: block; flex: none; }
     playerState.duration = 0;
     playerState.pendingStartSec = null;
     playerState.pendingAutoPlay = false;
-    try { player.pause(); } catch (err) {}
+    pausePlayerForSwitch();
     player.removeAttribute("src");
     try { player.load(); } catch (err) {}
     playerBox.classList.remove("has-src");
@@ -5690,7 +5822,7 @@ svg { display: block; flex: none; }
     playerState.scrubbing = false;
     playerState.lastSeekTarget = null;
     playerState.duration = 0;
-    try { player.pause(); } catch (err) {}
+    pausePlayerForSwitch();
     player.removeAttribute("src");
     try { player.load(); } catch (err) {}
     playerBox.classList.remove("has-src");
@@ -5984,7 +6116,11 @@ svg { display: block; flex: none; }
   function fallbackCopyToDirect(session) {
     if (!isCurrentSession(session)) return;
     var file = playerState.lastFile;
-    var target = isFinite(session.targetAbs) ? session.targetAbs : 0;
+    // 若用户刚按过 ±10 还有待提交目标, 回退原文件时从该目标继续, 不丢掉意图。
+    var pendingTarget = pendingSeek.target;
+    var target = pendingTarget !== null
+      ? pendingTarget
+      : (isFinite(session.targetAbs) ? session.targetAbs : 0);
     if (!file) return;
     stopTranscode();
     startDirectPlayback(file, target, Boolean(session.autoPlay));
@@ -6083,7 +6219,7 @@ svg { display: block; flex: none; }
     playerState.pendingStartSec = null;
     playerState.pendingAutoPlay = false;
     setError("");
-    try { player.pause(); } catch (err) {}
+    pausePlayerForSwitch();
     player.removeAttribute("src");
     try { player.load(); } catch (err) {}
     playerBox.classList.add("has-src");
@@ -6189,7 +6325,7 @@ svg { display: block; flex: none; }
     playerState.pendingAutoPlay = start > 0 && shouldPlay;
     setQualityLabel();
     setError("");
-    try { player.pause(); } catch (err) {}
+    pausePlayerForSwitch();
     player.removeAttribute("src");
     try { player.load(); } catch (err) {}
     playerBox.classList.add("has-src");
@@ -6212,7 +6348,8 @@ svg { display: block; flex: none; }
   function playFile(file, startSec) {
     if (!file) return;
     var start = isFinite(Number(startSec)) && Number(startSec) > 0 ? Number(startSec) : 0;
-    // 切换文件/重播前先把上一条进度落下去, 避免丢失最后一次位置。
+    // 切换文件/重播前先清掉旧的待提交 seek, 避免旧定时器影响新片; 再落下上一条真实进度。
+    cancelPendingSeek();
     flushProgress();
     stopProgressTracking();
     if (fileNeedsTranscode(file)) {
@@ -6285,8 +6422,80 @@ svg { display: block; flex: none; }
     }
     return null;
   }
+  /** 与 core 导出的 accumulateSeekTarget 同一规则: 预览目标优先, 每次钳到 [0, duration-0.1]。 */
+  function accumulateSeekTarget(pendingTarget, currentPosition, delta, duration) {
+    var base = pendingTarget !== null && pendingTarget !== undefined && isFinite(pendingTarget)
+      ? pendingTarget
+      : (isFinite(currentPosition) ? currentPosition : 0);
+    var step = isFinite(delta) ? delta : 0;
+    return clampSeekTarget(base + step);
+  }
+  /** 连续 ±10s: 取消待提交的合并目标与定时器 (不触发 seek)。 */
+  function cancelPendingSeek() {
+    if (pendingSeek.timer) {
+      clearTimeout(pendingSeek.timer);
+      pendingSeek.timer = 0;
+    }
+    pendingSeek.target = null;
+    pendingSeek.wasPlaying = false;
+  }
+  /** 当前目标是否真的在已知缓冲区间内 (MSE 相对 offset / 直连绝对时间轴; 不猜测未知缓冲)。 */
+  function isTargetBufferedNow(target) {
+    if (!player.buffered || !player.buffered.length) return false;
+    if (isMseMode()) {
+      return relativeSeekInBuffered(player.buffered, playerState.offset, target) !== null;
+    }
+    return relativeSeekInBuffered(player.buffered, 0, target) !== null;
+  }
   /**
-   * 统一跳转入口 (±10 秒按钮 / 时间轴松手 / 键盘左右)。
+   * 连续 ±10 秒按键/按钮: 缓冲内立即 seek; 缓冲外把连续意图累加到预览目标,
+   * 短暂合并窗口结束后只提交一次真实 seek/重建 (避免 MSE 连按反复重建)。
+   */
+  function requestSeekBy(delta) {
+    if (!playerState.hasSrc || playerState.scrubbing) return;
+    var duration = playerState.duration;
+    if (!duration || duration <= 0) return;
+    var base = pendingSeek.target !== null ? pendingSeek.target : absCurrentTime();
+    var target = accumulateSeekTarget(pendingSeek.target, base, delta, duration);
+    var resume = pendingSeek.target !== null
+      ? pendingSeek.wasPlaying
+      : (!player.paused || player.ended);
+    if (isTargetBufferedNow(target)) {
+      cancelPendingSeek();
+      seekTo(target, resume);
+      showControls();
+      return;
+    }
+    pendingSeek.target = target;
+    pendingSeek.wasPlaying = resume;
+    if (pendingSeek.timer) clearTimeout(pendingSeek.timer);
+    pendingSeek.timer = setTimeout(function () {
+      var next = pendingSeek.target;
+      var was = pendingSeek.wasPlaying;
+      cancelPendingSeek();
+      if (next !== null && playerState.hasSrc && playerState.duration > 0) {
+        seekTo(next, was);
+        showControls();
+      }
+    }, SEEK_COALESCE_MS);
+    timeCurrent.textContent = formatTime(target);
+    setTimeline(target, duration, computeBuffered());
+    showControls();
+  }
+  /** 暂停等需要立刻落定待提交目标时调用; 返回是否提交了目标。 */
+  function flushPendingSeek(wasPlayingOverride) {
+    var target = pendingSeek.target;
+    if (target === null) return false;
+    var was = wasPlayingOverride === undefined ? pendingSeek.wasPlaying : Boolean(wasPlayingOverride);
+    cancelPendingSeek();
+    if (playerState.duration > 0) {
+      seekTo(target, was);
+      return true;
+    }
+    return false;
+  }
+  /**
+   * 统一跳转入口 (±10 秒按钮 / 时间轴松手 / 键盘左右 / 画面横拖松手)。
    * 转码模式下目标落在已缓冲区间内就直接改 MSE 的相对 currentTime: 瞬时生效,
    * 不重建会话、不新起 ffmpeg 请求; 超出缓冲才回退到从目标秒重启转码。
    * 直连模式交给浏览器自己跳 (已缓冲区间浏览器也是瞬时的)。
@@ -6294,6 +6503,8 @@ svg { display: block; flex: none; }
   function seekTo(target, wasPlaying) {
     var duration = playerState.duration;
     if (!duration || duration <= 0) return;
+    // 任何显式 seek 都作废旧待提交目标, 避免旧定时器随后再跳一次。
+    cancelPendingSeek();
     // 画面横拖进行中不接受其它入口的 seek (键盘/控件), 避免并发跳转; 松手时 finishGestureScrub 已先清掉 scrubbing。
     if (playerState.scrubbing) return;
     var clamped = clampSeekTarget(target);
@@ -6356,7 +6567,7 @@ svg { display: block; flex: none; }
     timeCurrent.textContent = formatTime(target);
     setTimeline(target, duration, computeBuffered());
   }
-  function endTimelineDrag(event) {
+  function endTimelineDrag(event, commit) {
     if (!playerState.dragging) return;
     playerState.dragging = false;
     var target = playerState.lastSeekTarget;
@@ -6364,7 +6575,8 @@ svg { display: block; flex: none; }
     var wasPlaying = playerState.dragWasPlaying;
     playerState.dragWasPlaying = false;
     try { timeline.releasePointerCapture(event.pointerId); } catch (err) {}
-    if (target !== null && playerState.duration > 0) {
+    // 按下/移动只预览; 松手真实定位一次, 取消 (pointercancel) 零次定位。
+    if (commit && target !== null && playerState.duration > 0) {
       seekTo(target, wasPlaying);
       showControls();
       return;
@@ -6477,6 +6689,7 @@ svg { display: block; flex: none; }
     gestureState.mode = "scrub";
     gestureState.target = null;
     playerState.scrubbing = true;
+    cancelPendingSeek();
     clearTapPending();
     showControls();
     updateGestureScrub(event);
@@ -6596,11 +6809,11 @@ svg { display: block; flex: none; }
   playToggleBtn.addEventListener("click", togglePlay);
   back10Btn.addEventListener("click", function () {
     if (!playerState.hasSrc) return;
-    seekTo(absCurrentTime() - 10);
+    requestSeekBy(-SEEK_STEP_SEC);
   });
   forward10Btn.addEventListener("click", function () {
     if (!playerState.hasSrc) return;
-    seekTo(absCurrentTime() + 10);
+    requestSeekBy(SEEK_STEP_SEC);
   });
   speedBtn.addEventListener("click", function () {
     var idx = RATES.indexOf(playerState.rate);
@@ -6613,6 +6826,7 @@ svg { display: block; flex: none; }
     if (event.button !== undefined && event.button !== 0) return;
     if (!playerState.duration || playerState.duration <= 0) return;
     event.preventDefault();
+    cancelPendingSeek();
     playerState.dragging = true;
     playerState.dragWasPlaying = !player.paused && !player.ended;
     try { timeline.setPointerCapture(event.pointerId); } catch (err) {}
@@ -6622,16 +6836,10 @@ svg { display: block; flex: none; }
     if (!playerState.dragging) return;
     event.preventDefault();
     previewSeek(timelineRatio(event.clientX));
-    // MSE 模式 (转码/重封装) 不能在已下载的流里直接 currentTime 跳: 松手时才重建会话, 拖动中只预览
-    if (isMseMode()) return;
-    var now = Date.now();
-    if (now - playerState.lastSeekAt > 80 && playerState.lastSeekTarget !== null) {
-      playerState.lastSeekAt = now;
-      try { player.currentTime = playerState.lastSeekTarget; } catch (err) {}
-    }
+    // 拖动中只预览, 不改 currentTime / 不重建会话; 松手才真实定位一次。
   });
-  timeline.addEventListener("pointerup", endTimelineDrag);
-  timeline.addEventListener("pointercancel", endTimelineDrag);
+  timeline.addEventListener("pointerup", function (event) { endTimelineDrag(event, true); });
+  timeline.addEventListener("pointercancel", function (event) { endTimelineDrag(event, false); });
   timeline.addEventListener("keydown", function (event) {
     if (!playerState.duration || playerState.duration <= 0) return;
     // 左右方向键统一交给 document 上的全局处理, 避免焦点在时间轴上时一次按键跳两次
@@ -6648,7 +6856,7 @@ svg { display: block; flex: none; }
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (target && target.isContentEditable)) return;
     if (!playerState.hasSrc || !(playerState.duration > 0)) return;
     event.preventDefault();
-    seekTo(absCurrentTime() + (event.key === "ArrowRight" ? 10 : -10));
+    requestSeekBy(event.key === "ArrowRight" ? SEEK_STEP_SEC : -SEEK_STEP_SEC);
     showControls();
   });
 
@@ -6664,7 +6872,19 @@ svg { display: block; flex: none; }
       if (name === "playing") updatePlayUi();
       setBuffering(false);
       if (name === "pause") {
-        flushProgress();
+        if (programmaticPausePending > 0) {
+          programmaticPausePending -= 1;
+          showControls();
+          return;
+        }
+        if (pendingSeek.target !== null) {
+          // 暂停前若有待提交的 ±10 目标: 立即落定到最终位置 (保持暂停), 再把新位置写入进度;
+          // 不把旧位置/预览位置当成最终进度写库。
+          flushPendingSeek(false);
+          scheduleSeekSave();
+        } else {
+          flushProgress();
+        }
         // 暂停时保持控制层可见 (即使之前处于自动隐藏)
         showControls();
       }
@@ -6674,9 +6894,12 @@ svg { display: block; flex: none; }
   player.addEventListener("error", function () {
     setBuffering(false);
     if (!playerState.hasSrc) return;
+    var errorPendingTarget = pendingSeek.target;
+    cancelPendingSeek();
     if (isMseMode()) {
       var errorSession = transcode.session;
       if (errorSession && playerState.mode === "copy" && !errorSession.hasData) {
+        if (errorPendingTarget !== null) errorSession.targetAbs = errorPendingTarget;
         fallbackCopyToDirect(errorSession);
         return;
       }
@@ -6725,13 +6948,14 @@ svg { display: block; flex: none; }
     syncTimeUi();
     if (!playbackState.active || !playbackState.ready) return;
     if (player.paused || player.ended) return;
+    if (pendingSeek.target !== null) return;
     if (Date.now() - playbackState.lastSaveAt < PLAYBACK_SAVE_INTERVAL_MS) return;
     saveCurrentProgress();
   });
   player.addEventListener("progress", function () {
     if (playerState.dragging || playerState.scrubbing) return;
     if (!playerState.duration) return;
-    setTimeline(absCurrentTime(), playerState.duration, computeBuffered());
+    setTimeline(uiCurrentTime(), playerState.duration, computeBuffered());
   });
   player.addEventListener("play", updatePlayUi);
   player.addEventListener("pause", updatePlayUi);
@@ -6769,11 +6993,16 @@ svg { display: block; flex: none; }
   }
   // 关页/退后台时主动断掉转码会话, 服务端随之杀掉 ffmpeg; 顺便用 beacon 落下最后进度。
   window.addEventListener("pagehide", function () {
+    // 退出/生命周期: 取消未提交的预览目标, 只保存真实播放位置 (避免旧定时器/预览写进进度)。
+    cancelPendingSeek();
     flushProgress({ beacon: true });
     stopTranscode();
   });
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "hidden") flushProgress({ beacon: true });
+    if (document.visibilityState === "hidden") {
+      cancelPendingSeek();
+      flushProgress({ beacon: true });
+    }
   });
 
   if (!document.pictureInPictureEnabled || typeof player.requestPictureInPicture !== "function") {
@@ -7248,6 +7477,7 @@ svg { display: block; flex: none; }
 
   function openDetail(key) {
     var seq = ++detailSeq;
+    cancelPendingSeek();
     flushProgress();
     detailInfo = { key: key, item: null, files: [], actionSig: "" };
     cleanupPlayer();
@@ -7305,6 +7535,7 @@ svg { display: block; flex: none; }
       window.scrollTo(0, 0);
     } else {
       if (!detailView.hidden) {
+        cancelPendingSeek();
         flushProgress();
         detailSeq++;
         cleanupPlayer();
