@@ -3348,6 +3348,29 @@ async function saveConfig(): Promise<void> {
   }
 }
 
+async function toggleLanHardware(event: Event): Promise<void> {
+  const enabled = (event.target as HTMLInputElement).checked;
+  lanBusy.value = true;
+  try {
+    const next = await run(enabled ? "开启硬件转码" : "关闭硬件转码", () =>
+      window.kura.lanPlaySetHardware(enabled),
+    );
+    if (next) {
+      lanPlay.value = next;
+      note.value = enabled
+        ? "已开启硬件转码（自动探测 NVENC / QSV / AMF，失败自动回退软件）"
+        : "已关闭硬件转码，使用软件编码 libx264";
+    } else {
+      // 失败时回读真实状态, 不让复选框停在未保存的值上
+      const current = (await window.kura.lanPlayStatus().catch(() => null)) ?? lanPlay.value;
+      lanPlay.value = current;
+      if (current && event.target) (event.target as HTMLInputElement).checked = current.hardwareTranscode === true;
+    }
+  } finally {
+    lanBusy.value = false;
+  }
+}
+
 async function toggleLanPlay(event: Event): Promise<void> {
   const enabled = (event.target as HTMLInputElement).checked;
   lanBusy.value = true;
@@ -5238,6 +5261,22 @@ async function testDmm(): Promise<void> {
             <span v-else class="muted">未开启</span>
           </div>
           <p v-if="lanPlay?.error" class="warn">启动失败：{{ lanPlay.error }}</p>
+          <label class="check">
+            <input
+              type="checkbox"
+              :checked="lanPlay?.hardwareTranscode === true"
+              :disabled="busy || lanBusy"
+              @change="toggleLanHardware"
+            />
+            可选硬件转码（默认关闭，自动探测 NVENC / QSV / AMF）
+          </label>
+          <p class="muted hint">
+            关闭时固定用软件编码 libx264（兼容优先）。开启后后台用短合成帧实际编码探测本机 NVIDIA NVENC /
+            Intel QSV / AMD AMF，不会阻塞启动或起播；只有视频全转码（安卓 HLS 与网页转码）可能用硬编，
+            原画直连、无损重封装、仅转音频不受影响。硬编初始化或运行失败会自动回退 libx264，
+            并在本次运行内不再反复尝试；当前播放会话随之安全重建。Kura 不安装驱动，驱动/显卡需系统已有；
+            此偏好只保存在本机 config.json，局域网客户端无法修改。
+          </p>
           <template v-if="lanPlay?.running">
             <p v-if="!lanPlay.hasLanAddress" class="warn">
               没有检测到局域网 IPv4 地址（可能没连 Wi-Fi / 网线），下面的地址只能本机访问。

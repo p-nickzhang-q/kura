@@ -135,6 +135,58 @@ class KuraApi(private val config: ServerConfig) {
         )
     }
 
+    /**
+     * 当前播放会话的只读诊断; 旧版电脑端没有 /api/playback-info (404) 或网络失败返回 null,
+     * 面板仍显示本机已知字段, 不报错、不打断播放。token 只在请求 URL 中, 不记录。
+     */
+    fun fetchPlaybackInfo(fileId: Int, sessionId: String?): ServerPlaybackInfo? {
+        if (fileId <= 0) return null
+        var path = "/api/playback-info?fileId=$fileId"
+        if (!sessionId.isNullOrBlank()) path += "&session=${encode(sessionId)}"
+        val text = try {
+            request("GET", path)
+        } catch (_: Exception) {
+            return null
+        }
+        val json = try {
+            JSONObject(text)
+        } catch (_: Exception) {
+            return null
+        }
+        val mode = json.nstr("mode")?.takeIf { it.isNotBlank() }
+        val encoderObj = json.optJSONObject("encoder")
+        val encoder = encoderObj?.let {
+            PlaybackEncoderInfo(
+                codec = it.nstr("codec"),
+                hardware = it.optBoolean("hardware", false),
+                label = it.nstr("label"),
+            )
+        }
+        val speedRaw = json.doubleOrNull("speed")?.takeIf { it > 0.0 }
+        return ServerPlaybackInfo(
+            source = parseMediaInfo(json.optJSONObject("source")),
+            mode = mode,
+            encoder = encoder,
+            output = parsePlaybackOutputInfo(json.optJSONObject("output")),
+            speed = speedRaw,
+        )
+    }
+
+    private fun parsePlaybackOutputInfo(obj: JSONObject?): PlaybackOutputInfo? {
+        if (obj == null) return null
+        return PlaybackOutputInfo(
+            videoCodec = obj.nstr("videoCodec"),
+            pixFmt = obj.nstr("pixFmt"),
+            width = obj.intOrNull("width"),
+            height = obj.intOrNull("height"),
+            audioCodec = obj.nstr("audioCodec"),
+            profile = obj.nstr("profile"),
+            level = obj.intOrNull("level"),
+            audioProfile = obj.nstr("audioProfile"),
+            audioChannels = obj.intOrNull("audioChannels"),
+        )
+    }
+
     /** POST /playback 写进度; 失败返回 null (调用方静默忽略, 不打断播放)。 */
     fun postPlayback(payload: PlaybackPayload): PlaybackProgress? {
         val body = JSONObject()

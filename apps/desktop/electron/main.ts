@@ -125,7 +125,9 @@ import {
   loadSettings,
   resolveJavdbCookie,
   generateLanToken,
+  resetLanHardwareEncoderCache,
   startLanServer,
+  warmLanHardwareTranscode,
   type LanServerInfo,
   type Library,
   type Runtime,
@@ -165,6 +167,7 @@ let settings: Settings = {
   crackedKeywords: [...DEFAULT_CRACKED_KEYWORDS],
   javdbCookie: "",
   lanPlay: false,
+  lanHardwareTranscode: false,
   lanToken: "",
 };
 
@@ -190,6 +193,7 @@ function refreshSettings(): Settings {
 function lanStatus() {
   return {
     enabled: settings.lanPlay === true,
+    hardwareTranscode: settings.lanHardwareTranscode === true,
     running: Boolean(lanServer),
     port: lanServer?.port ?? null,
     urls: lanServer?.urls ?? [],
@@ -1984,6 +1988,16 @@ function registerIpc(): void {
     const saved = saveSettings(rt.paths, { lanPlay: false });
     settings = saved;
     rt.settings = saved;
+    return lanStatus();
+  });
+  // 可选硬件转码: 只改本机 config.json, LAN HTTP API 没有任何修改入口。
+  handle("lanplay:set-hardware", async (_event, enabled: boolean) => {
+    const rt = mustRuntime();
+    const saved = saveSettings(rt.paths, { lanHardwareTranscode: enabled === true });
+    settings = saved;
+    rt.settings = saved;
+    resetLanHardwareEncoderCache();
+    if (saved.lanHardwareTranscode) warmLanHardwareTranscode(true);
     return lanStatus();
   });
 

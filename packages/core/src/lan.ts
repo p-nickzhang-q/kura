@@ -25,6 +25,14 @@ import {
   type HlsSegmentOutcome,
   type HlsSegmentPlan,
 } from "./hls-continuous";
+import {
+  hardwareVideoEncodeArgs,
+  markHardwareEncoderFailed,
+  resetHardwareEncoderProbe,
+  selectHardwareEncoder,
+  startHardwareEncoderProbe,
+  type HardwareEncoder,
+} from "./hardware-encode";
 import type { Runtime } from "./runtime";
 import { listLibraries } from "./db/rows";
 import { CONTENT_TYPES, CONTENT_TYPE_LABEL, DOMAIN_LABEL } from "./domain/types";
@@ -633,6 +641,24 @@ export function resetLanTranscodeCache(): void {
   hlsSegmentCache.clear();
   hlsSegmentCacheBytes = 0;
   hlsIdleCleanupMs = HLS_IDLE_CLEANUP_MS;
+  resetHardwareEncoderProbe();
+  resetLanSessionRecords();
+}
+
+/** 只清硬件编码探测结果, 不动正在播放的 HLS 会话/缓存 (设置切换用)。 */
+export function resetLanHardwareEncoderCache(): void {
+  resetHardwareEncoderProbe();
+}
+
+/**
+ * 设置开启后异步预热硬编探测 (不 await、不阻塞启动/详情/首播)。
+ * 探测完成前后的请求按已缓存结果选择; 未完成时当前会话先用软件。
+ */
+export function warmLanHardwareTranscode(enabled = true): void {
+  if (!enabled) return;
+  const tools = detectTranscodeTools();
+  if (!tools.ffmpeg) return;
+  void startHardwareEncoderProbe(tools.ffmpeg);
 }
 
 /** 只告诉调用方 ffmpeg/ffprobe 在不在, 不泄露具体路径。 */
@@ -703,6 +729,220 @@ export function buildFilePlaybackMeta(
     reason = "duration-unknown";
   }
   return { media, hls: reason === null, hlsReason: reason };
+}
+
+/* ---------------- 播放诊断 (只读, 按播放会话归属) ---------------- */
+
+export type LanPlaybackMode = "direct" | "copy" | "remux" | "audio-only" | "transcode";
+
+export interface LanPlaybackMediaInfo {
+  videoCodec: string | null;
+  pixFmt: string | null;
+  width: number | null;
+  height: number | null;
+  audioCodec: string | null;
+  profile: string | null;
+  level: number | null;
+  audioProfile: string | null;
+}
+
+export interface LanPlaybackOutputInfo extends LanPlaybackMediaInfo {
+  audioChannels: number | null;
+}
+
+export interface LanPlaybackEncoderInfo {
+  codec: "libx264" | "h264_nvenc" | "h264_qsv" | "h264_amf";
+  hardware: boolean;
+  label: string;
+}
+
+export interface LanPlaybackInfoSnapshot {
+  source: LanPlaybackMediaInfo | null;
+  mode: Exclude<LanPlaybackMode, "direct"> | null;
+  encoder: LanPlaybackEncoderInfo | null;
+  output: LanPlaybackOutputInfo | null;
+  /** 只有可靠测得时才给数值; 当前实现未测转码速度, 恒 null (界面不编造)。 */
+  speed: number | null;
+}
+
+interface LanSessionRecord {
+  fileId: number;
+  mode: Exclude<LanPlaybackMode, "direct">;
+  encoder: HardwareEncoder | null;
+  encoderKey: string;
+  hardwareFailed: boolean;
+  updatedAt: number;
+}
+
+const LAN_SESSION_MAX = 128;
+const LAN_SESSION_TTL_MS = 10 * 60 * 1000;
+const lanSessionRecords = new Map<string, LanSessionRecord>();
+
+/** 会话 id 只是客户端随机生成的关联键: 限制字符与长度, 不接受任意字符串。 */
+export function parseLanSessionId(value: unknown): string | null {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (!text || text.length > 64) return null;
+  return /^[A-Za-z0-9_-]+$/.test(text) ? text : null;
+}
+
+function pruneLanSessions(now: number = Date.now()): void {
+  for (const [key, rec] of lanSessionRecords) {
+    if (now - rec.updatedAt > LAN_SESSION_TTL_MS) lanSessionRecords.delete(key);
+  }
+  while (lanSessionRecords.size > LAN_SESSION_MAX) {
+    const oldest = lanSessionRecords.keys().next();
+    if (oldest.done) break;
+    lanSessionRecords.delete(oldest.value);
+  }
+}
+
+function updateLanSession(
+  sessionId: string | null | undefined,
+  fileId: number,
+  mode: Exclude<LanPlaybackMode, "direct">,
+  encoder: HardwareEncoder | null,
+  hardwareFailed = false,
+): void {
+  const id = parseLanSessionId(sessionId);
+  if (!id || !Number.isInteger(fileId) || fileId <= 0) return;
+  pruneLanSessions();
+  const previous = lanSessionRecords.get(id);
+  const same = previous && previous.fileId === fileId && previous.mode === mode;
+  const failed = hardwareFailed || Boolean(same && previous.hardwareFailed);
+  const chosen = failed ? null : encoder;
+  lanSessionRecords.delete(id);
+  lanSessionRecords.set(id, {
+    fileId,
+    mode,
+    encoder: chosen,
+    encoderKey: chosen ? chosen.id : "software",
+    hardwareFailed: failed,
+    updatedAt: Date.now(),
+  });
+}
+
+function getLanSessionRecord(sessionId: string | null, fileId: number): LanSessionRecord | null {
+  if (!sessionId) return null;
+  pruneLanSessions();
+  const rec = lanSessionRecords.get(sessionId);
+  if (!rec || rec.fileId !== fileId || Date.now() - rec.updatedAt > LAN_SESSION_TTL_MS) return null;
+  return rec;
+}
+
+function resetLanSessionRecords(): void {
+  lanSessionRecords.clear();
+}
+
+function outputScale(probe: MediaProbeInfo | null): { width: number | null; height: number | null } {
+  if (!probe || typeof probe.width !== "number" || typeof probe.height !== "number") {
+    return { width: null, height: null };
+  }
+  if (probe.width <= 0 || probe.height <= 0) return { width: null, height: null };
+  if (probe.width <= 1920) return { width: probe.width, height: probe.height };
+  const scaled = Math.max(2, Math.round((probe.height * 1920) / probe.width / 2) * 2);
+  return { width: 1920, height: scaled };
+}
+
+function sourceMediaInfo(probe: MediaProbeInfo | null): LanPlaybackMediaInfo | null {
+  if (!probe) return null;
+  return {
+    videoCodec: probe.videoCodec,
+    pixFmt: probe.pixFmt,
+    width: probe.width,
+    height: probe.height,
+    audioCodec: probe.audioCodec,
+    profile: probe.profile,
+    level: probe.level,
+    audioProfile: probe.audioProfile,
+  };
+}
+
+function encoderInfo(encoder: HardwareEncoder | null): LanPlaybackEncoderInfo {
+  if (!encoder) return { codec: "libx264", hardware: false, label: "libx264" };
+  return { codec: encoder.codec, hardware: true, label: encoder.label };
+}
+
+/** 按实际路径/模式与探测结果给出输出编码/分辨率 (纯函数, 仅新端会话查询用)。 */
+export function buildPlaybackOutputInfo(
+  probe: MediaProbeInfo | null,
+  mode: Exclude<LanPlaybackMode, "direct">,
+  encoder: HardwareEncoder | null = null,
+): LanPlaybackOutputInfo {
+  const copy: LanPlaybackOutputInfo = {
+    videoCodec: probe?.videoCodec ?? null,
+    pixFmt: probe?.pixFmt ?? null,
+    width: probe?.width ?? null,
+    height: probe?.height ?? null,
+    audioCodec: probe?.audioCodec ?? null,
+    profile: probe?.profile ?? null,
+    level: probe?.level ?? null,
+    audioProfile: probe?.audioProfile ?? null,
+    audioChannels: probe?.audioChannels ?? null,
+  };
+  if (mode === "transcode") {
+    const scaled = outputScale(probe);
+    return {
+      videoCodec: "h264",
+      pixFmt: "yuv420p",
+      width: scaled.width,
+      height: scaled.height,
+      audioCodec: "aac",
+      profile: "High",
+      level: 42,
+      audioProfile: "LC",
+      audioChannels: 2,
+    };
+  }
+  if (mode === "audio-only") {
+    return {
+      ...copy,
+      audioCodec: "aac",
+      audioProfile: "LC",
+      audioChannels: 2,
+    };
+  }
+  // copy / remux: 音视频都直接复制, 输出与源相同
+  return copy;
+}
+
+function buildLanPlaybackInfo(
+  rt: Runtime,
+  url: URL,
+  probe: MediaProbeInfo | null,
+): LanPlaybackInfoSnapshot {
+  const fileId = parseFileId(url.searchParams.get("fileId"));
+  const sessionId = parseLanSessionId(url.searchParams.get("session"));
+  const record = fileId !== null ? getLanSessionRecord(sessionId, fileId) : null;
+  if (!record) {
+    return { source: sourceMediaInfo(probe), mode: null, encoder: null, output: null, speed: null };
+  }
+  const isTranscode = record.mode === "transcode";
+  const encoder = isTranscode ? (record.encoder ?? null) : null;
+  return {
+    source: sourceMediaInfo(probe),
+    mode: record.mode,
+    encoder: isTranscode ? encoderInfo(encoder) : null,
+    output: buildPlaybackOutputInfo(probe, record.mode, encoder),
+    speed: null,
+  };
+}
+
+function resolveHlsEncoder(opts: {
+  sessionId: string | null;
+  fileId: number;
+  mode: HlsPipelineMode;
+  hardwareEnabled: boolean;
+  ffmpeg: string;
+}): HardwareEncoder | null {
+  if (opts.mode !== "transcode" || !opts.hardwareEnabled) return null;
+  if (opts.sessionId) {
+    const rec = getLanSessionRecord(opts.sessionId, opts.fileId);
+    if (rec && rec.mode === opts.mode) {
+      if (rec.hardwareFailed) return null;
+      return rec.encoder;
+    }
+  }
+  return selectHardwareEncoder(opts.ffmpeg);
 }
 
 function toPositiveInt(value: unknown): number | null {
@@ -1290,6 +1530,8 @@ export interface TranscodeArgsInput {
   startSec: number;
   width?: number | null;
   maxWidth?: number;
+  /** 可选硬件编码器; 仅全转码 fMP4 使用, 不支持时传 null/省略即 libx264。 */
+  hardware?: HardwareEncoder | null;
 }
 
 /**
@@ -1304,12 +1546,13 @@ export function buildTranscodeArgs(input: TranscodeArgsInput): string[] {
   const maxWidth = input.maxWidth ?? 1920;
   // 4K 源降到 1080p 能明显减负; 用探测到的宽度, 没探测结果就不加滤镜
   if (typeof input.width === "number" && input.width > maxWidth) args.push("-vf", `scale=${maxWidth}:-2`);
+  args.push("-map", "0:v:0?", "-map", "0:a:0?");
+  if (input.hardware) {
+    args.push(...hardwareVideoEncodeArgs(input.hardware));
+  } else {
+    args.push("-c:v", "libx264", "-preset", "veryfast", "-crf", "23");
+  }
   args.push(
-    "-map", "0:v:0?",
-    "-map", "0:a:0?",
-    "-c:v", "libx264",
-    "-preset", "veryfast",
-    "-crf", "23",
     "-pix_fmt", "yuv420p",
     "-profile:v", "high",
     "-level:v", "4.2",
@@ -1548,12 +1791,22 @@ interface HlsSessionRecord {
   cacheIdentity: string;
   mode: HlsPipelineMode;
   plan: HlsSegmentPlan;
+  encoder: HardwareEncoder | null;
+  encoderKey: string;
+  hardwareAttempted: boolean;
   createdAt: number;
 }
 
-/** 内存 LRU: 同一 fileId|size|mtime|mode|index 重复请求/回拖直接命中, 不再起 ffmpeg。 */
-function hlsCacheKey(fileId: number, size: number, mtimeMs: number, index: number, mode: HlsPipelineMode = "transcode"): string {
-  return `${fileId}|${size}|${mtimeMs}|${mode}|${index}`;
+/** 内存 LRU: 同一 fileId|size|mtime|mode|encoder|index 重复请求/回拖直接命中, 不再起 ffmpeg。 */
+function hlsCacheKey(
+  fileId: number,
+  size: number,
+  mtimeMs: number,
+  index: number,
+  mode: HlsPipelineMode = "transcode",
+  encoderKey = "software",
+): string {
+  return `${fileId}|${size}|${mtimeMs}|${mode}|${encoderKey}|${index}`;
 }
 
 function getCachedHlsSegment(key: string): Buffer | null {
@@ -1699,8 +1952,14 @@ function hlsFileIdentity(fileId: number, size: number, mtimeMs: number): string 
   return `${fileId}|${size}|${mtimeMs}`;
 }
 
-function hlsCacheIdentity(fileId: number, size: number, mtimeMs: number, mode: HlsPipelineMode): string {
-  return `${hlsFileIdentity(fileId, size, mtimeMs)}|${mode}`;
+function hlsCacheIdentity(
+  fileId: number,
+  size: number,
+  mtimeMs: number,
+  mode: HlsPipelineMode,
+  encoderKey = "software",
+): string {
+  return `${hlsFileIdentity(fileId, size, mtimeMs)}|${mode}|${encoderKey}`;
 }
 
 async function resolveHlsSegmentPlan(
@@ -1740,6 +1999,9 @@ function startHlsContinuousSession(opts: {
   plan: HlsSegmentPlan;
   startIndex: number;
   allowedThrough: number;
+  /** 仅 transcode 模式会传非空; 传入前由调用方 resolveHlsEncoder 选定并固定到会话。 */
+  encoder: HardwareEncoder | null;
+  sessionId: string | null;
 }): HlsSessionRecord | null {
   const tools = detectTranscodeTools();
   if (!tools.ffmpeg) return null;
@@ -1747,6 +2009,7 @@ function startHlsContinuousSession(opts: {
   const startIndex = Math.max(0, Math.min(plan.segments.length - 1, Math.floor(opts.startIndex)));
   const segment = plan.segments[startIndex];
   if (!segment) return null;
+  const encoder = plan.mode === "transcode" ? opts.encoder : null;
 
   // 进程并发有界: 满额时只淘汰没人等且最久没访问的会话; 有人等的会话绝不误杀。
   while (hlsSessions.filter((r) => !r.session.finished && !r.session.cancelled).length >= MAX_CONCURRENT_HLS_SEGMENTS) {
@@ -1759,7 +2022,14 @@ function startHlsContinuousSession(opts: {
 
   // 同一文件跳到新的起点时, 清掉已经闲置较久的旧会话, 避免同一段被两个会话重复生成;
   // 仍在有人等或刚访问过的会话保留 (不同播放端并发互不误杀)。
-  const cacheIdentity = hlsCacheIdentity(opts.fileId, opts.size, opts.mtimeMs, plan.mode);
+  const initialEncoderKey = encoder ? encoder.id : "software";
+  const cacheIdentity = hlsCacheIdentity(
+    opts.fileId,
+    opts.size,
+    opts.mtimeMs,
+    plan.mode,
+    initialEncoderKey,
+  );
   const now = Date.now();
   for (const rec of [...hlsSessions]) {
     if (rec.cacheIdentity !== cacheIdentity) continue;
@@ -1770,26 +2040,51 @@ function startHlsContinuousSession(opts: {
 
   const identity = hlsFileIdentity(opts.fileId, opts.size, opts.mtimeMs);
   const ffmpeg = tools.ffmpeg;
-  const args = buildHlsContinuousArgs({
-    inputPath: opts.path,
-    startSec: segment.startSec,
-    mode: plan.mode,
-    segmentDurationSec: plan.segmentDurationSec,
-    frameRate: opts.probe.frameRate ?? null,
-    width: opts.probe.width ?? null,
-    baseOffsetSec: HLS_TS_BASE_OFFSET_SEC,
-  });
+  const buildArgs = (hardware: HardwareEncoder | null): string[] =>
+    buildHlsContinuousArgs({
+      inputPath: opts.path,
+      startSec: segment.startSec,
+      mode: plan.mode,
+      segmentDurationSec: plan.segmentDurationSec,
+      frameRate: opts.probe.frameRate ?? null,
+      width: opts.probe.width ?? null,
+      baseOffsetSec: HLS_TS_BASE_OFFSET_SEC,
+      hardware,
+    });
+  const args = buildArgs(encoder);
+  const fallbackArgs = encoder ? buildArgs(null) : undefined;
   const boundaryPts = plan.segments.slice(startIndex + 1).map((seg) => HLS_TS_BASE_OFFSET_SEC + seg.startSec);
-  let record!: HlsSessionRecord;
+  let record: HlsSessionRecord | undefined;
+  let activeEncoderKey = initialEncoderKey;
   const session = new HlsContinuousSession({
     ffmpeg,
     args,
+    fallbackArgs,
     startIndex,
     segmentCount: plan.segments.length - startIndex,
     initialAllowedThrough: opts.allowedThrough,
     boundaryPts,
     onSegment: (index, body) => {
-      putCachedHlsSegment(hlsCacheKey(opts.fileId, opts.size, opts.mtimeMs, index, plan.mode), body);
+      putCachedHlsSegment(
+        hlsCacheKey(opts.fileId, opts.size, opts.mtimeMs, index, plan.mode, activeEncoderKey),
+        body,
+      );
+    },
+    onHardwareFailure: () => {
+      markHardwareEncoderFailed(ffmpeg, encoder);
+      activeEncoderKey = "software";
+      if (record) {
+        record.encoder = null;
+        record.encoderKey = "software";
+        record.cacheIdentity = hlsCacheIdentity(
+          opts.fileId,
+          opts.size,
+          opts.mtimeMs,
+          plan.mode,
+          "software",
+        );
+      }
+      updateLanSession(opts.sessionId, opts.fileId, plan.mode, null, true);
     },
     onFinish: () => {
       if (record) removeHlsSessionRecord(record);
@@ -1805,8 +2100,12 @@ function startHlsContinuousSession(opts: {
     cacheIdentity,
     mode: plan.mode,
     plan,
+    encoder,
+    encoderKey: activeEncoderKey,
+    hardwareAttempted: encoder !== null,
     createdAt: now,
   };
+  updateLanSession(opts.sessionId, opts.fileId, plan.mode, encoder, false);
   if (session.spawned) hlsSpawnedJobs += 1;
   if (session.finished || session.cancelled) return null;
   hlsSessions.push(record);
@@ -1843,10 +2142,16 @@ function ensureHlsSessionForSegment(opts: {
   plan: HlsSegmentPlan;
   index: number;
   allowedThrough: number;
+  encoder: HardwareEncoder | null;
+  sessionId: string | null;
 }): HlsSessionRecord | null {
-  const cacheIdentity = hlsCacheIdentity(opts.fileId, opts.size, opts.mtimeMs, opts.plan.mode);
+  const encoderKey = opts.encoder ? opts.encoder.id : "software";
+  const cacheIdentity = hlsCacheIdentity(opts.fileId, opts.size, opts.mtimeMs, opts.plan.mode, encoderKey);
   const existing = findHlsSessionForSegment(cacheIdentity, opts.index);
-  if (existing) return existing;
+  if (existing) {
+    updateLanSession(opts.sessionId, opts.fileId, opts.plan.mode, existing.encoder, !existing.encoder && existing.hardwareAttempted);
+    return existing;
+  }
   return startHlsContinuousSession({
     fileId: opts.fileId,
     size: opts.size,
@@ -1856,6 +2161,8 @@ function ensureHlsSessionForSegment(opts: {
     plan: opts.plan,
     startIndex: opts.index,
     allowedThrough: opts.allowedThrough,
+    encoder: opts.encoder,
+    sessionId: opts.sessionId,
   });
 }
 
@@ -1906,6 +2213,7 @@ export type LanRoute =
   | { name: "api-item" }
   | { name: "api-facets" }
   | { name: "api-capabilities" }
+  | { name: "api-playback-info" }
   | { name: "playback" }
   | { name: "image" }
   | { name: "video"; id: number | null }
@@ -1921,6 +2229,7 @@ export function classifyLanRoute(pathname: string): LanRoute {
   if (pathname === "/api/item") return { name: "api-item" };
   if (pathname === "/api/facets") return { name: "api-facets" };
   if (pathname === "/api/capabilities") return { name: "api-capabilities" };
+  if (pathname === "/api/playback-info") return { name: "api-playback-info" };
   if (pathname === "/playback") return { name: "playback" };
   if (pathname === "/image") return { name: "image" };
   const videoMatch = /^\/video\/([^/]+)$/.exec(pathname);
@@ -2332,6 +2641,8 @@ export async function startLanServer(
   if (!options.token) throw new AppError("手机播放缺少访问 token", EXIT.INTERNAL);
   // 先把 ffmpeg/ffprobe 探测一遍 (同步最多几秒), 别把首屏请求卡在探测上。
   detectTranscodeTools();
+  // 可选硬编探测在后台跑, 不 await: 首次播放可能先用软件, 探测完成后后续会话再用硬编。
+  if (rt.settings?.lanHardwareTranscode === true) warmLanHardwareTranscode(true);
   const startPort = options.port ?? DEFAULT_LAN_PORT;
   const attempts = options.portAttempts ?? LAN_PORT_ATTEMPTS;
   const host = options.host ?? "0.0.0.0";
@@ -2484,29 +2795,38 @@ function streamFfmpegResponse(opts: {
   failureLabel: string;
   failureMessage: string;
   onRelease: () => void;
+  /** 硬编主尝试失败时回退的软件参数; 只在尚未向客户端写过任何字节时同请求重试。 */
+  fallbackArgs?: string[];
+  /** 主尝试失败 (探测假阳性/运行期硬编失败) 通知调用方禁用硬编; 只调一次。 */
+  onHardwareFailure?: () => void;
 }): void {
   const { req, res, headers } = opts;
-  let child: ReturnType<typeof spawn>;
-  try {
-    child = spawn(opts.ffmpeg, opts.args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-  } catch {
-    opts.onRelease();
-    if (!res.headersSent) sendText(res, 503, "无法启动 ffmpeg", false);
-    else res.destroy();
-    return;
-  }
-
+  let child: ReturnType<typeof spawn> | null = null;
   let headersWritten = false;
   let bytesWritten = 0;
   let stderrTail = "";
   let finished = false;
+  let usedFallback = false;
+  let hardwareFailureNotified = false;
 
   const killChild = (): void => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
+    const current = child;
+    if (!current || current.exitCode !== null || current.signalCode !== null) return;
     try {
-      child.kill("SIGKILL");
+      current.kill("SIGKILL");
     } catch {
       // 已退出
+    }
+  };
+  const releaseChild = (target: ReturnType<typeof spawn>): void => {
+    try {
+      target.stdout?.pause();
+      target.stdout?.removeAllListeners("data");
+      target.stdout?.destroy();
+      target.stderr?.removeAllListeners("data");
+      target.stderr?.destroy();
+    } catch {
+      // ignore
     }
   };
   // 客户端断开 / 取消 / 响应出错: 杀掉 ffmpeg, 不留下空转的转码/重封装进程
@@ -2514,7 +2834,7 @@ function streamFfmpegResponse(opts: {
     if (!res.writableEnded) killChild();
   };
   const onDrain = (): void => {
-    child.stdout?.resume();
+    child?.stdout?.resume();
   };
   res.on("close", onResponseClose);
   res.on("error", killChild);
@@ -2528,38 +2848,13 @@ function streamFfmpegResponse(opts: {
     req.off("aborted", killChild);
   };
 
-  child.stdout?.on("data", (chunk: Buffer) => {
-    if (res.destroyed) {
-      killChild();
-      return;
-    }
-    bytesWritten += chunk.byteLength;
-    if (!headersWritten) {
-      headersWritten = true;
-      res.socket?.setNoDelay(true);
-      res.writeHead(200, headers);
-    }
-    // 写不进去就暂停读 ffmpeg stdout, 靠 backpressure 压住产出速度
-    if (!res.write(chunk)) child.stdout?.pause();
-  });
-  child.stderr?.on("data", (chunk: Buffer) => {
-    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-800);
-  });
-  child.on("error", () => {
-    if (finished) return;
-    finished = true;
-    cleanup();
-    opts.onRelease();
-    if (!headersWritten) sendText(res, 503, "无法启动 ffmpeg", false);
-    else if (!res.writableEnded) res.end();
-  });
-  child.on("close", (code) => {
+  const finishSuccess = (): void => {
     if (finished) return;
     finished = true;
     cleanup();
     opts.onRelease();
     if (!headersWritten) {
-      if (code === 0 && bytesWritten === 0) {
+      if (bytesWritten === 0) {
         // 起点落在文件末尾之类: 没有可播内容, 回空 200 让客户端自行收尾
         res.writeHead(200, headers);
         res.end();
@@ -2570,7 +2865,99 @@ function streamFfmpegResponse(opts: {
       return;
     }
     if (!res.writableEnded) res.end();
-  });
+  };
+
+  const finishFailure = (): void => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    opts.onRelease();
+    if (!headersWritten) sendText(res, 503, "无法启动 ffmpeg", false);
+    else if (!res.writableEnded) res.end();
+  };
+
+  const finishFailedBeforeData = (spawnError: boolean): void => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    opts.onRelease();
+    if (headersWritten) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    if (spawnError) {
+      sendText(res, 503, "无法启动 ffmpeg", false);
+      return;
+    }
+    const tail = lastStderrLine(stderrTail);
+    sendText(res, 500, tail ? `${opts.failureLabel}: ${tail}` : opts.failureMessage, false);
+  };
+
+  const handleAttemptFailure = (isFallback: boolean, spawnError: boolean): void => {
+    if (finished) return;
+    if (!isFallback && !hardwareFailureNotified) {
+      hardwareFailureNotified = true;
+      opts.onHardwareFailure?.();
+    }
+    // 只重试一次, 且只在尚未给客户端发出任何内容 (没写响应头/字节) 时同请求回退软件,
+    // 不把软件输出拼到半截硬编流后面。
+    if (!isFallback && opts.fallbackArgs && !usedFallback && !headersWritten && bytesWritten === 0) {
+      usedFallback = true;
+      stderrTail = "";
+      spawnAttempt(opts.fallbackArgs, true);
+      return;
+    }
+    if (!headersWritten && bytesWritten === 0) {
+      finishFailedBeforeData(spawnError);
+      return;
+    }
+    finishFailure();
+  };
+
+  const spawnAttempt = (args: string[], isFallback: boolean): void => {
+    let spawned: ReturnType<typeof spawn>;
+    try {
+      spawned = spawn(opts.ffmpeg, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    } catch {
+      handleAttemptFailure(isFallback, true);
+      return;
+    }
+    child = spawned;
+    spawned.stdout?.on("data", (chunk: Buffer) => {
+      if (child !== spawned || finished) return;
+      if (res.destroyed) {
+        killChild();
+        return;
+      }
+      bytesWritten += chunk.byteLength;
+      if (!headersWritten) {
+        headersWritten = true;
+        res.socket?.setNoDelay(true);
+        res.writeHead(200, headers);
+      }
+      // 写不进去就暂停读 ffmpeg stdout, 靠 backpressure 压住产出速度
+      if (!res.write(chunk)) spawned.stdout?.pause();
+    });
+    spawned.stderr?.on("data", (chunk: Buffer) => {
+      if (child !== spawned) return;
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-800);
+    });
+    spawned.on("error", () => {
+      if (child !== spawned) return;
+      child = null;
+      releaseChild(spawned);
+      handleAttemptFailure(isFallback, true);
+    });
+    spawned.on("close", (code) => {
+      if (child !== spawned) return;
+      child = null;
+      releaseChild(spawned);
+      if (code === 0) finishSuccess();
+      else handleAttemptFailure(isFallback, false);
+    });
+  };
+
+  spawnAttempt(opts.args, false);
 }
 
 /**
@@ -2601,6 +2988,7 @@ async function handleTranscodeRequest(
     sendText(res, 503, "电脑端未找到 ffmpeg，无法转码播放", head);
     return;
   }
+  const ffmpegPath = tools.ffmpeg;
   const path = fileId === null ? null : resolveRegisteredVideoPath(rt, fileId);
   if (!path) {
     sendText(res, 404, "not found", head);
@@ -2634,30 +3022,52 @@ async function handleTranscodeRequest(
     activeTranscodes = Math.max(0, activeTranscodes - 1);
   };
 
+  const sessionId = parseLanSessionId(url.searchParams.get("session"));
   let args: string[];
+  let fallbackArgs: string[] | undefined;
+  let hardware: HardwareEncoder | null = null;
   try {
     const probe = await probeMedia(path);
     const startSec = clampTranscodeStart(url.searchParams.get("start"), probe?.durationSec ?? null);
+    hardware =
+      rt.settings?.lanHardwareTranscode === true ? selectHardwareEncoder(ffmpegPath) : null;
     args = buildTranscodeArgs({
       inputPath: path,
       startSec,
       width: probe?.width ?? null,
+      hardware,
     });
+    fallbackArgs = hardware
+      ? buildTranscodeArgs({
+          inputPath: path,
+          startSec,
+          width: probe?.width ?? null,
+          hardware: null,
+        })
+      : undefined;
   } catch {
     release();
     if (!res.headersSent) sendText(res, 503, "无法启动 ffmpeg", false);
     else res.destroy();
     return;
   }
+  if (fileId !== null) updateLanSession(sessionId, fileId, "transcode", hardware, false);
   streamFfmpegResponse({
     req,
     res,
-    ffmpeg: tools.ffmpeg,
+    ffmpeg: ffmpegPath,
     args,
     headers: LAN_TRANSCODE_HEADERS,
     failureLabel: "转码失败",
     failureMessage: "转码失败，请重试或改用外部播放器。",
     onRelease: release,
+    fallbackArgs,
+    onHardwareFailure: hardware
+      ? () => {
+          markHardwareEncoderFailed(ffmpegPath, hardware);
+          if (fileId !== null) updateLanSession(sessionId, fileId, "transcode", null, true);
+        }
+      : undefined,
   });
 }
 
@@ -2750,6 +3160,9 @@ async function handleCopyStreamRequest(
     activeTranscodes = Math.max(0, activeTranscodes - 1);
   };
   const args = buildCopyArgs({ inputPath: path, startSec: kf });
+  if (fileId !== null) {
+    updateLanSession(parseLanSessionId(url.searchParams.get("session")), fileId, "copy", null, false);
+  }
   streamFfmpegResponse({
     req,
     res,
@@ -2822,7 +3235,18 @@ async function handleHlsPlaylistRequest(
   const startSec = clampTranscodeStart(url.searchParams.get("start"), duration);
   const startIndex = pickHlsStartSegmentIndex(plan.segments, startSec);
   const lastAllowed = Math.min(plan.segments.length - 1, startIndex + HLS_PLAYLIST_PREFETCH_SEGMENTS - 1);
-  const cacheIdentity = hlsCacheIdentity(fileId, size, mtimeMs, plan.mode);
+  const sessionId = parseLanSessionId(url.searchParams.get("session"));
+  const encoder = head
+    ? null
+    : resolveHlsEncoder({
+        sessionId,
+        fileId,
+        mode: plan.mode,
+        hardwareEnabled: rt.settings?.lanHardwareTranscode === true,
+        ffmpeg: tools.ffmpeg,
+      });
+  const encoderKey = encoder ? encoder.id : "software";
+  const cacheIdentity = hlsCacheIdentity(fileId, size, mtimeMs, plan.mode, encoderKey);
   const existing = hlsSessions.find(
     (rec) =>
       rec.cacheIdentity === cacheIdentity &&
@@ -2834,6 +3258,13 @@ async function handleHlsPlaylistRequest(
   );
   if (existing) {
     existing.session.allowThrough(lastAllowed);
+    updateLanSession(
+      sessionId,
+      fileId,
+      plan.mode,
+      existing.encoder,
+      !existing.encoder && existing.hardwareAttempted,
+    );
     return;
   }
   startHlsContinuousSession({
@@ -2845,6 +3276,8 @@ async function handleHlsPlaylistRequest(
     plan,
     startIndex,
     allowedThrough: lastAllowed,
+    encoder,
+    sessionId,
   });
 }
 
@@ -2899,6 +3332,7 @@ function awaitHlsSegment(
  */
 async function handleHlsSegmentRequest(
   rt: Runtime,
+  url: URL,
   req: IncomingMessage,
   res: ServerResponse,
   fileId: number | null,
@@ -2950,8 +3384,31 @@ async function handleHlsSegmentRequest(
     return;
   }
   const identity = hlsFileIdentity(fileId, size, mtimeMs);
-  const cacheIdentity = hlsCacheIdentity(fileId, size, mtimeMs, plan.mode);
-  const key = hlsCacheKey(fileId, size, mtimeMs, index, plan.mode);
+  const sessionId = parseLanSessionId(url.searchParams.get("session"));
+  const resolvedEncoder = head
+    ? null
+    : resolveHlsEncoder({
+        sessionId,
+        fileId,
+        mode: plan.mode,
+        hardwareEnabled: rt.settings?.lanHardwareTranscode === true,
+        ffmpeg: tools.ffmpeg,
+      });
+  const cacheIdentity = hlsCacheIdentity(
+    fileId,
+    size,
+    mtimeMs,
+    plan.mode,
+    resolvedEncoder ? resolvedEncoder.id : "software",
+  );
+  const key = hlsCacheKey(
+    fileId,
+    size,
+    mtimeMs,
+    index,
+    plan.mode,
+    resolvedEncoder ? resolvedEncoder.id : "software",
+  );
   const cached = getCachedHlsSegment(key);
   if (head) {
     if (cached) {
@@ -2979,7 +3436,7 @@ async function handleHlsSegmentRequest(
     res.end(cached);
     return;
   }
-  const record = ensureHlsSessionForSegment({
+  let record = ensureHlsSessionForSegment({
     fileId,
     size,
     mtimeMs,
@@ -2988,6 +3445,8 @@ async function handleHlsSegmentRequest(
     plan,
     index,
     allowedThrough: index + HLS_PREFETCH_AHEAD,
+    encoder: resolvedEncoder,
+    sessionId,
   });
   if (!record) {
     sendText(res, 503, "HLS 转码并发已满，请稍后重试", head);
@@ -2995,10 +3454,43 @@ async function handleHlsSegmentRequest(
   }
   record.session.allowThrough(index + HLS_PREFETCH_AHEAD);
   // 在等待前把允许预读窗口推进到当前段 + 预读前瞻。
-  const outcome = await awaitHlsSegment(record.session, index, req, res);
+  let outcome = await awaitHlsSegment(record.session, index, req, res);
   if (res.destroyed || res.writableEnded || req.destroyed) {
     if (record.session.waitingCount === 0 && !record.session.finished) record.session.stop();
     return;
+  }
+  // 硬编已经产出过完整分段后才失败: 不在旧会话/半截流上继续拼, 从同一段序号安全重建软件会话;
+  // 全局已 markHardwareEncoderFailed, 重建会选 libx264, 且只会重试这一次。
+  if (
+    !outcome.ok &&
+    outcome.reason === "failed" &&
+    record.hardwareAttempted &&
+    !record.session.fallbackAttempted &&
+    !res.destroyed &&
+    !res.writableEnded &&
+    !req.destroyed
+  ) {
+    const retryRecord = ensureHlsSessionForSegment({
+      fileId,
+      size,
+      mtimeMs,
+      path,
+      probe,
+      plan,
+      index,
+      allowedThrough: index + HLS_PREFETCH_AHEAD,
+      encoder: null,
+      sessionId,
+    });
+    if (retryRecord) {
+      record = retryRecord;
+      record.session.allowThrough(index + HLS_PREFETCH_AHEAD);
+      outcome = await awaitHlsSegment(record.session, index, req, res);
+      if (res.destroyed || res.writableEnded || req.destroyed) {
+        if (record.session.waitingCount === 0 && !record.session.finished) record.session.stop();
+        return;
+      }
+    }
   }
   if (outcome.ok && outcome.body) {
     res.writeHead(200, {
@@ -3127,6 +3619,21 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
     sendJson(res, 200, transcodeCapabilities(), head);
     return;
   }
+  if (route.name === "api-playback-info") {
+    const fileId = parseFileId(url.searchParams.get("fileId"));
+    if (fileId === null) {
+      sendJson(res, 400, { error: "bad fileId" }, head);
+      return;
+    }
+    const path = resolveRegisteredVideoPath(rt, fileId);
+    if (!path) {
+      sendJson(res, 404, { error: "not found" }, head);
+      return;
+    }
+    const probe = await probeMedia(path);
+    sendJson(res, 200, buildLanPlaybackInfo(rt, url, probe), head);
+    return;
+  }
   if (route.name === "image") {
     const key = (url.searchParams.get("key") ?? "").trim();
     const kind: LanImageKind = url.searchParams.get("kind") === "panorama" ? "panorama" : "cover";
@@ -3198,7 +3705,7 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
     return;
   }
   if (route.name === "hls-segment") {
-    await handleHlsSegmentRequest(rt, req, res, route.id, route.index, head);
+    await handleHlsSegmentRequest(rt, url, req, res, route.id, route.index, head);
     return;
   }
   sendText(res, 404, "not found", head);
@@ -4079,6 +4586,103 @@ svg { display: block; flex: none; }
   top: calc(max(12px, env(safe-area-inset-top)) + 44px);
 }
 
+/* ---------- 播放信息面板 (只读诊断) ---------- */
+.stage-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.info-btn {
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--glass);
+  color: var(--text);
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1;
+  pointer-events: auto;
+  backdrop-filter: blur(10px);
+  transition: background-color 180ms ease, transform 180ms ease;
+}
+.info-btn:hover { background: rgba(244, 246, 250, 0.12); }
+.info-btn:active { transform: scale(0.96); }
+.stage.controls-hidden .info-btn { pointer-events: none; }
+.info-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 6;
+  background: rgba(9, 11, 15, 0.44);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+}
+.info-panel {
+  position: fixed;
+  z-index: 7;
+  top: 12px;
+  right: 12px;
+  bottom: 12px;
+  width: min(360px, calc(100% - 24px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 20px;
+  border: 1px solid var(--line-strong);
+  background: rgba(17, 21, 28, 0.95);
+  color: var(--text);
+  box-shadow: var(--shadow-2);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  pointer-events: auto;
+}
+.info-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 8px 12px 16px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.info-title { font-family: var(--font-display); font-size: 16px; font-weight: 600; }
+.info-energy { font-size: 12px; color: var(--muted); }
+.info-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+}
+.info-row { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 12px; align-items: start; }
+.info-label { color: var(--faint); font-size: 12px; line-height: 1.5; }
+.info-value { color: var(--text); font-size: 13px; line-height: 1.5; word-break: break-word; font-variant-numeric: tabular-nums; }
+.info-note { margin: 2px 0 0; color: var(--faint); font-size: 12px; line-height: 16px; }
+.stage:fullscreen .info-panel, .stage:-webkit-full-screen .info-panel {
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+  bottom: max(12px, env(safe-area-inset-bottom));
+}
+@media (max-width: 900px) {
+  .info-panel {
+    top: auto;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    width: auto;
+    max-height: calc(100% - 16px);
+    border-radius: 20px;
+  }
+  .info-head { padding: 12px 8px 12px 16px; }
+  .info-body { padding: 16px; }
+}
+@media (max-width: 480px) {
+  .info-row { grid-template-columns: 82px minmax(0, 1fr); gap: 10px; }
+}
+
 /* ---------- responsive ---------- */
 @media (min-width: 901px) {
   .sheet {
@@ -4289,11 +4893,22 @@ svg { display: block; flex: none; }
       <div id="gesture-layer" class="gesture-layer" aria-hidden="true"></div>
       <div class="stage-top">
         <span class="live-pill"><span class="pulse" aria-hidden="true"></span><span id="player-state-text">已暂停</span></span>
-        <span id="quality-label" class="quality">原文件直连</span>
+        <div class="stage-actions">
+          <span id="quality-label" class="quality">原文件直连</span>
+          <button id="info-btn" class="info-btn" type="button" aria-label="播放信息" title="播放信息" aria-expanded="false" aria-controls="info-panel">i</button>
+        </div>
       </div>
       <div id="player-buffer" class="player-buffer" hidden><span class="spinner" aria-hidden="true"></span>缓冲中…</div>
       <div id="player-error" class="player-error" hidden></div>
       <div id="player-hint" class="player-hint" role="status" aria-live="polite" hidden></div>
+      <div id="info-scrim" class="info-scrim" hidden></div>
+      <section id="info-panel" class="info-panel" role="dialog" aria-modal="true" aria-label="播放信息" hidden>
+        <div class="info-head">
+          <span class="info-title">播放信息</span>
+          <button id="info-close" class="icon-btn" type="button" aria-label="关闭播放信息">×</button>
+        </div>
+        <div id="info-body" class="info-body"></div>
+      </section>
       <div id="seek-hud" class="seek-hud" aria-hidden="true" hidden>
         <div class="seek-hud-main"><span id="seek-hud-time" class="seek-hud-time">00:00</span><span id="seek-hud-total" class="seek-hud-total">/ --:--</span></div>
         <span id="seek-hud-delta" class="seek-hud-delta">快进 +00:00</span>
@@ -4521,6 +5136,11 @@ svg { display: block; flex: none; }
   var landscapeBtn = document.getElementById("landscape-btn");
   var playerHint = document.getElementById("player-hint");
   var qualityLabel = document.getElementById("quality-label");
+  var infoBtn = document.getElementById("info-btn");
+  var infoScrim = document.getElementById("info-scrim");
+  var infoPanel = document.getElementById("info-panel");
+  var infoClose = document.getElementById("info-close");
+  var infoBody = document.getElementById("info-body");
   var gestureLayer = document.getElementById("gesture-layer");
   var seekHud = document.getElementById("seek-hud");
   var seekHudTime = document.getElementById("seek-hud-time");
@@ -5337,6 +5957,18 @@ svg { display: block; flex: none; }
   var TAP_TOGGLE_DELAY_MS = 280;
   var HUD_FADE_MS = 250;
   var controlsHidden = false;
+  var infoOpen = false;
+  var playbackInfo = { open: false, timer: 0, netTimer: 0, server: null, loading: false };
+  var diagnosticsState = {
+    sessionId: "",
+    hasStarted: false,
+    stalled: false,
+    rebufferCount: 0,
+    receiveBytes: 0,
+    receiveReadMs: 0
+  };
+  // 已发出部分转码内容后失败: 同位置重建一次 (有界), 不在半截流上继续拼。
+  var transcodeRecovery = { attempted: false };
   var autoHideTimer = 0;
   var tapTimer = 0;
   var tapPending = false;
@@ -5643,6 +6275,209 @@ svg { display: block; flex: none; }
     qualityLabel.textContent = playerState.mode === "transcode" ? "自动转码" : "原文件直连";
   }
 
+  /* ---------- 播放信息 (当前会话只读诊断) ---------- */
+  function newPlaybackSessionId(prefix) {
+    return (prefix || "p") + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+  }
+  function nowMs() {
+    return (typeof performance !== "undefined" && typeof performance.now === "function")
+      ? performance.now()
+      : Date.now();
+  }
+  function resetPlaybackDiagnostics(prefix) {
+    diagnosticsState.sessionId = newPlaybackSessionId(prefix);
+    diagnosticsState.hasStarted = false;
+    diagnosticsState.stalled = false;
+    diagnosticsState.rebufferCount = 0;
+    diagnosticsState.receiveBytes = 0;
+    diagnosticsState.receiveReadMs = 0;
+    playbackInfo.server = null;
+    playbackInfo.loading = false;
+    if (infoOpen) {
+      clear(infoBody);
+      renderInfoPanel();
+    }
+  }
+  function codecDisplay(codec) {
+    var lower = String(codec || "").toLowerCase();
+    if (lower === "h264" || lower === "avc" || lower === "avc1") return "H.264";
+    if (lower === "hevc" || lower === "h265") return "HEVC";
+    if (lower === "vp9") return "VP9";
+    if (lower === "av1") return "AV1";
+    if (lower === "aac") return "AAC";
+    if (lower === "mp3") return "MP3";
+    if (lower === "ac3") return "AC-3";
+    if (lower === "eac3") return "E-AC-3";
+    return String(codec || "").toUpperCase();
+  }
+  function mediaSummary(media) {
+    if (!media) return "未知";
+    var bits = [];
+    if (media.videoCodec) {
+      var video = codecDisplay(media.videoCodec);
+      if (media.profile) video += " " + media.profile;
+      if (media.width && media.height) video += " " + media.width + "×" + media.height;
+      if (media.pixFmt) video += "（" + media.pixFmt + "）";
+      bits.push(video);
+    }
+    if (media.audioCodec) {
+      var audio = codecDisplay(media.audioCodec);
+      if (media.audioProfile) audio += " " + media.audioProfile;
+      if (media.audioChannels) audio += " " + media.audioChannels + " 声道";
+      bits.push(audio);
+    }
+    return bits.length ? bits.join(" · ") : "未知";
+  }
+  function playbackPathLabel() {
+    if (!playerState.hasSrc && !playerState.lastFile) return "未知";
+    if (playerState.mode === "direct") return "原画直连";
+    if (playerState.mode === "copy") return "无损重封装";
+    var server = playbackInfo.server;
+    if (server && server.mode === "remux") return "无损重封装";
+    if (server && server.mode === "audio-only") return "仅转音频";
+    if (server && server.mode === "transcode") return "全转码";
+    return "兼容转码（旧版电脑端未细分）";
+  }
+  function playbackOutputLabel(pathLabel, sourceMedia) {
+    if (playerState.mode === "direct") return mediaSummary(sourceMedia);
+    if (playerState.mode === "copy") return mediaSummary(sourceMedia);
+    var server = playbackInfo.server;
+    if (server && server.output) return mediaSummary(server.output);
+    if (pathLabel === "兼容转码（旧版电脑端未细分）") return "未知（旧版电脑端未提供详细输出）";
+    return "未知";
+  }
+  function playbackEncoderLabel(pathLabel) {
+    if (playerState.mode === "direct") return "不适用（原文件直通）";
+    if (playerState.mode === "copy") return "不适用（视频直通）";
+    if (pathLabel === "无损重封装" || pathLabel === "仅转音频") return "不适用（视频直通）";
+    var server = playbackInfo.server;
+    if (server && server.encoder) {
+      var name = server.encoder.label || server.encoder.codec || "未知";
+      return name + (server.encoder.hardware ? "（硬件）" : "（软件）");
+    }
+    return "未知（旧版电脑端或当前会话信息不可用）";
+  }
+  function playbackClientDecoderLabel() {
+    if (!playerState.hasSrc) return "尚未开始播放";
+    var modeLabel = isMseMode() ? "MSE 解码" : "原生视频解码";
+    return "未知（浏览器未公开解码器；" + modeLabel + "）";
+  }
+  function playbackDroppedLabel() {
+    if (typeof player.getVideoPlaybackQuality !== "function") return "未知（浏览器未提供）";
+    try {
+      var quality = player.getVideoPlaybackQuality();
+      if (quality && typeof quality.droppedVideoFrames === "number" && isFinite(quality.droppedVideoFrames)) {
+        return String(quality.droppedVideoFrames) + " 帧";
+      }
+    } catch (err) {}
+    return "未知（浏览器未提供）";
+  }
+  function playbackThroughputLabel() {
+    if (!(diagnosticsState.receiveBytes > 0) || !(diagnosticsState.receiveReadMs > 0)) return "";
+    var mbps = diagnosticsState.receiveBytes * 8 / (diagnosticsState.receiveReadMs / 1000) / 1000000;
+    if (!isFinite(mbps) || mbps <= 0) return "";
+    return mbps.toFixed(2) + " Mbps（接收估计）";
+  }
+  function renderInfoPanel() {
+    if (!infoPanel || infoPanel.hidden || !infoBody) return;
+    var file = playerState.lastFile;
+    var source = playbackInfo.server && playbackInfo.server.source
+      ? playbackInfo.server.source
+      : (file && file.media ? file.media : null);
+    var pathLabel = playbackPathLabel();
+    var rows = [
+      ["实际路径", pathLabel],
+      ["源视频/音频", mediaSummary(source)],
+      ["输出视频/音频", playbackOutputLabel(pathLabel, source)],
+      ["服务端编码器", playbackEncoderLabel(pathLabel)],
+      ["客户端解码器", playbackClientDecoderLabel()],
+      ["缓冲", bufferAheadSec().toFixed(1) + " 秒"],
+      ["掉帧", playbackDroppedLabel()],
+      ["重缓冲", String(diagnosticsState.rebufferCount) + " 次"]
+    ];
+    var throughput = playbackThroughputLabel();
+    if (throughput) rows.push(["吞吐量", throughput]);
+    clear(infoBody);
+    rows.forEach(function (pair) {
+      var row = el("div", "info-row");
+      row.appendChild(el("div", "info-label", pair[0]));
+      row.appendChild(el("div", "info-value", pair[1]));
+      infoBody.appendChild(row);
+    });
+    infoBody.appendChild(el("p", "info-note", "仅显示当前播放会话的可得数据；不包含地址、本地路径或其它会话信息。"));
+  }
+  function fetchPlaybackInfo() {
+    if (!infoPanel || infoPanel.hidden) return Promise.resolve(null);
+    var file = playerState.lastFile;
+    if (!file || !file.id) return Promise.resolve(null);
+    var requestFileId = file.id;
+    var requestSession = diagnosticsState.sessionId;
+    var path = "/api/playback-info?fileId=" + encodeURIComponent(String(requestFileId));
+    if (requestSession) path += "&session=" + encodeURIComponent(requestSession);
+    playbackInfo.loading = true;
+    return fetch(authUrl(path), { headers: { Accept: "application/json" } }).then(function (res) {
+      if (!res || !res.ok) return null;
+      return res.json();
+    }).then(function (data) {
+      playbackInfo.loading = false;
+      if (!infoPanel.hidden && requestFileId === (playerState.lastFile && playerState.lastFile.id) &&
+        requestSession === diagnosticsState.sessionId) {
+        playbackInfo.server = data && typeof data === "object" ? data : null;
+        renderInfoPanel();
+      }
+      return data;
+    }).catch(function () {
+      playbackInfo.loading = false;
+      if (!infoPanel.hidden && requestSession === diagnosticsState.sessionId) {
+        playbackInfo.server = null;
+        renderInfoPanel();
+      }
+      return null;
+    });
+  }
+  function stopInfoPolling() {
+    if (playbackInfo.timer) { clearInterval(playbackInfo.timer); playbackInfo.timer = 0; }
+    if (playbackInfo.netTimer) { clearInterval(playbackInfo.netTimer); playbackInfo.netTimer = 0; }
+  }
+  function startInfoPolling() {
+    stopInfoPolling();
+    // 本地指标 500ms 刷新; 服务端会话诊断只在面板打开时每 2 秒低频拉一次。
+    playbackInfo.timer = setInterval(function () { if (infoOpen) renderInfoPanel(); }, 500);
+    playbackInfo.netTimer = setInterval(function () { if (infoOpen) fetchPlaybackInfo(); }, 2000);
+  }
+  function openPlaybackInfo() {
+    if (!infoPanel || !infoBtn) return;
+    if (!playerState.hasSrc && !playerState.lastFile) return;
+    infoOpen = true;
+    playbackInfo.open = true;
+    controlsHidden = false;
+    if (playerBox) playerBox.classList.remove("controls-hidden");
+    clearAutoHide();
+    infoPanel.hidden = false;
+    if (infoScrim) infoScrim.hidden = false;
+    infoBtn.setAttribute("aria-expanded", "true");
+    document.body.classList.add("modal-open");
+    playbackInfo.server = null;
+    clear(infoBody);
+    infoBody.appendChild(el("div", "info-note", "正在读取当前播放会话信息…"));
+    renderInfoPanel();
+    fetchPlaybackInfo();
+    startInfoPolling();
+  }
+  function closePlaybackInfo() {
+    infoOpen = false;
+    playbackInfo.open = false;
+    stopInfoPolling();
+    if (infoPanel) infoPanel.hidden = true;
+    if (infoScrim) infoScrim.hidden = true;
+    if (infoBtn) infoBtn.setAttribute("aria-expanded", "false");
+    if (infoBody) clear(infoBody);
+    playbackInfo.server = null;
+    if (typeof filterPanel !== "undefined" && filterPanel && filterPanel.hidden) {
+      document.body.classList.remove("modal-open");
+    }
+  }
+
   /** 程序内部 pause (切源/重建/清理): 让紧随的 pause 事件不触发进度保存。 */
   function pausePlayerForSwitch() {
     if (player.paused) return;
@@ -5683,7 +6518,7 @@ svg { display: block; flex: none; }
   }
   /** 只有正在播放、无缓冲提示/错误、没在拖时间轴或画面横拖时才允许自动隐藏控件。 */
   function canHideControls() {
-    return isPlayingNow() && playerError.hidden && playerBuffer.hidden &&
+    return isPlayingNow() && playerError.hidden && playerBuffer.hidden && !infoOpen &&
       !playerState.dragging && !playerState.scrubbing;
   }
   function clearAutoHide() {
@@ -5781,6 +6616,8 @@ svg { display: block; flex: none; }
     if (!playerState.dragging && !playerState.scrubbing) setTimeline(current, duration, computeBuffered());
   }
   function cleanupPlayer() {
+    closePlaybackInfo();
+    resetPlaybackDiagnostics("p");
     stopProgressTracking();
     stopTranscode();
     resetStageGestures();
@@ -5810,6 +6647,18 @@ svg { display: block; flex: none; }
   /* ---------- MSE 按需转码播放 ---------- */
   function failSession(session, message) {
     if (!isCurrentSession(session)) return;
+    // 已收到部分转码数据后失败: 不用半截流继续播, 同一绝对位置重建一次新会话 (有界);
+    // 服务端已因硬编失败禁用硬编, 新请求自动走软件。第二次仍失败才展示错误。
+    if (session.mode === "transcode" && session.hasData && !transcodeRecovery.attempted) {
+      var recoveryFile = playerState.lastFile;
+      var recoveryPos = absCurrentTime();
+      var recoveryPlaying = session.autoPlay || !player.paused;
+      if (recoveryFile && isFinite(recoveryPos) && recoveryPos >= 0) {
+        transcodeRecovery.attempted = true;
+        startTranscode(recoveryFile, recoveryPos, recoveryPlaying);
+        return;
+      }
+    }
     stopProgressTracking();
     stopTranscode();
     resetStageGestures();
@@ -6016,8 +6865,13 @@ svg { display: block; flex: none; }
   /** 逐 chunk 读转码/重封装流并追加: 每块等 append 完成 + 预读够会话目标 (默认 120s) 才读下一块 (自然背压)。 */
   function pumpTranscode(session) {
     if (!isCurrentSession(session) || !session.reader) return Promise.resolve();
+    var readStartedAt = nowMs();
     return session.reader.read().then(function (result) {
       if (!isCurrentSession(session)) return;
+      if (result && result.value && result.value.byteLength) {
+        diagnosticsState.receiveBytes += result.value.byteLength;
+        diagnosticsState.receiveReadMs += Math.max(1, nowMs() - readStartedAt);
+      }
       if (result.done) {
         if (session.mode === "copy" && !session.hasData) {
           // 空响应对 copy 等于数据开始前失败: 静默退回原生直连
@@ -6129,6 +6983,9 @@ svg { display: block; flex: none; }
     var path = "/transcode/" + encodeURIComponent(String(file.id)) +
       (session.mode === "copy" ? "?mode=copy&start=" : "?start=") +
       Math.max(0, startSec).toFixed(3);
+    if (diagnosticsState.sessionId) {
+      path += "&session=" + encodeURIComponent(diagnosticsState.sessionId);
+    }
     fetch(authUrl(path), { signal: session.controller.signal, cache: "no-store" }).then(function (res) {
       if (!isCurrentSession(session)) return;
       if (!res.ok) {
@@ -6206,6 +7063,7 @@ svg { display: block; flex: none; }
 
     stopTranscode();
     resetStageGestures();
+    resetPlaybackDiagnostics("m");
     var generation = ++transcode.generation;
     playerState.lastFile = file;
     playerState.mode = mode;
@@ -6313,6 +7171,7 @@ svg { display: block; flex: none; }
     var shouldPlay = autoPlay === undefined ? true : Boolean(autoPlay);
     stopTranscode();
     resetStageGestures();
+    resetPlaybackDiagnostics("d");
     playerState.lastFile = file;
     playerState.mode = "direct";
     playerState.offset = 0;
@@ -6347,6 +7206,8 @@ svg { display: block; flex: none; }
 
   function playFile(file, startSec) {
     if (!file) return;
+    closePlaybackInfo();
+    transcodeRecovery.attempted = false;
     var start = isFinite(Number(startSec)) && Number(startSec) > 0 ? Number(startSec) : 0;
     // 切换文件/重播前先清掉旧的待提交 seek, 避免旧定时器影响新片; 再落下上一条真实进度。
     cancelPendingSeek();
@@ -6821,6 +7682,26 @@ svg { display: block; flex: none; }
     player.playbackRate = playerState.rate;
     speedBtn.textContent = formatRate(playerState.rate);
   });
+  if (infoBtn) {
+    infoBtn.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (infoOpen) {
+        closePlaybackInfo();
+        showControls();
+      } else {
+        openPlaybackInfo();
+      }
+    });
+  }
+  if (infoClose) infoClose.addEventListener("click", function () {
+    closePlaybackInfo();
+    showControls();
+  });
+  if (infoScrim) infoScrim.addEventListener("click", function () {
+    closePlaybackInfo();
+    showControls();
+  });
 
   timeline.addEventListener("pointerdown", function (event) {
     if (event.button !== undefined && event.button !== 0) return;
@@ -6864,12 +7745,22 @@ svg { display: block; flex: none; }
     player.addEventListener(name, function () {
       if (name === "seeking" && playerState.dragging) return;
       if (name === "loadstart") setError("");
+      if (name === "waiting" && playerState.hasSrc && diagnosticsState.hasStarted && !diagnosticsState.stalled) {
+        diagnosticsState.stalled = true;
+        diagnosticsState.rebufferCount += 1;
+      }
       setBuffering(true);
     });
   });
   ["playing", "canplay", "seeked", "pause", "emptied"].forEach(function (name) {
     player.addEventListener(name, function () {
-      if (name === "playing") updatePlayUi();
+      if (name === "playing") {
+        diagnosticsState.hasStarted = true;
+        diagnosticsState.stalled = false;
+        updatePlayUi();
+      } else if (name === "canplay" || name === "seeked") {
+        diagnosticsState.stalled = false;
+      }
       setBuffering(false);
       if (name === "pause") {
         if (programmaticPausePending > 0) {
@@ -7594,6 +8485,11 @@ svg { display: block; flex: none; }
   });
 
   document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && infoOpen) {
+      closePlaybackInfo();
+      showControls();
+      return;
+    }
     if (event.key === "Escape" && !filterPanel.hidden) {
       closeFilterPanel();
       return;

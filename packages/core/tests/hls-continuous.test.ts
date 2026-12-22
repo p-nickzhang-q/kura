@@ -10,6 +10,7 @@ import {
   type HlsProbeLike,
 } from "../src/hls-continuous";
 import { HLS_SEGMENT_SEC, HLS_TS_BASE_OFFSET_SEC } from "../src/lan";
+import { HARDWARE_ENCODERS } from "../src/hardware-encode";
 
 // 说明: 真实 LAN 路由集成测试放在 lan.test.ts 里 (与既有 HLS 全局会话池单测同一文件顺序执行,
 // 避免 bun test 并发文件共享模块单例状态导致互相 reset)。
@@ -187,6 +188,48 @@ describe("连续 HLS 规划 (hls-continuous 纯函数)", () => {
     const audioJoined = audioOnly.join(" ");
     expect(audioJoined).toContain("-c:v copy -c:a aac -b:a 128k -ac 2");
     expect(audioJoined).toContain("-output_ts_offset 13.400000");
+  });
+
+  test("全转码可切换硬编但保留 H.264/AAC/像素格式/关键帧/绝对时间轴; 重封装/仅转音频不受影响", () => {
+    for (const encoder of HARDWARE_ENCODERS) {
+      const args = buildHlsContinuousArgs({
+        inputPath: "a.mkv",
+        startSec: 8.008,
+        mode: "transcode",
+        segmentDurationSec: 4.004,
+        frameRate: 24000 / 1001,
+        width: 320,
+        baseOffsetSec: HLS_TS_BASE_OFFSET_SEC,
+        hardware: encoder,
+      });
+      const joined = args.join(" ");
+      expect(joined).toContain(`-c:v ${encoder.codec}`);
+      expect(joined).not.toContain("libx264");
+      expect(joined).toContain("-pix_fmt yuv420p -profile:v high -level:v 4.2");
+      expect(joined).toContain("-g 96 -keyint_min 96 -sc_threshold 0");
+      expect(joined).toContain("-force_key_frames expr:gte(t,n_forced*4.004000)");
+      expect(joined).toContain("-c:a aac -b:a 128k -ac 2");
+      expect(joined).toContain("-output_ts_offset 9.408000");
+      expect(joined).toContain("-mpegts_flags +resend_headers");
+    }
+    const remux = buildHlsContinuousArgs({
+      inputPath: "a.mp4",
+      startSec: 0,
+      mode: "remux",
+      segmentDurationSec: 4,
+      hardware: HARDWARE_ENCODERS[0],
+    });
+    expect(remux.join(" ")).toContain("-c:v copy -c:a copy");
+    expect(remux.join(" ")).not.toContain("h264_nvenc");
+    const audioOnly = buildHlsContinuousArgs({
+      inputPath: "a.mkv",
+      startSec: 0,
+      mode: "audio-only",
+      segmentDurationSec: 4,
+      hardware: HARDWARE_ENCODERS[0],
+    });
+    expect(audioOnly.join(" ")).toContain("-c:v copy -c:a aac");
+    expect(audioOnly.join(" ")).not.toContain("h264_nvenc");
   });
 
   test("MpegTsSegmentSplitter: 按 boundaryPts 过滤源里多余关键帧, 任意 chunk 边界对齐 188 字节", () => {

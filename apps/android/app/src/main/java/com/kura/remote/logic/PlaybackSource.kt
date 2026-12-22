@@ -430,15 +430,23 @@ object PlaybackSourceLogic {
      * 真实分段开始预取, 不先预取片头也不改变完整 VOD 时间轴; 旧服务端会忽略该 query,
      * 旧客户端不带提示仍按 0 起播。start<=0/非法时不加参数。
      */
-    fun playbackPath(file: MediaFile, path: SourcePath, startSec: Double = 0.0): String = when (path) {
+    fun playbackPath(
+        file: MediaFile,
+        path: SourcePath,
+        startSec: Double = 0.0,
+        sessionId: String? = null,
+    ): String = when (path) {
         SourcePath.DIRECT -> "/video/${file.id}"
         SourcePath.HLS -> {
-            val base = "/hls/${file.id}/index.m3u8"
+            val query = ArrayList<String>()
             if (startSec.isFinite() && startSec > 0.0) {
-                base + "?start=" + String.format(Locale.US, "%.3f", startSec)
-            } else {
-                base
+                query += "start=" + String.format(Locale.US, "%.3f", startSec)
             }
+            // 只读诊断会话关联键 (随机短串); 旧版电脑端忽略未知 query, 不影响播放。
+            val safeSession = sessionId?.trim()?.takeIf { it.isNotEmpty() && it.length <= 64 && it.all { ch -> ch.isLetterOrDigit() || ch == '_' || ch == '-' } }
+            if (safeSession != null) query += "session=$safeSession"
+            val base = "/hls/${file.id}/index.m3u8"
+            if (query.isEmpty()) base else base + "?" + query.joinToString("&")
         }
     }
 

@@ -26,6 +26,7 @@ import {
   buildCopyArgs,
   buildCopyCodecs,
   buildFilePlaybackMeta,
+  buildPlaybackOutputInfo,
   buildHlsPlaylist,
   buildHlsSegmentArgs,
   buildLanEtag,
@@ -61,6 +62,7 @@ import {
   parseHttpDateSeconds,
   parseKeyframePtsCsv,
   parseLanFilters,
+  parseLanSessionId,
   parseLanStreamMode,
   parseLanPlaybackPayload,
   parseRangeHeader,
@@ -79,6 +81,7 @@ import {
   isForwardTargetBuffered,
   pickHlsStartSegmentIndex,
   normalizeKeyframePts,
+  resetLanHardwareEncoderCache,
   resetLanTranscodeCache,
   siblingProbeBinary,
   startLanServer,
@@ -88,6 +91,16 @@ import {
   TRANSCODE_MIN_BUFFER_AHEAD_SEC,
   type MediaProbeInfo,
 } from "../src/lan";
+import {
+  HARDWARE_ENCODERS,
+  buildHardwareProbeArgs,
+  cachedHardwareEncoder,
+  hardwareVideoEncodeArgs,
+  isHardwareProbeSettled,
+  markHardwareEncoderFailed,
+  resetHardwareEncoderProbe,
+  startHardwareEncoderProbe,
+} from "../src/hardware-encode";
 import {
   LAN_APPLE_TOUCH_ICON_PATH,
   LAN_ICON_192_PATH,
@@ -3078,4 +3091,769 @@ describe("阶段 3: HLS 续播起点提示与网页 copy 冷启动 (真实 LAN �
       rt.close();
     }
   }, 45_000);
+});
+
+/* ---------------- 阶段 4: 可选硬件转码与播放诊断 ---------------- */
+
+async function makeFakeHardwareFfmpeg(
+  root: string,
+  mode: "success" | "probe-fail" | "false-positive" | "partial-fail",
+  partialBytes = 4096,
+): Promise<{ wrapperPath: string; logPath: string }> {
+  const binDir = join(root, "fakebin");
+  await mkdir(binDir, { recursive: true });
+  const realFfmpeg = (spawnSync("sh", ["-c", "command -v ffmpeg"], { encoding: "utf8" }).stdout ?? "").trim() || "/usr/bin/ffmpeg";
+  const logPath = join(root, "hw-tool.log");
+  const wrapperPath = join(binDir, "ffmpeg");
+  const lines = [
+    "#!/usr/bin/env bun",
+    'const { spawn } = require("node:child_process");',
+    'const fs = require("node:fs");',
+    "const args = process.argv.slice(2);",
+    "const hw = args.find((a) => a === 'h264_nvenc' || a === 'h264_qsv' || a === 'h264_amf') || null;",
+    "const probe = args.includes('testsrc2=size=256x144:rate=24:duration=0.25');",
+    "const logPath = process.env.KURA_HW_LOG || '';",
+    "if (logPath) fs.appendFileSync(logPath, JSON.stringify({ args, hw, probe }) + '\\n');",
+    "const mode = process.env.KURA_FAKE_HW_MODE || 'success';",
+    "if (probe) process.exit(mode === 'probe-fail' ? 1 : 0);",
+    "const real = process.env.KURA_REAL_FFMPEG || '/usr/bin/ffmpeg';",
+    "function toSoftware(input) {",
+    "  const out = [...input];",
+    "  const cidx = out.indexOf('-c:v');",
+    "  const pidx = cidx >= 0 ? out.indexOf('-pix_fmt', cidx) : -1;",
+    "  if (cidx >= 0 && pidx > cidx) out.splice(cidx, pidx - cidx, '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23');",
+    "  return out;",
+    "}",
+    "function delegate(useSoftware) {",
+    "  const c = spawn(real, useSoftware ? toSoftware(args) : args, { stdio: 'inherit' });",
+    "  c.on('error', () => process.exit(1));",
+    "  c.on('exit', (code) => process.exit(code == null ? 1 : code));",
+    "}",
+    "if (!hw) { delegate(false); } else if (mode === 'false-positive') {",
+    "  process.stderr.write('fake hardware init failed\\n');",
+    "  process.exit(1);",
+    "} else if (mode === 'partial-fail') {",
+    "  const sw = toSoftware(args);",
+    "  const limit = Number(process.env.KURA_PARTIAL_BYTES || '4096');",
+    "  const c = spawn(real, sw, { stdio: ['ignore', 'pipe', 'ignore'] });",
+    "  let sent = 0; let done = false;",
+    "  const finish = (code) => { if (done) return; done = true; try { c.kill('SIGKILL'); } catch (_) {} process.exit(code); };",
+    "  c.stdout.on('data', (chunk) => {",
+    "    if (done) return;",
+    "    if (sent < limit) {",
+    "      const slice = chunk.subarray(0, limit - sent);",
+    "      if (slice.length > 0) { sent += slice.length; process.stdout.write(slice); }",
+    "      if (sent >= limit) { const hold = Number(process.env.KURA_PARTIAL_HOLD_MS || '0'); if (hold > 0) setTimeout(() => finish(1), hold); else finish(1); }",
+    "    }",
+    "  });",
+    "  c.on('error', () => finish(1));",
+    "  c.on('close', (code) => finish(code == null ? 1 : code));",
+    "} else {",
+    "  delegate(true);",
+    "}",
+  ];
+  await writeFile(wrapperPath, lines.join("\n") + "\n", { mode: 0o755 });
+  process.env.KURA_FFMPEG = wrapperPath;
+  process.env.KURA_HW_LOG = logPath;
+  process.env.KURA_REAL_FFMPEG = realFfmpeg;
+  process.env.KURA_FAKE_HW_MODE = mode;
+  process.env.KURA_PARTIAL_BYTES = String(partialBytes);
+  return { wrapperPath, logPath };
+}
+
+async function readHwLog(logPath: string): Promise<{ args: string[]; hw: string | null; probe: boolean }[]> {
+  try {
+    const text = await readFile(logPath, "utf8");
+    return text
+      .split(/\r?\n/)
+      .filter((line) => line.trim() !== "")
+      .map((line) => JSON.parse(line) as { args: string[]; hw: string | null; probe: boolean });
+  } catch {
+    return [];
+  }
+}
+
+function clearHwLog(logPath: string): Promise<void> {
+  return writeFile(logPath, "");
+}
+
+describe("阶段 4: 播放诊断纯函数与配置 (可选硬件转码)", () => {
+  test("配置默认软件编码, 持久化偏好且脱敏输出不泄漏 token", async () => {
+    const root = await mkdtemp(join(tmpdir(), "kura-lan-hw-cfg-"));
+    const paths: Paths = { dataDir: root, dbFile: join(root, "kura.db"), logDir: join(root, "logs") };
+    try {
+      const initial = loadSettings(paths);
+      expect(initial.lanHardwareTranscode).toBe(false);
+      saveSettings(paths, { lanHardwareTranscode: true, lanToken: "tok-secret-value" });
+      const loaded = loadSettings(paths);
+      expect(loaded.lanHardwareTranscode).toBe(true);
+      expect(loaded.lanToken).toBe("tok-secret-value");
+      const masked = maskSettings(loaded);
+      expect(masked.lanHardwareTranscode).toBe(true);
+      expect(JSON.stringify(masked)).not.toContain("tok-secret-value");
+      // 其它设置保存不覆盖硬件偏好
+      saveSettings(paths, { proxy: "127.0.0.1:7890" });
+      expect(loadSettings(paths).lanHardwareTranscode).toBe(true);
+      saveSettings(paths, { lanHardwareTranscode: false });
+      expect(loadSettings(paths).lanHardwareTranscode).toBe(false);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("硬件编码参数只替换视频编码器, 保留 profile/level/pix_fmt/GOP/音频/容器; 探测用短合成帧", () => {
+    for (const encoder of HARDWARE_ENCODERS) {
+      const args = hardwareVideoEncodeArgs(encoder);
+      expect(args[0]).toBe("-c:v");
+      expect(args[1]).toBe(encoder.codec);
+      const probeArgs = buildHardwareProbeArgs(encoder).join(" ");
+      expect(probeArgs).toContain("testsrc2=size=256x144:rate=24:duration=0.25");
+      expect(probeArgs).toContain("-frames:v 4");
+      expect(probeArgs).toContain(`-c:v ${encoder.codec}`);
+      expect(probeArgs).toContain("-pix_fmt yuv420p -profile:v high -level:v 4.2");
+      expect(probeArgs).toContain("-g 48 -keyint_min 48 -sc_threshold 0");
+      expect(probeArgs).toContain("-f null -");
+      expect(probeArgs).not.toContain("-encoders");
+    }
+    const nvenc = buildTranscodeArgs({
+      inputPath: "/movies/A B/x.mkv",
+      startSec: 0,
+      width: 3840,
+      hardware: HARDWARE_ENCODERS[0]!,
+    }).join(" ");
+    expect(nvenc).toContain("-c:v h264_nvenc");
+    expect(nvenc).not.toContain("libx264");
+    expect(nvenc).toContain("-vf scale=1920:-2");
+    expect(nvenc).toContain("-pix_fmt yuv420p -profile:v high -level:v 4.2 -g 48 -keyint_min 48 -sc_threshold 0");
+    expect(nvenc).toContain("-c:a aac -b:a 128k -ac 2");
+    expect(nvenc).toContain("-movflags frag_keyframe+empty_moov+default_base_moof -f mp4 pipe:1");
+    // 默认/显式 null 仍保持软件
+    expect(buildTranscodeArgs({ inputPath: "a.mkv", startSec: 0 }).join(" ")).toContain("-c:v libx264");
+    expect(buildTranscodeArgs({ inputPath: "a.mkv", startSec: 0, hardware: null }).join(" ")).toContain("-c:v libx264");
+    // copy 模式不受硬件参数影响 (没有 hardware 参数入口)
+    expect(buildCopyArgs({ inputPath: "a.mp4", startSec: 0 }).join(" ")).not.toContain("h264_");
+  });
+
+  test("playback output 信息按模式给出, 4K 全转码输出 1080p H.264/AAC", () => {
+    const probe = {
+      durationSec: 20,
+      videoCodec: "hevc",
+      pixFmt: "yuv420p10le",
+      width: 3840,
+      height: 2160,
+      audioCodec: "ac3",
+      profile: "Main 10",
+      level: 153,
+      audioProfile: null,
+    } as MediaProbeInfo;
+    const trans = buildPlaybackOutputInfo(probe, "transcode", HARDWARE_ENCODERS[0]!);
+    expect(trans).toMatchObject({
+      videoCodec: "h264",
+      pixFmt: "yuv420p",
+      width: 1920,
+      height: 1080,
+      audioCodec: "aac",
+      profile: "High",
+      level: 42,
+      audioProfile: "LC",
+      audioChannels: 2,
+    });
+    expect(buildPlaybackOutputInfo(probe, "remux")).toMatchObject({
+      videoCodec: "hevc",
+      width: 3840,
+      height: 2160,
+      audioCodec: "ac3",
+    });
+    expect(buildPlaybackOutputInfo(probe, "audio-only")).toMatchObject({
+      videoCodec: "hevc",
+      width: 3840,
+      height: 2160,
+      audioCodec: "aac",
+      audioProfile: "LC",
+      audioChannels: 2,
+    });
+    expect(buildPlaybackOutputInfo(probe, "copy")).toMatchObject({
+      videoCodec: "hevc",
+      audioCodec: "ac3",
+    });
+    // 源未知时全转码输出仍能给出规范编码, 分辨率未知
+    expect(buildPlaybackOutputInfo(null, "transcode")).toMatchObject({
+      videoCodec: "h264",
+      width: null,
+      height: null,
+      audioCodec: "aac",
+    });
+  });
+
+  test("会话 id 只接受短字母数字下划线连字符", () => {
+    expect(parseLanSessionId("abc_123-XYZ")).toBe("abc_123-XYZ");
+    expect(parseLanSessionId("  abc  ")).toBe("abc");
+    expect(parseLanSessionId("")).toBeNull();
+    expect(parseLanSessionId("a b")).toBeNull();
+    expect(parseLanSessionId("x".repeat(65))).toBeNull();
+    expect(parseLanSessionId("../etc")).toBeNull();
+    expect(parseLanSessionId(null)).toBeNull();
+  });
+
+  test("探测校验真实合成帧编码, 并发去重并缓存; 运行期失败标记后本进程不再探测", async () => {
+    const { EventEmitter } = await import("node:events");
+    resetHardwareEncoderProbe();
+    const calls: string[][] = [];
+    let succeedOn = "h264_qsv";
+    const spawnImpl = ((_cmd: string, args: string[]) => {
+      calls.push(args);
+      const child = new EventEmitter() as any;
+      child.kill = () => {};
+      const codec = args[args.indexOf("-c:v") + 1];
+      setImmediate(() => child.emit("close", codec === succeedOn ? 0 : 1));
+      return child;
+    }) as unknown as typeof spawn;
+    try {
+      const [a, b] = await Promise.all([
+        startHardwareEncoderProbe("fake-ffmpeg-hw-test", { spawnImpl, timeoutMs: 500 }),
+        startHardwareEncoderProbe("fake-ffmpeg-hw-test", { spawnImpl, timeoutMs: 500 }),
+      ]);
+      expect(a).toBe(b);
+      // 先试 nvenc 失败再试 qsv 成功; 并发两次只实际探测 2 个编码器
+      expect(calls.length).toBe(2);
+      expect(calls[0]).toContain("h264_nvenc");
+      expect(calls[1]).toContain("h264_qsv");
+      expect(a?.codec).toBe("h264_qsv");
+      expect(isHardwareProbeSettled("fake-ffmpeg-hw-test")).toBe(true);
+      expect(cachedHardwareEncoder("fake-ffmpeg-hw-test")?.id).toBe("qsv");
+      // 已缓存后不再 spawn
+      await startHardwareEncoderProbe("fake-ffmpeg-hw-test", { spawnImpl, timeoutMs: 500 });
+      expect(calls.length).toBe(2);
+      // 运行期失败标记: 立刻回退软件且不再探测
+      markHardwareEncoderFailed("fake-ffmpeg-hw-test");
+      expect(cachedHardwareEncoder("fake-ffmpeg-hw-test")).toBeNull();
+      await startHardwareEncoderProbe("fake-ffmpeg-hw-test", { spawnImpl, timeoutMs: 500 });
+      expect(calls.length).toBe(2);
+    } finally {
+      resetHardwareEncoderProbe();
+    }
+    // 探测超时必须有界并杀子进程
+    let killed = 0;
+    const hungSpawn = ((_cmd: string, _args: string[]) => {
+      const child = new EventEmitter() as any;
+      child.kill = () => { killed += 1; };
+      return child;
+    }) as unknown as typeof spawn;
+    const started = Date.now();
+    const none = await startHardwareEncoderProbe("fake-ffmpeg-hung", { spawnImpl: hungSpawn, timeoutMs: 60 });
+    expect(none).toBeNull();
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(killed).toBe(3);
+    resetHardwareEncoderProbe();
+  });
+
+  test("播放信息路由与鉴权: GET 需 token, 非 GET/HEAD 405, 不泄漏路径/token", async () => {
+    const token = generateLanToken();
+    const route = classifyLanRoute("/api/playback-info");
+    expect(route).toEqual({ name: "api-playback-info" });
+    expect(authorizeLanRequest(`/api/playback-info?fileId=1&token=${encodeURIComponent(token)}`, token)).toBe(true);
+    expect(authorizeLanRequest("/api/playback-info?fileId=1", token)).toBe(false);
+    const rt = { db: { all: () => [], get: () => null }, settings: {} } as never;
+    const info = await startLanServer(rt, { token, port: 0, host: "127.0.0.1" });
+    try {
+      const base = `http://127.0.0.1:${info.port}`;
+      const auth = `token=${encodeURIComponent(token)}`;
+      expect((await fetch(`${base}/api/playback-info?fileId=1`)).status).toBe(404);
+      expect((await fetch(`${base}/api/playback-info?fileId=abc&${auth}`)).status).toBe(400);
+      expect((await fetch(`${base}/api/playback-info?fileId=1&${auth}`)).status).toBe(404);
+      const post = await fetch(`${base}/api/playback-info?fileId=1&${auth}`, { method: "POST" });
+      expect(post.status).toBe(405);
+    } finally {
+      await info.close();
+    }
+  });
+});
+
+describe("阶段 4: 可选硬件转码真实 LAN 路由 (合成素材 + 受控假 ffmpeg)", () => {
+  let root: string | null = null;
+  const savedEnv: Record<string, string | undefined> = {};
+
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "kura-hw-lan-"));
+    for (const key of [
+      "KURA_FFMPEG",
+      "KURA_HW_LOG",
+      "KURA_REAL_FFMPEG",
+      "KURA_FAKE_HW_MODE",
+      "KURA_PARTIAL_BYTES",
+      "KURA_PARTIAL_HOLD_MS",
+    ]) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+    resetLanTranscodeCache();
+  });
+
+  afterEach(async () => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    resetLanTranscodeCache();
+    if (root) await rm(root, { recursive: true, force: true });
+    root = null;
+  });
+
+  async function addItemVideo(
+    rt: Awaited<ReturnType<typeof openRuntime>>,
+    movies: string,
+    libraryId: number,
+    number: string,
+    args: string[],
+  ): Promise<{ fileId: number; videoPath: string } | null> {
+    const dir = join(movies, number);
+    await mkdir(dir, { recursive: true });
+    const videoPath = join(dir, `${number}.mp4`);
+    if (!makeVideo(videoPath, args)) return null;
+    rt.db.run("insert into items (number, content_type, title) values (?, 'censored', ?)", [number, "片一"]);
+    rt.db.run(
+      "insert into media_files (path, library_id, number, size, mtime_ms) values (?, ?, ?, ?, ?)",
+      [videoPath, libraryId, number, 1024, 1],
+    );
+    const fileId = rt.db.get<{ id: number }>("select rowid as id from media_files where number = ?", [number])!.id;
+    return { fileId, videoPath };
+  }
+
+  test("硬编成功路径: HLS 全转码与网页 fMP4 实际使用 NVENC; 跨段绝对时间轴不变; 诊断返回实际编码器", async () => {
+    if (!hasTools) return;
+    const { wrapperPath, logPath } = await makeFakeHardwareFfmpeg(root!, "success");
+    const setup = await setupOne(root!, "HW-OK", [
+      "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24000/1001:duration=12",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=12",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", "-profile:v", "high444", "-g", "48",
+      "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId } = setup;
+    try {
+      rt.settings = { ...rt.settings, lanHardwareTranscode: true };
+      process.env.KURA_FAKE_HW_MODE = "success";
+      const probed = await startHardwareEncoderProbe(wrapperPath);
+      expect(probed?.id).toBe("nvenc");
+      await clearHwLog(logPath);
+
+      // 1) HLS 全转码 + 跨段绝对时间轴
+      const plRes = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}&session=hw-sess`);
+      expect(plRes.status).toBe(200);
+      await plRes.text();
+      const seg0 = await fetchSegment(base, fileId, auth, 0);
+      expect(seg0.status).toBe(200);
+      expect(seg0.body[0]).toBe(0x47);
+      await writeBuffer(join(root!, "hw-seg0.ts"), seg0.body);
+      const streams = ffprobeJson(join(root!, "hw-seg0.ts"), ["-show_entries", "stream=codec_type,start_time"]);
+      const video = streams.streams.find((s: any) => s.codec_type === "video");
+      expect(Math.abs(Number(video.start_time) - HLS_TS_BASE_OFFSET_SEC)).toBeLessThan(0.1);
+      const callsAfterHls = (await readHwLog(logPath)).filter((entry) => !entry.probe);
+      expect(callsAfterHls.length).toBeGreaterThan(0);
+      expect(callsAfterHls.every((entry) => entry.hw === "h264_nvenc")).toBe(true);
+      expect(callsAfterHls.some((entry) => entry.args.some((a) => a.includes("force_key_frames")))).toBe(true);
+
+      // 诊断: 会话实际使用硬编 (不是仅“可用”)
+      const diagRes = await fetch(`${base}/api/playback-info?fileId=${fileId}&session=hw-sess&${auth}`);
+      expect(diagRes.status).toBe(200);
+      const diag = (await diagRes.json()) as any;
+      expect(diag.mode).toBe("transcode");
+      expect(diag.encoder).toMatchObject({ codec: "h264_nvenc", hardware: true, label: "NVIDIA NVENC" });
+      expect(diag.output).toMatchObject({ videoCodec: "h264", audioCodec: "aac", width: 160, height: 120 });
+      expect(diag.source).toMatchObject({ videoCodec: "h264", pixFmt: "yuv444p", width: 160, height: 120 });
+      const diagText = JSON.stringify(diag);
+      expect(diagText).not.toContain("HW-OK.mp4");
+      expect(diagText).not.toContain(root!);
+      expect(diagText).not.toContain(auth);
+
+      // 2) 网页 fMP4 全转码也使用硬编 (参数保留 fMP4 与音频)
+      await clearHwLog(logPath);
+      const webRes = await fetch(`${base}/transcode/${fileId}?start=0&session=hw-web&${auth}`);
+      expect(webRes.status).toBe(200);
+      const webBody = Buffer.from(await webRes.arrayBuffer());
+      expect(webBody.byteLength).toBeGreaterThan(1024);
+      const webCalls = (await readHwLog(logPath)).filter((entry) => !entry.probe);
+      expect(webCalls.length).toBeGreaterThan(0);
+      expect(webCalls.every((entry) => entry.hw === "h264_nvenc")).toBe(true);
+      const webArgs = webCalls[0]!.args.join(" ");
+      expect(webArgs).toContain("-movflags frag_keyframe+empty_moov+default_base_moof");
+      expect(webArgs).toContain("-c:a aac -b:a 128k -ac 2");
+      const webDiag = (await (await fetch(
+        `${base}/api/playback-info?fileId=${fileId}&session=hw-web&${auth}`,
+      )).json()) as any;
+      expect(webDiag.encoder).toMatchObject({ codec: "h264_nvenc", hardware: true });
+      expect(webDiag.mode).toBe("transcode");
+      // 未知会话只回源信息, 不谎报编码器
+      const unknownDiag = (await (await fetch(
+        `${base}/api/playback-info?fileId=${fileId}&session=missing&${auth}`,
+      )).json()) as any;
+      expect(unknownDiag.mode).toBeNull();
+      expect(unknownDiag.encoder).toBeNull();
+      expect(unknownDiag.output).toBeNull();
+      expect(unknownDiag.source?.videoCodec).toBe("h264");
+    } finally {
+      await info.close();
+      expect(hlsSchedulerSnapshot().active).toBe(0);
+      rt.close();
+    }
+  }, 45_000);
+
+  test("重封装/仅转音频/网页 copy 不受硬件转码设置影响", async () => {
+    if (!hasTools) return;
+    const { wrapperPath, logPath } = await makeFakeHardwareFfmpeg(root!, "success");
+    const setup = await setupOne(root!, "HW-COPY", [
+      "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=8",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.0",
+      "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
+      "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId: remuxId } = setup;
+    try {
+      process.env.KURA_FAKE_HW_MODE = "success";
+      const probed = await startHardwareEncoderProbe(wrapperPath);
+      expect(probed?.id).toBe("nvenc");
+      rt.settings = { ...rt.settings, lanHardwareTranscode: true };
+      const libraryId = rt.db.get<{ id: number }>("select id from libraries limit 1")!.id;
+      const movies = join(root!, "movies");
+      const audioOnly = await addItemVideo(rt, movies, libraryId, "HW-AUD", [
+        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=8",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.0",
+        "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
+        "-c:a", "ac3", "-b:a", "192k", "-ac", "2",
+      ]);
+      if (!audioOnly) return;
+      await clearHwLog(logPath);
+
+      // 重封装 HLS
+      const remuxPl = await fetch(`${base}/hls/${remuxId}/index.m3u8?${auth}&session=remux1`);
+      expect(remuxPl.status).toBe(200);
+      await remuxPl.text();
+      const remuxSeg = await fetchSegment(base, remuxId, auth, 0);
+      expect(remuxSeg.status).toBe(200);
+      const remuxDiag = (await (await fetch(
+        `${base}/api/playback-info?fileId=${remuxId}&session=remux1&${auth}`,
+      )).json()) as any;
+      expect(remuxDiag.mode).toBe("remux");
+      expect(remuxDiag.encoder).toBeNull();
+      expect(remuxDiag.output).toMatchObject({ videoCodec: "h264", audioCodec: "aac" });
+
+      // 仅转音频 HLS
+      const audPl = await fetch(`${base}/hls/${audioOnly.fileId}/index.m3u8?${auth}&session=aud1`);
+      expect(audPl.status).toBe(200);
+      await audPl.text();
+      const audSeg = await fetchSegment(base, audioOnly.fileId, auth, 0);
+      expect(audSeg.status).toBe(200);
+      const audDiag = (await (await fetch(
+        `${base}/api/playback-info?fileId=${audioOnly.fileId}&session=aud1&${auth}`,
+      )).json()) as any;
+      expect(audDiag.mode).toBe("audio-only");
+      expect(audDiag.encoder).toBeNull();
+      expect(audDiag.output).toMatchObject({ videoCodec: "h264", audioCodec: "aac", audioChannels: 2 });
+
+      // 网页 copy 重封装
+      const copyRes = await fetch(`${base}/transcode/${remuxId}?mode=copy&start=0&session=copy1&${auth}`);
+      expect(copyRes.status).toBe(200);
+      expect(copyRes.headers.get("x-kura-stream-offset")).toBe("0");
+      expect((await copyRes.arrayBuffer()).byteLength).toBeGreaterThan(1024);
+      const copyDiag = (await (await fetch(
+        `${base}/api/playback-info?fileId=${remuxId}&session=copy1&${auth}`,
+      )).json()) as any;
+      expect(copyDiag.mode).toBe("copy");
+      expect(copyDiag.encoder).toBeNull();
+      expect(copyDiag.output).toMatchObject({ videoCodec: "h264", audioCodec: "aac" });
+
+      // 这些路径一次硬编都没调用
+      const calls = (await readHwLog(logPath)).filter((entry) => !entry.probe);
+      expect(calls.length).toBeGreaterThan(0);
+      expect(calls.filter((entry) => entry.hw !== null)).toEqual([]);
+      const allArgs = calls.map((entry) => entry.args.join(" ")).join(" ");
+      expect(allArgs).not.toContain("h264_nvenc");
+      expect(allArgs).not.toContain("h264_qsv");
+      expect(allArgs).not.toContain("h264_amf");
+    } finally {
+      await info.close();
+      resetLanTranscodeCache();
+      rt.close();
+    }
+  }, 45_000);
+
+  test("探测假阳性 + 初始化失败: HLS 内部安全重建软件会话, 后续段不再尝试硬编", async () => {
+    if (!hasTools) return;
+    const { wrapperPath, logPath } = await makeFakeHardwareFfmpeg(root!, "false-positive");
+    const setup = await setupOne(root!, "HW-FP", [
+      "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24000/1001:duration=10",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", "-profile:v", "high444", "-g", "48",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId } = setup;
+    try {
+      rt.settings = { ...rt.settings, lanHardwareTranscode: true };
+      // 探测只看短合成帧返回 0 (假阳性), 真正转码请求 h264_nvenc 失败
+      const probed = await startHardwareEncoderProbe(wrapperPath);
+      expect(probed?.id).toBe("nvenc");
+      await clearHwLog(logPath);
+
+      const pl = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}&session=fp1`);
+      expect(pl.status).toBe(200);
+      await pl.text();
+      const seg0 = await fetchSegment(base, fileId, auth, 0);
+      expect(seg0.status).toBe(200);
+      expect(seg0.body.byteLength).toBeGreaterThan(1024);
+      // 内部 fallback 从同位置用软件重建, 不返回半成品
+      const seg1 = await fetchSegment(base, fileId, auth, 1);
+      expect(seg1.status).toBe(200);
+      expect(seg1.body[0]).toBe(0x47);
+      const calls = (await readHwLog(logPath)).filter((entry) => !entry.probe);
+      expect(calls.filter((entry) => entry.hw === "h264_nvenc").length).toBe(1);
+      expect(calls.filter((entry) => entry.hw === null).length).toBeGreaterThanOrEqual(1);
+
+      // 再开新会话/新段也只走软件, 不反复试硬编
+      const pl2 = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}&session=fp2`);
+      expect(pl2.status).toBe(200);
+      await pl2.text();
+      const segAgain = await fetchSegment(base, fileId, auth, 0);
+      expect(segAgain.status).toBe(200);
+      const callsAfter = (await readHwLog(logPath)).filter((entry) => !entry.probe);
+      expect(callsAfter.filter((entry) => entry.hw === "h264_nvenc").length).toBe(1);
+      // 诊断反映实际回退后的软件编码器
+      const diag = (await (await fetch(
+        `${base}/api/playback-info?fileId=${fileId}&session=fp1&${auth}`,
+      )).json()) as any;
+      expect(diag.mode).toBe("transcode");
+      expect(diag.encoder).toMatchObject({ codec: "libx264", hardware: false, label: "libx264" });
+    } finally {
+      await info.close();
+      expect(hlsSchedulerSnapshot().active).toBe(0);
+      rt.close();
+    }
+  }, 45_000);
+
+  test("网页 fMP4 假阳性/初始化失败: 同请求未发数据前回退软件, 并发名额释放, 后续不再试硬编", async () => {
+    if (!hasTools) return;
+    const { wrapperPath, logPath } = await makeFakeHardwareFfmpeg(root!, "false-positive");
+    const setup = await setupOne(root!, "HW-WEB", [
+      "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=6",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", "-profile:v", "high444", "-g", "48",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId } = setup;
+    try {
+      rt.settings = { ...rt.settings, lanHardwareTranscode: true };
+      const probed = await startHardwareEncoderProbe(wrapperPath);
+      expect(probed?.id).toBe("nvenc");
+      await clearHwLog(logPath);
+
+      // 首次请求: 硬编失败 -> 同请求软件重试成功
+      const first = await fetch(`${base}/transcode/${fileId}?start=0&session=w1&${auth}`);
+      expect(first.status).toBe(200);
+      const firstBody = Buffer.from(await first.arrayBuffer());
+      expect(firstBody.byteLength).toBeGreaterThan(1024);
+      const firstCalls = (await readHwLog(logPath)).filter((entry) => !entry.probe);
+      expect(firstCalls.filter((entry) => entry.hw === "h264_nvenc").length).toBe(1);
+      expect(firstCalls.filter((entry) => entry.hw === null).length).toBe(1);
+      // 连续 4 次 (> MAX_CONCURRENT_TRANSCODES=3) 都必须 200, 证明失败重试没有泄漏并发名额
+      for (let i = 2; i <= 4; i += 1) {
+        const res = await fetch(`${base}/transcode/${fileId}?start=0&session=w${i}&${auth}`);
+        expect(res.status).toBe(200);
+        expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(1024);
+      }
+      const allCalls = (await readHwLog(logPath)).filter((entry) => !entry.probe);
+      expect(allCalls.filter((entry) => entry.hw === "h264_nvenc").length).toBe(1);
+      expect(allCalls.filter((entry) => entry.hw === null).length).toBe(4);
+      const diag = (await (await fetch(
+        `${base}/api/playback-info?fileId=${fileId}&session=w4&${auth}`,
+      )).json()) as any;
+      expect(diag.encoder).toMatchObject({ codec: "libx264", hardware: false });
+    } finally {
+      await info.close();
+      rt.close();
+    }
+  }, 45_000);
+
+  test("网页已发出部分硬编内容后失败: 不在半截流上拼软件, 下次请求用软件安全重建", async () => {
+    if (!hasTools) return;
+    const { wrapperPath, logPath } = await makeFakeHardwareFfmpeg(root!, "partial-fail", 4096);
+    const setup = await setupOne(root!, "HW-PART", [
+      "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=6",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", "-profile:v", "high444", "-g", "48",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId } = setup;
+    try {
+      rt.settings = { ...rt.settings, lanHardwareTranscode: true };
+      const probed = await startHardwareEncoderProbe(wrapperPath);
+      expect(probed?.id).toBe("nvenc");
+      await clearHwLog(logPath);
+
+      const partial = await fetch(`${base}/transcode/${fileId}?start=0&session=part1&${auth}`);
+      expect(partial.status).toBe(200);
+      const partialBody = Buffer.from(await partial.arrayBuffer());
+      expect(partialBody.byteLength).toBe(4096);
+      const callsAfterPartial = (await readHwLog(logPath)).filter((entry) => !entry.probe);
+      // 只尝试了硬编一次; 没有把软件输出追加进同一个响应
+      expect(callsAfterPartial.filter((entry) => entry.hw === "h264_nvenc").length).toBe(1);
+      expect(callsAfterPartial.filter((entry) => entry.hw === null).length).toBe(0);
+
+      // 新请求从同一位置安全重建软件会话
+      const retry = await fetch(`${base}/transcode/${fileId}?start=0&session=part2&${auth}`);
+      expect(retry.status).toBe(200);
+      const retryBody = Buffer.from(await retry.arrayBuffer());
+      expect(retryBody.byteLength).toBeGreaterThan(4096);
+      const callsAfterRetry = (await readHwLog(logPath)).filter((entry) => !entry.probe);
+      expect(callsAfterRetry.filter((entry) => entry.hw === "h264_nvenc").length).toBe(1);
+      expect(callsAfterRetry.filter((entry) => entry.hw === null).length).toBe(1);
+      const diag = (await (await fetch(
+        `${base}/api/playback-info?fileId=${fileId}&session=part2&${auth}`,
+      )).json()) as any;
+      expect(diag.encoder).toMatchObject({ codec: "libx264", hardware: false });
+    } finally {
+      await info.close();
+      rt.close();
+    }
+  }, 45_000);
+
+  test("HLS 已发出完整段后硬编失败: 不在旧会话上续拼, 同一段序号重建软件会话且缓存隔离", async () => {
+    if (!hasTools) return;
+    const { wrapperPath, logPath } = await makeFakeHardwareFfmpeg(root!, "partial-fail", 300000);
+    process.env.KURA_PARTIAL_HOLD_MS = "600";
+    const setup = await setupOne(root!, "HW-HPART", [
+      "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24000/1001:duration=12",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=12",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", "-profile:v", "high444", "-g", "48",
+      "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId } = setup;
+    try {
+      rt.settings = { ...rt.settings, lanHardwareTranscode: true };
+      const probed = await startHardwareEncoderProbe(wrapperPath);
+      expect(probed?.id).toBe("nvenc");
+      await clearHwLog(logPath);
+
+      const pl = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}&session=hpart`);
+      expect(pl.status).toBe(200);
+      await pl.text();
+      // 600ms 后硬编在已产出至少一段后失败; 等待中的第 2 段请求应被安全重建的软件会话满足
+      const seg2 = await fetchSegment(base, fileId, auth, 2);
+      expect(seg2.status).toBe(200);
+      expect(seg2.body[0]).toBe(0x47);
+      expect(seg2.body.byteLength).toBeGreaterThan(1024);
+      await writeBuffer(join(root!, "hpart-seg2.ts"), seg2.body);
+      const probeSeg = ffprobeJson(join(root!, "hpart-seg2.ts"), ["-show_entries", "stream=codec_type,start_time"]);
+      const video = probeSeg.streams.find((s: any) => s.codec_type === "video");
+      expect(Math.abs(Number(video.start_time) - (HLS_TS_BASE_OFFSET_SEC + 2 * 4.004))).toBeLessThan(0.1);
+      const calls = (await readHwLog(logPath)).filter((entry) => !entry.probe);
+      expect(calls.filter((entry) => entry.hw === "h264_nvenc").length).toBe(1);
+      expect(calls.filter((entry) => entry.hw === null).length).toBeGreaterThanOrEqual(1);
+      const diag = (await (await fetch(
+        `${base}/api/playback-info?fileId=${fileId}&session=hpart&${auth}`,
+      )).json()) as any;
+      expect(diag.encoder).toMatchObject({ codec: "libx264", hardware: false });
+      expect(diag.mode).toBe("transcode");
+    } finally {
+      await info.close();
+      expect(hlsSchedulerSnapshot().active).toBe(0);
+      rt.close();
+    }
+  }, 45_000);
+});
+
+describe("阶段 4: 手机/网页播放信息面板与失败安全重建 (页面脚本)", () => {
+  test("页面包含播放信息入口、暗色面板、44px 触控与低频轮询/清理挂钩", () => {
+    const html = renderLanPlayerPage("tok-secret");
+    expect(html).toContain('id="info-btn"');
+    expect(html).toContain('aria-label="播放信息"');
+    expect(html).toContain('id="info-panel"');
+    expect(html).toContain('id="info-close"');
+    expect(html).toContain('role="dialog"');
+    expect(html).toContain(".info-btn {");
+    expect(html).toContain("width: 44px;");
+    expect(html).toContain("height: 44px;");
+    expect(html).toContain(".info-panel {");
+    expect(html).toContain("background: rgba(17, 21, 28, 0.95);");
+    expect(html).toContain(".stage.controls-hidden .info-btn { pointer-events: none; }");
+    expect(html).toContain("@media (max-width: 900px)");
+    expect(html).toContain("function openPlaybackInfo()");
+    expect(html).toContain("function closePlaybackInfo()");
+    expect(html).toContain("function renderInfoPanel()");
+    expect(html).toContain("function fetchPlaybackInfo()");
+    expect(html).toContain("/api/playback-info?fileId=");
+    // 只在面板打开时 2 秒拉一次只读诊断, 不在后台轮询
+    expect(html).toContain("if (infoOpen) fetchPlaybackInfo(); }, 2000);");
+    expect(html).toContain("if (!infoPanel || infoPanel.hidden) return Promise.resolve(null);");
+    // 关闭/换片/清理会停计时器并清服务端信息
+    expect(html).toContain("function stopInfoPolling()");
+    expect(html).toContain("function cleanupPlayer() {\n    closePlaybackInfo();\n    resetPlaybackDiagnostics(\"p\");");
+    expect(html).toContain("function playFile(file, startSec) {\n    if (!file) return;\n    closePlaybackInfo();");
+    expect(html).toContain("playbackInfo.server = null;");
+    // 转码会话带 session 关联键; 旧端忽略未知 query
+    expect(html).toContain('path += "&session=" + encodeURIComponent(diagnosticsState.sessionId);');
+    // 部分内容失败后同位置重建一次
+    expect(html).toContain("transcodeRecovery.attempted");
+    expect(html).toContain("startTranscode(recoveryFile, recoveryPos, recoveryPlaying);");
+    expect(html).toContain("if (name === \"waiting\" && playerState.hasSrc && diagnosticsState.hasStarted");
+    // 页面不引入外网资源
+    expect(html).not.toContain("http://");
+    expect(html).not.toContain("https://");
+  });
+
+  test("页面诊断文案: 实际路径/源与输出/实际编码器/未知项, 不把可用当使用", () => {
+    const html = renderLanPlayerPage("tok");
+    const start = html.indexOf("  function codecDisplay(codec) {");
+    const end = html.indexOf("  function renderInfoPanel() {", start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const code = html.slice(start, end);
+    const playerState: any = { hasSrc: true, mode: "direct", lastFile: { media: null } };
+    const playbackInfo: any = { server: null };
+    const diagnosticsState: any = { receiveBytes: 0, receiveReadMs: 0 };
+    const player: any = { paused: false, ended: false };
+    const factory = new Function(
+      "playerState", "playbackInfo", "diagnosticsState", "player", "isMseMode",
+      code + "\nreturn { mediaSummary, playbackPathLabel, playbackOutputLabel, playbackEncoderLabel, playbackClientDecoderLabel, playbackDroppedLabel, playbackThroughputLabel };",
+    );
+    const api = factory(playerState, playbackInfo, diagnosticsState, player, () => false) as any;
+
+    // 直连: 输出同源, 编码器不适用; 浏览器不公开解码器时明确未知
+    expect(api.playbackPathLabel()).toBe("原画直连");
+    expect(api.playbackEncoderLabel("原画直连")).toBe("不适用（原文件直通）");
+    expect(api.playbackClientDecoderLabel()).toContain("未知（浏览器未公开");
+    expect(api.mediaSummary({
+      videoCodec: "hevc", profile: "Main 10", width: 1920, height: 1080, pixFmt: "yuv420p10le", audioCodec: "ac3",
+    })).toContain("HEVC Main 10 1920×1080");
+    expect(api.playbackDroppedLabel()).toBe("未知（浏览器未提供）");
+    expect(api.playbackThroughputLabel()).toBe("");
+
+    // HLS 新版: remux/audio-only/transcode 区分; 编码器只认会话返回
+    playerState.mode = "transcode";
+    expect(api.playbackPathLabel()).toBe("兼容转码（旧版电脑端未细分）");
+    expect(api.playbackEncoderLabel("兼容转码（旧版电脑端未细分）")).toContain("未知");
+    playbackInfo.server = { mode: "remux" };
+    expect(api.playbackPathLabel()).toBe("无损重封装");
+    expect(api.playbackEncoderLabel("无损重封装")).toBe("不适用（视频直通）");
+    playbackInfo.server = { mode: "audio-only" };
+    expect(api.playbackPathLabel()).toBe("仅转音频");
+    expect(api.playbackEncoderLabel("仅转音频")).toBe("不适用（视频直通）");
+    playbackInfo.server = {
+      mode: "transcode",
+      encoder: { codec: "libx264", hardware: false, label: "libx264" },
+      output: { videoCodec: "h264", profile: "High", width: 1920, height: 1080, pixFmt: "yuv420p", audioCodec: "aac", audioProfile: "LC", audioChannels: 2 },
+    };
+    expect(api.playbackPathLabel()).toBe("全转码");
+    expect(api.playbackEncoderLabel("全转码")).toBe("libx264（软件）");
+    expect(api.playbackOutputLabel("全转码", null)).toContain("H.264 High 1920×1080");
+    expect(api.playbackOutputLabel("全转码", null)).toContain("AAC LC 2 声道");
+    playbackInfo.server.encoder = { codec: "h264_nvenc", hardware: true, label: "NVIDIA NVENC" };
+    expect(api.playbackEncoderLabel("全转码")).toBe("NVIDIA NVENC（硬件）");
+
+    // 掉帧/吞吐只在可可靠获取时显示
+    player.getVideoPlaybackQuality = () => ({ droppedVideoFrames: 7 });
+    expect(api.playbackDroppedLabel()).toBe("7 帧");
+    diagnosticsState.receiveBytes = 1_000_000;
+    diagnosticsState.receiveReadMs = 500;
+    expect(api.playbackThroughputLabel()).toBe("16.00 Mbps（接收估计）");
+  });
 });

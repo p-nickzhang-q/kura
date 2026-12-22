@@ -127,6 +127,7 @@ contextBridge.exposeInMainWorld("kura", {
   lanPlayStatus: () => ipcRenderer.invoke("lanplay:status"),
   lanPlayStart: () => ipcRenderer.invoke("lanplay:start"),
   lanPlayStop: () => ipcRenderer.invoke("lanplay:stop"),
+  lanPlaySetHardware: (enabled) => ipcRenderer.invoke("lanplay:set-hardware", enabled),
   testDmm: (probe) => ipcRenderer.invoke("dmm:test", probe),
   testLlm: () => ipcRenderer.invoke("llm:test"),
   /** 返回取消订阅函数, 供组件卸载时调用。 */

@@ -7,6 +7,7 @@
  * 不访问网络, 只做纯规划 + 子进程流处理, 路由与缓存由 lan.ts 接入。
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import { hardwareVideoEncodeArgs, type HardwareEncoder } from "./hardware-encode";
 
 export type HlsPipelineMode = "transcode" | "remux" | "audio-only";
 
@@ -271,6 +272,8 @@ export interface HlsContinuousArgsInput {
   width?: number | null;
   maxWidth?: number;
   baseOffsetSec?: number;
+  /** 仅全转码模式有效; 重封装/仅转音频忽略硬件编码器。 */
+  hardware?: HardwareEncoder | null;
 }
 
 /**
@@ -296,13 +299,12 @@ export function buildHlsContinuousArgs(input: HlsContinuousArgsInput): string[] 
       typeof fps === "number" && Number.isFinite(fps) && fps >= 1 && fps <= 240
         ? Math.max(1, Math.round(segDur * fps))
         : 240;
+    if (input.hardware) {
+      args.push(...hardwareVideoEncodeArgs(input.hardware));
+    } else {
+      args.push("-c:v", "libx264", "-preset", "veryfast", "-crf", "23");
+    }
     args.push(
-      "-c:v",
-      "libx264",
-      "-preset",
-      "veryfast",
-      "-crf",
-      "23",
       "-pix_fmt",
       "yuv420p",
       "-profile:v",
@@ -659,6 +661,10 @@ export interface HlsContinuousSessionOptions {
   maxSegmentBytes?: number;
   boundaryPts?: number[];
   spawnImpl?: typeof spawn;
+  /** 硬编失败且尚未产出任何完整段时, 用这组软件参数安全重建会话 (清掉半段缓冲)。 */
+  fallbackArgs?: string[];
+  /** 当前主尝试失败 (探测假阳性 / 运行期硬编失败) 时通知调用方全局禁用该硬编。 */
+  onHardwareFailure?: () => void;
 }
 
 /**
@@ -680,6 +686,8 @@ export class HlsContinuousSession {
   paused = false;
   waitingCount = 0;
   spawned: boolean;
+  /** 是否已经因为主尝试失败切到 fallbackArgs (最多一次)。 */
+  fallbackAttempted: boolean;
   private child: ChildProcess | null = null;
   private splitter: MpegTsSegmentSplitter;
   private allowedThrough: number;
@@ -688,6 +696,7 @@ export class HlsContinuousSession {
   private finalized = false;
   private readonly opts: HlsContinuousSessionOptions;
   private readonly spawnImpl: typeof spawn;
+  private readonly fallbackArgs: string[] | null;
 
   constructor(opts: HlsContinuousSessionOptions) {
     this.opts = opts;
@@ -700,59 +709,90 @@ export class HlsContinuousSession {
     this.lastAccessAt = Date.now();
     this.allowedThrough = Math.max(this.startIndex, Math.floor(opts.initialAllowedThrough));
     this.spawned = false;
-    this.splitter = new MpegTsSegmentSplitter({
-      maxSegmentBytes: opts.maxSegmentBytes,
-      boundaryPts: opts.boundaryPts,
-      onSegment: (body) => this.handleSegment(body),
-      onOverflow: () => this.fail("segment exceeds memory limit"),
-    });
+    this.fallbackAttempted = false;
+    this.fallbackArgs = opts.fallbackArgs && opts.fallbackArgs.length > 0 ? [...opts.fallbackArgs] : null;
+    this.splitter = this.createSplitter();
     this.start();
   }
 
+  private createSplitter(): MpegTsSegmentSplitter {
+    return new MpegTsSegmentSplitter({
+      maxSegmentBytes: this.opts.maxSegmentBytes,
+      boundaryPts: this.opts.boundaryPts,
+      onSegment: (body) => this.handleSegment(body),
+      onOverflow: () => this.fail("segment exceeds memory limit"),
+    });
+  }
+
   private start(): void {
+    this.spawnChild(this.opts.args, false);
+  }
+
+  private spawnChild(args: string[], isFallback: boolean): void {
     let child: ChildProcess;
     try {
-      child = this.spawnImpl(this.opts.ffmpeg, this.opts.args, {
+      child = this.spawnImpl(this.opts.ffmpeg, args, {
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
     } catch (err) {
-      this.fail(`spawn: ${String((err as Error)?.message ?? err)}`, "spawn");
+      this.handleChildFailure(`spawn: ${String((err as Error)?.message ?? err)}`, "spawn", isFallback);
       return;
     }
     this.spawned = true;
     this.child = child;
     child.stdout?.on("data", (chunk: Buffer) => {
-      if (this.finished || this.cancelled) return;
+      if (this.child !== child || this.finished || this.cancelled) return;
       this.splitter.push(chunk);
       this.syncBackpressure();
     });
     child.stderr?.on("data", (chunk: Buffer) => {
+      if (this.child !== child) return;
       this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-800);
     });
     child.on("error", (err) => {
-      if (this.finished || this.cancelled) return;
-      this.fail(`spawn: ${String((err as Error)?.message ?? err)}`, "spawn");
+      if (this.child !== child) return;
+      this.child = null;
+      this.releaseChildResources(child);
+      this.handleChildFailure(`spawn: ${String((err as Error)?.message ?? err)}`, "spawn", isFallback);
     });
     child.on("close", (code) => {
-      if (this.child === child) this.child = null;
+      if (this.child !== child) return;
+      this.child = null;
       if (this.finished || this.cancelled) {
         this.releaseChildResources(child);
         return;
       }
       if (code === 0) {
         this.splitter.flush();
-        if (this.finished || this.cancelled) {
-          this.releaseChildResources(child);
-          return;
-        }
         this.releaseChildResources(child);
+        if (this.finished || this.cancelled) return;
         this.complete(false, null);
       } else {
         this.releaseChildResources(child);
-        this.fail(this.stderrTail.trim() || `ffmpeg exited with code ${code ?? "unknown"}`, "failed");
+        this.handleChildFailure(
+          this.stderrTail.trim() || `ffmpeg exited with code ${code ?? "unknown"}`,
+          "failed",
+          isFallback,
+        );
       }
     });
+  }
+
+  private handleChildFailure(message: string, reason: "failed" | "spawn", isFallback: boolean): void {
+    if (this.finished || this.cancelled) return;
+    if (!isFallback) this.opts.onHardwareFailure?.();
+    // 还没产出任何完整段: 半段缓冲直接丢弃, 用软件参数从同一位置重建会话 (不拼接损坏流)。
+    if (!isFallback && this.fallbackArgs && this.emittedCount === 0 && !this.fallbackAttempted) {
+      this.fallbackAttempted = true;
+      this.splitter = this.createSplitter();
+      this.stderrTail = "";
+      this.paused = false;
+      this.child = null;
+      this.spawnChild(this.fallbackArgs, true);
+      return;
+    }
+    this.fail(message, reason);
   }
 
   /** 追加/更新允许预读到的绝对段序号, 并按需恢复被背压暂停的 stdout。 */

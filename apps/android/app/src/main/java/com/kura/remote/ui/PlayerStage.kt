@@ -36,6 +36,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -80,6 +82,7 @@ import com.kura.remote.logic.DragAxis
 import com.kura.remote.logic.Format
 import com.kura.remote.logic.PlaybackLogic
 import com.kura.remote.logic.PlaybackSourceLogic
+import com.kura.remote.logic.DiagnosticsRow
 import com.kura.remote.logic.QualityOption
 import com.kura.remote.player.PlayerController
 import kotlinx.coroutines.CancellationException
@@ -110,8 +113,22 @@ fun PlayerStage(
     val scope = rememberCoroutineScope()
     val tapHolder = remember { TapHolder() }
     var showQualitySheet by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        // 离开画面时清掉待触发的单击计时器, 避免旧手势影响列表/下一次进入。
+    var showInfoSheet by remember { mutableStateOf(false) }
+    LaunchedEffect(showInfoSheet) {
+        if (!showInfoSheet) {
+            controller.clearPlaybackInfo()
+            return@LaunchedEffect
+        }
+        // 只在面板打开期间每 2 秒低频刷新服务端会话信息, 不增加后台高频请求。
+        while (true) {
+            controller.refreshPlaybackInfo()
+            delay(2000)
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            controller.clearPlaybackInfo()
+        }
     }
 
     val currentPlayer = controller.player
@@ -259,26 +276,46 @@ fun PlayerStage(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         LivePill(controller)
-                        // 质量标签复用为手动选源入口 (44dp 触控目标, 横屏/竖屏都可用)。
-                        Box(
-                            modifier = Modifier
-                                .heightIn(min = 44.dp)
-                                .clip(CircleShape)
-                                .clickable(onClickLabel = "选择播放质量") {
-                                    controller.showControls()
-                                    showQualitySheet = true
-                                }
-                                .padding(vertical = 6.dp),
-                            contentAlignment = Alignment.Center,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            KuraPill(
-                                text = controller.qualityLabel,
-                                minHeight = 32.dp,
-                                background = KuraColors.Glass,
-                                border = KuraColors.LineStrong,
-                                textColor = KuraColors.Text,
-                                fontWeight = FontWeight.Medium,
-                            )
+                            // 质量标签复用为手动选源入口 (44dp 触控目标, 横屏/竖屏都可用)。
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = 44.dp)
+                                    .clip(CircleShape)
+                                    .clickable(onClickLabel = "选择播放质量") {
+                                        controller.showControls()
+                                        showQualitySheet = true
+                                    }
+                                    .padding(vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                KuraPill(
+                                    text = controller.qualityLabel,
+                                    minHeight = 32.dp,
+                                    background = KuraColors.Glass,
+                                    border = KuraColors.LineStrong,
+                                    textColor = KuraColors.Text,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                            // 播放信息入口 (44dp 触控目标, 不抢占/阻挡手势层)。
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(KuraColors.Glass)
+                                    .border(1.dp, KuraColors.Line, RoundedCornerShape(12.dp))
+                                    .clickable(onClickLabel = "播放信息") {
+                                        controller.showControls()
+                                        showInfoSheet = true
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                KuraIcon(KuraIconKind.Info, 20.dp, KuraColors.Text)
+                            }
                         }
                     }
                 }
@@ -442,6 +479,120 @@ fun PlayerStage(
                 controller.showControls()
             },
         )
+    }
+    if (showInfoSheet) {
+        PlaybackInfoSheet(
+            controller = controller,
+            onDismiss = {
+                showInfoSheet = false
+                controller.clearPlaybackInfo()
+                controller.showControls()
+            },
+        )
+    }
+}
+
+@Composable
+private fun PlaybackInfoSheet(
+    controller: PlayerController,
+    onDismiss: () -> Unit,
+) {
+    val rows: List<DiagnosticsRow> = controller.diagnosticsRows()
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(KuraColors.Scrim)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                ),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 560.dp)
+                    .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                    .background(KuraColors.Surface)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    )
+                    .navigationBarsPadding()
+                    .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 16.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "播放信息",
+                            color = KuraColors.Text,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = KuraColors.Sans,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "当前播放会话的只读诊断",
+                            color = KuraColors.Muted,
+                            fontSize = 12.sp,
+                            fontFamily = KuraColors.Sans,
+                        )
+                    }
+                    KuraIconButton(icon = KuraIconKind.Close, onClick = onDismiss, label = "关闭播放信息")
+                }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(KuraColors.Line))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(top = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    rows.forEach { row ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(KuraColors.Surface2)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                text = row.label,
+                                color = KuraColors.Faint,
+                                fontSize = 12.sp,
+                                fontFamily = KuraColors.Sans,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = row.value,
+                                color = KuraColors.Text,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                fontFamily = KuraColors.Sans,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "仅显示当前播放会话可获取的数据，不包含地址、本地路径、token 或其它会话信息。",
+                        color = KuraColors.Faint,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        fontFamily = KuraColors.Sans,
+                    )
+                }
+            }
+        }
     }
 }
 

@@ -146,3 +146,31 @@ data class PlaybackPayload(
     val durationSec: Double,
     val finished: Boolean,
 )
+
+/** /api/playback-info 的输出流信息 (只读诊断; 旧端 404 时为 null)。 */
+data class PlaybackOutputInfo(
+    val videoCodec: String? = null,
+    val pixFmt: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    val audioCodec: String? = null,
+    val profile: String? = null,
+    val level: Int? = null,
+    val audioProfile: String? = null,
+    val audioChannels: Int? = null,
+)
+
+data class PlaybackEncoderInfo(
+    val codec: String? = null,
+    val hardware: Boolean = false,
+    val label: String? = null,
+)
+
+/** 当前播放会话的服务端诊断 (不含 URL/token/路径/ffmpeg 原始错误)。 */
+data class ServerPlaybackInfo(
+    val source: MediaInfo? = null,
+    val mode: String? = null,
+    val encoder: PlaybackEncoderInfo? = null,
+    val output: PlaybackOutputInfo? = null,
+    val speed: Double? = null,
+)

@@ -22,15 +22,21 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import com.kura.remote.AppState
+import com.kura.remote.data.KuraApi
 import com.kura.remote.data.MediaFile
+import com.kura.remote.data.ServerPlaybackInfo
 import com.kura.remote.logic.DeviceDecodeProfile
+import com.kura.remote.logic.DiagnosticsRow
 import com.kura.remote.logic.FailureKind
 import com.kura.remote.logic.HlsAvailability
 import com.kura.remote.logic.HlsAvailabilityCache
+import com.kura.remote.logic.PlaybackDiagnostics
+import com.kura.remote.logic.PlaybackDiagnosticsInput
 import com.kura.remote.logic.PlaybackFailure
 import com.kura.remote.logic.PlaybackLogic
 import com.kura.remote.logic.PlaybackPreference
@@ -44,6 +50,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -131,6 +138,18 @@ class PlayerController(
     /** 本机解码能力快照; 控制器创建后即在后台加载, 不阻塞主线程。 */
     var deviceProfile by mutableStateOf<DeviceDecodeProfile?>(null)
         private set
+    /** 当前播放会话的服务端只读诊断 (旧端/未拉取时为 null)。 */
+    var serverPlaybackInfo by mutableStateOf<ServerPlaybackInfo?>(null)
+        private set
+    /** ExoPlayer 实际初始化的视频解码器名 (系统提供; 未起播为 null)。 */
+    var clientDecoderName by mutableStateOf<String?>(null)
+        private set
+    var droppedFrames by mutableStateOf(0L)
+        private set
+    var rebufferCount by mutableStateOf(0)
+        private set
+    var bandwidthEstimateBps by mutableStateOf(0L)
+        private set
 
     val preference: PlaybackPreference
         get() = app.playbackPreference
@@ -166,6 +185,10 @@ class PlayerController(
     private val pendingSeekState = PlaybackLogic.PendingSeekState()
     private var pendingSeekJob: Job? = null
     private var pendingSeekPreview by mutableStateOf<Double?>(null)
+    /** 本次播放尝试的随机诊断关联键 (旧端忽略 query; 不写日志)。 */
+    private var currentSessionId: String? = null
+    private var playbackInfoJob: Job? = null
+    private var hasStartedPlayback = false
 
     private var releasedByStop = false
     private var resumePositionAfterStop = 0.0
@@ -224,6 +247,7 @@ class PlayerController(
                 playbackState = state
                 when (state) {
                     Player.STATE_BUFFERING -> {
+                        if (hasStartedPlayback) rebufferCount += 1
                         isBuffering = true
                         showControls()
                     }
@@ -258,6 +282,7 @@ class PlayerController(
                 isPlaying = playing
                 val p = player
                 if (playing) {
+                    hasStartedPlayback = true
                     playIntent = true
                     showControls()
                 } else {
@@ -311,6 +336,34 @@ class PlayerController(
             .build()
         exo.setAudioAttributes(audioAttributes, true)
         exo.setPlaybackSpeed(rate)
+        exo.addAnalyticsListener(object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                if (!hasSource || activePath == null) return
+                clientDecoderName = decoderName.replace(Regex("[\\r\\n\\t]"), " ").trim().take(80)
+            }
+
+            override fun onDroppedVideoFrames(eventTime: AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) {
+                if (!hasSource || activePath == null) return
+                if (droppedFrames > 0) {
+                    this@PlayerController.droppedFrames += droppedFrames.toLong()
+                }
+            }
+
+            override fun onBandwidthEstimate(
+                eventTime: AnalyticsListener.EventTime,
+                totalLoadTimeMs: Int,
+                totalBytesLoaded: Long,
+                bitrateEstimate: Long,
+            ) {
+                if (!hasSource || activePath == null) return
+                if (bitrateEstimate > 0) bandwidthEstimateBps = bitrateEstimate
+            }
+        })
         player = exo
         return exo
     }
@@ -365,6 +418,67 @@ class PlayerController(
         if (path !in attemptedOrder) attemptedOrder.add(path)
     }
 
+    private fun resetDiagnosticsAttempt() {
+        playbackInfoJob?.cancel()
+        playbackInfoJob = null
+        serverPlaybackInfo = null
+        clientDecoderName = null
+        droppedFrames = 0L
+        rebufferCount = 0
+        bandwidthEstimateBps = 0L
+        hasStartedPlayback = false
+        currentSessionId = null
+    }
+
+    private fun newSessionId(): String =
+        "a" + java.util.UUID.randomUUID().toString().replace("-", "").take(24)
+
+    /** 播放信息面板打开时低频刷新 (只读端点; 旧端 404 静默为 null)。 */
+    fun refreshPlaybackInfo() {
+        val cfg = app.config ?: return
+        val file = activeFile ?: return
+        val token = playbackToken
+        val fileId = file.id
+        val sessionId = currentSessionId
+        playbackInfoJob?.cancel()
+        playbackInfoJob = mainScope.launch {
+            val info = withContext(Dispatchers.IO) {
+                runCatching { KuraApi(cfg).fetchPlaybackInfo(fileId, sessionId) }.getOrNull()
+            }
+            if (token != playbackToken || activeFile?.id != fileId) return@launch
+            serverPlaybackInfo = info
+        }
+    }
+
+    /** 关闭面板/换片/释放时清掉当前会话的服务端诊断缓存。 */
+    fun clearPlaybackInfo() {
+        playbackInfoJob?.cancel()
+        playbackInfoJob = null
+        serverPlaybackInfo = null
+    }
+
+    fun diagnosticsRows(): List<DiagnosticsRow> {
+        val bufferedAhead = if (hasSource && activePath != null) {
+            (bufferedPositionSec - currentAbsPosition()).coerceAtLeast(0.0)
+        } else {
+            0.0
+        }
+        return PlaybackDiagnostics.buildRows(
+            PlaybackDiagnosticsInput(
+                activePath = activePath,
+                hasSource = hasSource,
+                serverInfo = serverPlaybackInfo,
+                fileMedia = activeFile?.media,
+                clientDecoderName = clientDecoderName,
+                bufferedSec = bufferedAhead,
+                droppedFrames = droppedFrames,
+                droppedKnown = true,
+                rebufferCount = rebufferCount,
+                bandwidthEstimateBps = bandwidthEstimateBps,
+            ),
+        )
+    }
+
     /** 新建一次播放会话: 选择源 (可能异步等一次设备能力探测) 后起播。 */
     private fun beginNewPlayback(
         file: MediaFile,
@@ -388,6 +502,7 @@ class PlayerController(
         } catch (_: Exception) {
         }
         stopProgressTracking()
+        resetDiagnosticsAttempt()
         clearHud(immediate = true)
         timelinePreview = null
         scrubTarget = null
@@ -471,6 +586,8 @@ class PlayerController(
         }
         p.clearMediaItems()
 
+        resetDiagnosticsAttempt()
+        currentSessionId = newSessionId()
         activePath = path
         activeUsesHls = path == SourcePath.HLS
         hasSource = true
@@ -488,7 +605,11 @@ class PlayerController(
         bufferedPositionSec = 0.0
         playIntent = autoPlay
 
-        val url = authUrl(cfg.baseUrl, cfg.token, PlaybackSourceLogic.playbackPath(file, path, start))
+        val url = authUrl(
+            cfg.baseUrl,
+            cfg.token,
+            PlaybackSourceLogic.playbackPath(file, path, start, currentSessionId),
+        )
         val mediaItem = MediaItem.fromUri(url)
         val source: MediaSource? = if (path == SourcePath.HLS) {
             hlsSourceFactory?.createMediaSource(mediaItem)
@@ -1193,6 +1314,7 @@ class PlayerController(
         resumePositionAfterStop = captureSwitchPosition()
         wasPlayingBeforeStop = !ended && playIntent
         stopProgressTracking()
+        clearPlaybackInfo()
         clearAutoHide()
         clearHud(immediate = true)
         scrubTarget = null
@@ -1245,6 +1367,7 @@ class PlayerController(
         playbackToken += 1
         flushProgress(force = true)
         stopProgressTracking()
+        clearPlaybackInfo()
         clearAutoHide()
         clearHud(immediate = true)
         if (fullscreen) exitFullscreen()
