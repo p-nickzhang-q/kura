@@ -1,9 +1,15 @@
-# Kura Android（原生 App，当前发布 v0.6.80；本分支新增 ADR 0024 流式转码）
+# Kura Android（列表/详情/设置原生 + WebView 网页播放页；当前发布基线 v0.6.80）
 
-面向局域网播放的 Kura 原生安卓客户端：**Kotlin + Jetpack Compose + Media3 ExoPlayer**，
-UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色设计，不是 WebView 套壳。
-只复用现有服务端接口（`/api/items`、`/api/facets`、`/api/item`、`/image`、`/video/:id`、`/transcode/:id`、`/hls/:id/...`、`/playback`）。
-不新增/修改网页代码；服务端 HLS 按需转码见 ADR 0016；应用内版本更新与第三方公益下载节点见
+面向局域网播放的 Kura 安卓客户端：**列表 / 详情 / 设置保持原生 Kotlin + Jetpack Compose**，
+UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色设计；**播放页自 ADR 0025 起改用受控全屏 WebView
+加载电脑端现有网页播放器的 `embed=1&item=<key>&file=<id>&start=<秒>&autoplay=1` 模式**（MSE + `/transcode` fMP4，
+与网页端同引擎）。原生 **Media3 ExoPlayer + HLS 2s + progressive fMP4** 代码保留为旧版电脑端、
+WebView 加载失败/桥超时或用户手动选择的降级对照，不是整个 App 的 WebView 套壳。
+
+复用现有服务端接口（`/api/items`、`/api/facets`、`/api/item`、`/image`、`/video/:id`、`/transcode/:id`、
+`/hls/:id/...`、`/playback`、`/api/capabilities` 新增 `embedPlayer: true` 字段）；不新增服务端路由，
+MSE 仍只在电脑端已有网页播放器里。网页 embed 入口/桥/旧端兼容见 [ADR 0025](../../docs/ADR/0025-安卓WebView网页播放页.md)，
+HLS 按需转码与原生回退见 ADR 0016/0017/0023/0024；应用内版本更新与第三方公益下载节点见
 [ADR 0021](../../docs/ADR/0021-安卓App应用内版本更新.md)。
 
 ## 构建环境
@@ -23,7 +29,7 @@ UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色
 ```bash
 cd apps/android
 
-./gradlew testDebugUnitTest   # JVM 单元测试（URL 解析/筛选 query/格式化/进度阈值/scrub 目标/流式转码与选源回退/进度与已看/诊断/版本更新等）
+./gradlew testDebugUnitTest   # JVM 单元测试（URL 解析/筛选 query/格式化/进度阈值/scrub 目标/流式转码与选源回退/WebView embed URL/旧端回退/桥白名单/进度与已看/诊断/版本更新等）
 ./gradlew assembleDebug       # 产出 app/build/outputs/apk/debug/app-debug.apk（debug 签名, 仅开发自用）
 ./gradlew lintDebug           # Android Lint
 
@@ -145,8 +151,37 @@ Manifest 声明 `INTERNET` 与 `usesCleartextTraffic="true"`（局域网 HTTP）
 - 片商/厂牌/系列/导演单选带条数；标签多选 AND（`tags=a&tags=b`）；演员多选 OR（`actors=x&actors=y`），多选上限 30。
 - 底部固定「清空全部」「完成」；点「完成」应用并重新加载列表，chips 同步。
 
-### 详情 / 播放
+### 详情 / 播放（网页播放页 ADR 0025 + 原生降级对照）
 
+- 原生详情页顶部保留 16:9 封面/播放占位（不再创建内嵌 `PlayerController`/ExoPlayer）：
+  点击封面、主按钮「继续播放 mm:ss / 从头播放 / 重新播放」、次按钮「从头播放」、每文件行「播放/继续/重新播放」
+  全部启动全屏 `WebPlayerActivity`（Intent 只带 item key/fileId/startSec，不带 token；token 由 App 自己的配置构造 URL）。
+- **WebView 播放页（默认主路径，ADR 0025）**：
+  - 全屏、暗色、edge-to-edge、沉浸式系统栏、屏幕常亮、硬件加速 WebView；加载
+    `baseUrl + /?embed=1&item=<key>&file=<id>&start=<秒>&autoplay=1&token=...`（embed 模式由电脑端网页播放页提供）。
+  - 只允许与配置 `baseUrl` 同源的导航/资源请求；禁 file/content 访问、禁缩放、禁混合内容、禁弹窗；
+    `setMediaPlaybackRequiresUserGesture(false)` 仅用于局域网受信 Kura 页面自动播放；外链/异常跳转拦截并安全提示，
+    不把 URL/token 写入 logcat/崩溃文案。
+  - 页面只显示播放器区域（隐藏列表/详情/筛选），提供退出按钮；嵌页保留网页原有 MSE/copy/progressive 播放、
+    5 秒/暂停/拖动/结束/离开进度保存、已看、单击/双击/横拖 scrub、倍速、±10 合并、时间轴拖动预览、播放信息面板。
+  - 受控桥 `window.KuraAndroid`：`ready()`、`exit()`、`setOrientation("landscape"|"portrait")`、
+    `event(type, value)`（白名单+有限数字）、`error(code)`（白名单）；Android 侧再次做同源与白名单校验。
+    embed 横屏/退出由原生处理（不依赖 WebView 的 Fullscreen API / `screen.orientation.lock`）；页面无桥时保持网页原行为。
+  - 生命周期：`onPause`/`onStop` 调页面 `__kuraHostPause`（取消待提交 seek、flush 进度、暂停）并 `webView.onPause()`；
+    销毁前调 `__kuraHostLeave`（flush 进度、停止 `/transcode` 流）、移除桥并销毁 WebView。
+    返回键先退出横屏，再关闭播放页回原生详情；关闭后 `DetailState.refreshAfterPlayback()` 从 `/api/item`
+    重新拉取进度/已看/续播并同步列表卡片。
+  - **旧版电脑端兼容**：`/api/capabilities` 无 `embedPlayer` 或为 false（或能力请求失败）时不加载 embed，
+    而在 WebView 中加载现有普通网页 `/?token=...#item=<key>`，并显示原生悬浮「返回详情」「原生播放器」按钮，
+    用户可至少手动点播，不会白屏等桥。
+  - **故障降级**：embed 页面 15 秒未 `ready`、主框架加载失败/HTTP≥400/渲染进程退出、或页面桥报告
+    `params/item/network/media/file` 错误时，显示可读错误面板：重试加载网页播放器 / 改用原生播放器 /
+    外部播放器打开直链 / 返回详情。原生降级复用现有 `PlayerController` + `PlayerStage`（同一套选源/自动回退/
+    HLS/progressive/进度逻辑），提供返回按钮；同一时刻只运行 WebView 或 ExoPlayer 之一。
+  - 仅 `BuildConfig.DEBUG` 的 `KuraPerf` 记录 `WEB_PAGE_START/FINISH`、`WEB_LOAD`、`WEB_READY/TIMEOUT`、
+    `WEB_PLAYING/FIRST_FRAME/SEEK`、`WEB_PAGE_ERROR`、加载/资源拦截、横屏切换等（白名单枚举/数字位置，不含 URL/token/文件名）。
+
+- 以下为**原生降级对照逻辑**（仍保留单测与运行时代码，仅在旧端手动/页面失败/用户选择「原生播放器」时启用）：
 - 顶部返回按钮 + 编号 crumb；视频区 16:9 全宽（横屏全屏时铺满屏幕）。
 - 播放源（ADR 0016 + ADR 0017 + **ADR 0024 流式转码**）：
   - **路径语义**：`原画直连`（`/video/:id`，Range 原文件）、`流式转码`（`/transcode/:id?start=<绝对秒>`，
@@ -229,6 +264,7 @@ apps/android/
     ├── main/res/mipmap-xxxhdpi/ic_launcher.png      # 复用 desktop 胶卷盘图标
     ├── main/java/com/kura/remote/
     │   ├── KuraApp.kt / MainActivity.kt              # Application 级状态、edge-to-edge 宿主
+    │   ├── WebPlayerActivity.kt                      # 全屏 WebView 播放页/JS 桥/旧端回退/原生 ExoPlayer 降级
     │   ├── data/Models.kt                            # 纯数据模型（无 Android 依赖）
     │   ├── data/Api.kt                               # HttpURLConnection 客户端 + org.json 解析 + 错误分类
     │   ├── data/SettingsStore.kt                     # SharedPreferences 私有存储
@@ -236,6 +272,7 @@ apps/android/
     │   ├── logic/Filters.kt                          # 筛选状态 / query 构建 / 类型可见性
     │   ├── logic/Format.kt                           # 时间/大小/编号/进度文案格式化
     │   ├── logic/PlaybackLogic.kt                    # 进度阈值/续播聚合/scrub 目标/拖动判定
+    │   ├── logic/WebPlayerLogic.kt                   # embed/legacy URL、旧端模式决策、同源校验、桥参数白名单/错误文案
     │   ├── logic/PlaybackSource.kt                   # 设备能力模型/选源/回退/质量选项/失败文案 (纯函数)
     │   ├── logic/ProgressivePlayback.kt              # 流式转码 URL/offset 映射/seek 重建决策/进度口径 (纯函数)
     │   ├── logic/PlaybackBufferPolicy.kt             # ExoPlayer 缓冲/回看参数与不变量 (纯 Kotlin, JVM 单测)
@@ -260,9 +297,10 @@ apps/android/
   - 电脑端没装 ffmpeg 时 `/api/item` 的 `hls=false`/流式不可用并带原因，App 仍尝试原文件（能不能播看设备解码器）。
   - 流式转码无原生 seek：每次拖动/±10/续播都重建 `/transcode?start=target`，不走网页 MSE 的缓冲内瞬时跳转；
     纯重封装 copy、仅音频转码、自适应码率/字幕烧录/转码集群仍不做。
-- **不引入 WebView/MSE，不接入 `mode=copy`**：安卓用原生 `ProgressiveMediaSource` + `FragmentedMp4Extractor`
-  播 `/transcode` 的 progressive fMP4（ADR 0024），不引入 MSE/`MediaSource`；`copy` 重封装仍只服务网页，
-  安卓 H.264 直连继续 `/video/:id` 原生 Range/硬解；HLS 2s 保留为回退与旧端兼容路径，不删除 `/hls`。
+- **播放页 WebView 限定（ADR 0025）与原生降级**：默认播放页用受控 WebView 加载电脑端现有网页 embed 播放器
+  （MSE + `/transcode` fMP4，与网页端同引擎），不把 MSE 引擎复制进原生、不新增服务端接口；
+  原生 `ProgressiveMediaSource`/`HlsMediaSource`/`/video/:id` 选源与回退（ADR 0016/0017/0023/0024）保留为降级对照；
+  `copy` 重封装仍只服务网页，HLS 2s 不删除。
 - **无自动更新/应用内安装**：版本更新只在设置页手动触发检查；APK 由系统浏览器/下载器下载并由系统安装器安装，
   不申请安装未知应用权限；不保证 GitHub API 匿名限流或第三方公益节点（gh-proxy.com / ghfast.top）可用性，
   失败时可打开 GitHub Releases 页面兜底。
@@ -271,13 +309,18 @@ apps/android/
   playlist 先预取 8 段 ≈16s，空闲 25s 自动停），App 侧不落盘。
 - **无编辑/删除/刮削/收藏切换/进度清理**：只读列表、详情与播放，进度仅通过 `/playback` 写。
 - **无 iOS、无推送、无多用户/账号、无公网访问**；`http://` 明文只用于局域网地址（`usesCleartextTraffic=true`）。
-- **无画中画/字幕/音轨切换 UI**（网页版的 PiP 属浏览器 API，原生 v1 未做）。
-- 未写网页端改动；网页的 MSE 转码/重封装（ADR 0013/0015）在 App 内不使用。
+- **无独立原生画中画/字幕/音轨切换 UI**；WebView 播放页沿用网页已有控制层，系统 WebView 是否支持页面 PiP 取决于设备，未做额外原生入口。
+- 网页端只为 embed 模式增加可选 query 参数与受控桥（ADR 0025），普通浏览器页面行为不变；MSE/copy 引擎仍是现有网页播放器本身。
 - 上一页/下一页（剧集连续播放）未做，多文件需在文件列表手动选择。
 
 ## 已知未实机验证项
 
 构建环境无连接设备/模拟器（`adb devices` 为空），以下需真机验证：
+- **WebView 播放页（ADR 0025）**：真机系统 WebView 自动播放/MSE 首帧与缓冲内跳转手感、横竖屏锁定与沉浸式系统栏、
+  系统返回键与页面桥时序、`onPause`/`onStop`/销毁时进度 beacon 落库、旧版电脑端加载普通网页 `#item=` 手动播放、
+  页面加载失败/桥超时/错误面板/原生 ExoPlayer 降级切换、外链拦截提示、真实 Wi-Fi/HEVC 10-bit 源；
+  本地 headless Chrome 只验证了普通页面无回归、embed 自动播放/参数校验/桥调用/退出保存/转码 `/transcode` 请求，
+  不等价真机 WebView 表现。
 - `MediaCodecList` 在目标机型上的实际 profile/位深/尺寸声明是否准确（HEVC Main10 等）与选源是否吻合；
 - 原画与 HLS 自动切换后的绝对进度/暂停态/倍速/全屏保持（含续播未 READY 即失败、双失败、前后台切换）；
 - 顶部质量面板在竖屏/横屏的触控手感与不可用原因展示；

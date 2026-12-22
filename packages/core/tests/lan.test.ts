@@ -1423,6 +1423,7 @@ describe("按需转码: 新路由的 token 鉴权", () => {
         transcode: boolean;
         duration: boolean;
         hls: boolean;
+        embedPlayer: boolean;
       };
       expect(typeof body.ffmpeg).toBe("boolean");
       expect(typeof body.ffprobe).toBe("boolean");
@@ -1432,6 +1433,8 @@ describe("按需转码: 新路由的 token 鉴权", () => {
       expect(body.duration).toBe(body.ffprobe);
       expect(typeof body.hls).toBe("boolean");
       expect(body.hls).toBe(body.ffmpeg && body.ffprobe);
+      // ADR 0025: 新端声明 embed 网页播放器能力; 旧端缺字段由 App 回退普通网页
+      expect(body.embedPlayer).toBe(true);
     } finally {
       await info.close();
     }
@@ -2272,6 +2275,83 @@ describe("PWA: 图标、manifest 与公开静态路由", () => {
     expect(html).toContain("seekTo(target, wasPlaying)");
     expect(html).not.toContain("http://");
     expect(html).not.toContain("https://");
+  });
+
+  test("内嵌 embed 播放页 (ADR 0025): 只隐藏非播放区/退出与桥/宿主暂停保存, 普通页面不受影响", () => {
+    const html = renderLanPlayerPage("tok-embed");
+    // embed 模式 CSS/入口/错误层
+    expect(html).toContain("body.embed .shell,");
+    expect(html).toContain("body.embed .watch-bar,");
+    expect(html).toContain("body.embed .watch-info,");
+    expect(html).toContain("body.embed #filter-panel");
+    expect(html).toContain("body.embed .stage {");
+    expect(html).toContain('id="embed-exit"');
+    expect(html).toContain('aria-label="返回详情"');
+    expect(html).toContain('id="embed-error"');
+    // 参数解析与校验、文件/续播选择、错误只走 textContent
+    expect(html).toContain("function parseEmbedQuery()");
+    expect(html).toContain('params.get("embed") !== "1"');
+    expect(html).toContain("function selectEmbedFile(");
+    expect(html).toContain("function embedStartSec(");
+    expect(html).toContain("function showEmbedError(");
+    expect(html).toContain("function requestEmbedExit(");
+    expect(html).toContain('box.appendChild(el("p", "", message');
+    // 最小原生桥 (仅在注入 KuraAndroid 时启用; 否则保留网页原行为)
+    expect(html).toContain("function detectHostBridge()");
+    expect(html).toContain("window.KuraAndroid");
+    expect(html).toContain("typeof raw.exit !== \"function\"");
+    expect(html).toContain("raw.setOrientation");
+    expect(html).toContain("embedBridgeHost()");
+    expect(html).toContain("__kuraEmbedOrientationChanged");
+    // 原生 WebView 宿主暂停/退出时落进度并停止转码
+    expect(html).toContain("window.__kuraHostPause");
+    expect(html).toContain("window.__kuraHostLeave");
+    expect(html).toContain("flushProgress({ beacon: true })");
+    // 普通页面仍保留原有 Fullscreen API/横屏路径
+    expect(html).toContain("requestFullscreen");
+    expect(html).toContain('orientation.lock("landscape")');
+    expect(html).not.toContain("http://");
+    expect(html).not.toContain("https://");
+  });
+
+  test("embed 查询参数校验: item/file/start/autoplay 非法给出可读错误", () => {
+    const html = renderLanPlayerPage("tok");
+    const start = html.indexOf("function parseEmbedQuery(");
+    const end = html.indexOf("\n  }", start);
+    expect(start).toBeGreaterThan(0);
+    const code = html.slice(start, end + 4);
+    const parse = (query: string) => {
+      const fn = new Function("embedParamsRaw", `${code}\nreturn parseEmbedQuery();`);
+      return fn(new URLSearchParams(query)) as
+        | { active: false }
+        | { active: true; error: string }
+        | { active: true; error?: undefined; item: string; fileId: number | null; startSec: number | null; autoplay: boolean };
+    };
+    expect(parse("token=t")).toEqual({ active: false });
+    expect(parse("embed=1&token=t")).toMatchObject({ active: true, error: expect.stringContaining("item") });
+    expect(parse("embed=1&item=ABC-123")).toEqual({
+      active: true,
+      item: "ABC-123",
+      fileId: null,
+      startSec: null,
+      autoplay: true,
+    });
+    expect(parse("embed=1&item=ABC-123&file=7&start=12.345&autoplay=0")).toEqual({
+      active: true,
+      item: "ABC-123",
+      fileId: 7,
+      startSec: 12.345,
+      autoplay: false,
+    });
+    expect(parse("embed=1&item=ABC-123&file=0")).toMatchObject({ active: true, error: expect.stringContaining("file") });
+    expect(parse("embed=1&item=ABC-123&file=1.5")).toMatchObject({ active: true, error: expect.stringContaining("file") });
+    expect(parse("embed=1&item=ABC-123&file=-2")).toMatchObject({ active: true, error: expect.stringContaining("file") });
+    expect(parse("embed=1&item=ABC-123&start=-1")).toMatchObject({ active: true, error: expect.stringContaining("start") });
+    expect(parse("embed=1&item=ABC-123&start=NaN")).toMatchObject({ active: true, error: expect.stringContaining("start") });
+    expect(parse("embed=1&item=ABC-123&start=1.2345")).toMatchObject({ active: true, error: expect.stringContaining("start") });
+    expect(parse("embed=1&item=ABC-123&autoplay=maybe")).toMatchObject({ active: true, error: expect.stringContaining("autoplay") });
+    // 错误文案不包含原始注入标签; 页面用 textContent 写入
+    expect(parse("embed=1&item=" + "x".repeat(300))).toMatchObject({ active: true, error: expect.stringContaining("item") });
   });
 
   test("本地 HTTP 静态资产无 token 可达, manifest 与其它路由仍要求 token", async () => {

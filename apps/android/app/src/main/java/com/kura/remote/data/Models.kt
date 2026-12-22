@@ -92,6 +92,8 @@ data class ServerCapabilities(
     val transcode: Boolean = false,
     val duration: Boolean = false,
     val hls: Boolean? = null,
+    /** 新版电脑端支持内嵌网页播放器 embed 模式; null=旧端缺字段。 */
+    val embedPlayer: Boolean? = null,
 )
 
 data class MediaFile(

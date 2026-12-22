@@ -546,6 +546,8 @@ export interface LanTranscodeCapabilities {
   duration: boolean;
   /** HLS 按需转码是否可用 (playlist 与分片都要 ffmpeg + ffprobe)。 */
   hls: boolean;
+  /** 内嵌网页播放器 embed 模式 (ADR 0025); 旧版电脑端缺该字段, 安卓据此回退普通网页。 */
+  embedPlayer: boolean;
 }
 
 export interface MediaProbeInfo {
@@ -686,6 +688,7 @@ export function transcodeCapabilities(): LanTranscodeCapabilities {
     transcode: ffmpeg,
     duration: ffprobe,
     hls: ffmpeg && ffprobe,
+    embedPlayer: true,
   };
 }
 
@@ -5082,12 +5085,100 @@ svg { display: block; flex: none; }
   .content { padding-top: env(safe-area-inset-top); }
   .watch { padding-top: calc(12px + env(safe-area-inset-top)); }
 }
+
+/* ---------- 内嵌 embed 播放页 (ADR 0025) ----------
+   只给 Android WebView 播放页用: 隐藏列表/详情/筛选, 让播放器铺满整个视口。
+   普通浏览器不带 embed=1 时下面的规则都不命中, 页面原行为不变。 */
+.embed-exit {
+  display: none;
+  position: fixed;
+  z-index: 20;
+  top: max(12px, env(safe-area-inset-top));
+  left: max(12px, env(safe-area-inset-left));
+  min-height: 44px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: rgba(17, 21, 28, 0.78);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  backdrop-filter: blur(10px);
+}
+.embed-exit:active { transform: scale(0.97); }
+.embed-error {
+  position: fixed;
+  z-index: 19;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  text-align: center;
+  background: var(--bg);
+  color: var(--text);
+}
+.embed-error[hidden] { display: none !important; }
+.embed-error h2 { margin: 0; font-family: var(--font-display); font-size: 18px; }
+.embed-error p { margin: 0; max-width: 420px; color: var(--muted); font-size: 14px; line-height: 1.7; }
+body.embed { background: #000; overflow: hidden; }
+body.embed::before { display: none; }
+body.embed .shell,
+body.embed .watch-bar,
+body.embed .watch-info,
+body.embed #filter-scrim,
+body.embed #filter-panel,
+body.embed #list-view { display: none !important; }
+body.embed .embed-exit { display: inline-flex; }
+body.embed .watch { padding: 0; }
+body.embed .watch-wrap { max-width: none; padding: 0; }
+body.embed #detail-view { padding: 0; }
+body.embed .stage {
+  position: fixed;
+  inset: 0;
+  z-index: 2;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  aspect-ratio: auto;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+body.embed .stage-top {
+  inset: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) auto max(12px, env(safe-area-inset-left));
+}
+body.embed .controls {
+  padding: 0 max(12px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+}
+body.embed .player-buffer { top: max(12px, env(safe-area-inset-top)); }
+body.embed .player-error { top: calc(max(12px, env(safe-area-inset-top)) + 44px); }
+body.embed .info-panel {
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+  bottom: max(12px, env(safe-area-inset-bottom));
+}
+body.embed.bridge-host #fs-btn { display: none; }
+body.embed.bridge-host #pip-btn { display: none; }
+body.embed.bridge-host #embed-exit { display: inline-flex; }
+@media (max-width: 480px) {
+  body.embed .time { font-size: 12px; letter-spacing: 0; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 }
 </style>
 </head>
 <body>
+
+<button id="embed-exit" class="embed-exit" type="button" aria-label="返回详情">返回</button>
+<div id="embed-error" class="embed-error" role="alert" hidden></div>
 
 <div class="shell" id="list-view">
   <aside class="rail">
@@ -6263,6 +6354,210 @@ svg { display: block; flex: none; }
   var transcode = { generation: 0, session: null };
   var stageBgSrc = "";
   var detailSeq = 0;
+  // 内嵌 embed 播放页 (ADR 0025): 只给 Android WebView 用, 普通浏览器不带 embed=1 时完全不激活。
+  var embedParamsRaw = new URLSearchParams(location.search);
+  var embedState = {
+    active: false,
+    bridge: null,
+    key: "",
+    error: false,
+    autoplay: true,
+    nativeLandscape: false,
+    exitRequested: false
+  };
+
+  /** 只在页面真的注入了最小 KuraAndroid 桥时启用; 普通浏览器/旧版 Android 返回 null, 保留网页原行为。 */
+  function detectHostBridge() {
+    var raw = window.KuraAndroid;
+    if (!raw || (typeof raw !== "object" && typeof raw !== "function")) return null;
+    if (typeof raw.exit !== "function" || typeof raw.ready !== "function" ||
+        typeof raw.setOrientation !== "function") return null;
+    var call = function (name, a, b) {
+      try {
+        if (typeof raw[name] === "function") return raw[name](a, b);
+      } catch (err) {}
+      return undefined;
+    };
+    return {
+      exit: function () { call("exit"); },
+      ready: function () { call("ready"); },
+      setOrientation: function (mode) {
+        if (mode === "landscape" || mode === "portrait") call("setOrientation", mode);
+      },
+      event: function (type, value) {
+        if (type === "playing" || type === "seek" || type === "first_frame" || type === "ready") {
+          var num = Number(value);
+          if (isFinite(num) && num >= 0) call("event", type, num);
+        }
+      },
+      error: function (code) {
+        if (code === "params" || code === "item" || code === "network" || code === "media" || code === "file") {
+          call("error", code);
+        }
+      }
+    };
+  }
+  function embedHostEvent(type, value) {
+    if (embedState.active && embedState.bridge) embedState.bridge.event(type, value);
+  }
+  function embedHostError(code) {
+    if (embedState.active && embedState.bridge) embedState.bridge.error(code);
+  }
+  function parseEmbedQuery() {
+    var params = embedParamsRaw;
+    if (params.get("embed") !== "1") return { active: false };
+    var item = (params.get("item") || "").trim();
+    if (!item || item.length > 256) return { active: true, error: "缺少或非法的条目参数（item）" };
+    var fileRaw = params.get("file");
+    var fileId = null;
+    if (fileRaw !== null && fileRaw !== "") {
+      if (!/^[1-9][0-9]{0,12}$/.test(fileRaw)) {
+        return { active: true, error: "文件参数（file）不合法，需为正整数 id" };
+      }
+      fileId = Number(fileRaw);
+      if (!isFinite(fileId) || fileId <= 0) return { active: true, error: "文件参数（file）不合法，需为正整数 id" };
+    }
+    var startRaw = params.get("start");
+    var startSec = null;
+    if (startRaw !== null && startRaw !== "") {
+      if (!/^(?:0|[1-9][0-9]{0,8})(?:\\.[0-9]{1,3})?$/.test(startRaw)) {
+        return { active: true, error: "起点参数（start）不合法，需为非负秒数（最多 3 位小数）" };
+      }
+      startSec = Number(startRaw);
+      if (!isFinite(startSec) || startSec < 0) return { active: true, error: "起点参数（start）不合法，需为非负秒数" };
+    }
+    var autoRaw = params.get("autoplay");
+    if (autoRaw !== null && autoRaw !== "" && autoRaw !== "0" && autoRaw !== "1") {
+      return { active: true, error: "autoplay 参数不合法，只接受 1 或 0" };
+    }
+    return {
+      active: true,
+      item: item,
+      fileId: fileId,
+      startSec: startSec,
+      autoplay: autoRaw !== "0"
+    };
+  }
+  function showEmbedError(message, code) {
+    embedState.error = true;
+    var box = document.getElementById("embed-error");
+    if (box) {
+      clear(box);
+      box.appendChild(el("h2", "", "无法播放"));
+      box.appendChild(el("p", "", message || "播放页参数或条目无效"));
+      box.hidden = false;
+    }
+    if (code) embedHostError(code);
+  }
+  function hideEmbedError() {
+    embedState.error = false;
+    var box = document.getElementById("embed-error");
+    if (box) { box.hidden = true; clear(box); }
+  }
+  function requestEmbedExit() {
+    if (embedState.exitRequested) return;
+    embedState.exitRequested = true;
+    cancelPendingSeek();
+    flushProgress({ beacon: true });
+    stopTranscode();
+    pausePlayerForSwitch();
+    if (embedState.bridge) {
+      embedState.bridge.exit();
+      return;
+    }
+    // 没有原生桥时保持网页原返回行为。
+    if (history.length > 1) history.back();
+    else location.hash = "item=" + encodeURIComponent(embedState.key || "");
+  }
+  function selectEmbedFile(item, files, wantedFileId) {
+    if (wantedFileId !== null && wantedFileId !== undefined) {
+      for (var i = 0; i < files.length; i++) {
+        if (Number(files[i].id) === Number(wantedFileId)) return { file: files[i] };
+      }
+      return { error: "找不到指定的视频文件（file=" + String(wantedFileId) + "）" };
+    }
+    var resume = item && item.resume;
+    if (resume) {
+      for (var j = 0; j < files.length; j++) {
+        if (Number(files[j].id) === Number(resume.fileId)) return { file: files[j] };
+      }
+    }
+    return files.length > 0 ? { file: files[0] } : { error: "这个条目还没有登记视频文件" };
+  }
+  function embedStartSec(file, item, explicitStart) {
+    if (explicitStart !== null && explicitStart !== undefined) return explicitStart;
+    if (file && file.progress && isResumableProgress(file.progress)) return Number(file.progress.positionSec) || 0;
+    var resume = item && item.resume;
+    if (resume && file && Number(resume.fileId) === Number(file.id)) return Number(resume.positionSec) || 0;
+    return 0;
+  }
+  function initEmbedMode() {
+    var parsed = parseEmbedQuery();
+    if (!parsed.active) return false;
+    embedState.active = true;
+    embedState.bridge = detectHostBridge();
+    if (parsed.autoplay === false) embedState.autoplay = false;
+    document.body.classList.add("embed");
+    if (embedState.bridge) document.body.classList.add("bridge-host");
+    if (listView) listView.hidden = true;
+    if (detailView) detailView.hidden = false;
+    if (filterPanel) filterPanel.hidden = true;
+    if (filterScrim) filterScrim.hidden = true;
+    var exitBtn = document.getElementById("embed-exit");
+    if (exitBtn) exitBtn.addEventListener("click", function (event) {
+      event.preventDefault();
+      requestEmbedExit();
+    });
+    window.__kuraEmbedOrientationChanged = function (mode) {
+      if (!embedState.active || !embedState.bridge) return;
+      landscapeMode = mode === "landscape";
+      embedState.nativeLandscape = landscapeMode;
+      syncLandscapeUi();
+    };
+    if (parsed.error) {
+      showEmbedError(parsed.error, "params");
+      return true;
+    }
+    embedState.key = parsed.item;
+    detailCrumb.textContent = parsed.item;
+    stageNum.textContent = lastDigits(parsed.item);
+    stageTitle.textContent = parsed.item;
+    loadEmbedItem(parsed);
+    return true;
+  }
+  function loadEmbedItem(parsed) {
+    fetchApi("/api/item?key=" + encodeURIComponent(parsed.item)).then(function (item) {
+      if (!item || (!item.key && !item.number)) throw new Error("条目不存在或响应格式不正确");
+      return loadCapabilities().then(function () {
+        var files = item.files || [];
+        files.forEach(function (file) {
+          if (!file.progress || typeof file.progress !== "object") file.progress = null;
+        });
+        item.watched = item.watched === true;
+        item.resume = item.resume || null;
+        detailCrumb.textContent = item.number || parsed.item;
+        stageNum.textContent = posterNumText(item);
+        stageTitle.textContent = posterTitle(item);
+        setStageBg(item.panorama || item.cover);
+        var picked = selectEmbedFile(item, files, parsed.fileId);
+        if (picked.error) {
+          showEmbedError(picked.error, parsed.fileId !== null ? "file" : "item");
+          return;
+        }
+        var file = picked.file;
+        var start = embedStartSec(file, item, parsed.startSec);
+        detailInfo = { key: item.key || parsed.item, item: item, files: files, actionSig: "" };
+        playerState.lastFile = file;
+        hideEmbedError();
+        updatePlayUi();
+        playFile(file, start);
+        if (embedState.bridge) embedState.bridge.ready();
+        embedHostEvent("ready", 0);
+      });
+    }).catch(function (err) {
+      showEmbedError("加载条目失败：" + (err && err.message ? err.message : String(err)) + "。请确认电脑端 Kura 还开着。", "item");
+    });
+  }
 
   // 局域网播放进度 (ADR 0014): 阈值/口径与 core/src/playback.ts 保持一致。
   var PLAYBACK_FINISHED_RATIO = 0.95;
@@ -6841,6 +7136,7 @@ svg { display: block; flex: none; }
     }
     playerError.hidden = false;
     playerError.textContent = message;
+    if (embedState.active) embedHostError("media");
   }
   function formatRate(rate) {
     return (rate === 1 ? "1" : String(rate)) + "×";
@@ -7646,6 +7942,7 @@ svg { display: block; flex: none; }
     // 画面横拖进行中不接受其它入口的 seek (键盘/控件), 避免并发跳转; 松手时 finishGestureScrub 已先清掉 scrubbing。
     if (playerState.scrubbing) return;
     var clamped = clampSeekTarget(target);
+    embedHostEvent("seek", clamped);
     // 未显式指定时: 正在播放或刚播完 (ended) 都视为要继续播
     var resume = wasPlaying === undefined ? (!player.paused || player.ended) : Boolean(wasPlaying);
     if (isMseMode()) {
@@ -8032,9 +8329,17 @@ svg { display: block; flex: none; }
   ["playing", "canplay", "seeked", "pause", "emptied"].forEach(function (name) {
     player.addEventListener(name, function () {
       if (name === "playing") {
+        var firstFrame = !diagnosticsState.hasStarted;
         diagnosticsState.hasStarted = true;
         diagnosticsState.stalled = false;
         updatePlayUi();
+        if (embedState.active && !embedState.autoplay) {
+          embedState.autoplay = true;
+          try { player.pause(); } catch (err) {}
+        } else if (embedState.active) {
+          if (firstFrame) embedHostEvent("first_frame", absCurrentTime());
+          embedHostEvent("playing", absCurrentTime());
+        }
       } else if (name === "canplay" || name === "seeked") {
         diagnosticsState.stalled = false;
       }
@@ -8159,6 +8464,20 @@ svg { display: block; flex: none; }
     syncTimeUi();
     maybeResetFinishedOnStart();
   }
+  // WebView 宿主 onPause/onStop/onDestroy 通过这两个受控入口暂停与保存进度 (不依赖页面可见性事件是否触发)。
+  function pauseForHost() {
+    cancelPendingSeek();
+    flushProgress({ beacon: true });
+    pausePlayerForSwitch();
+  }
+  function leaveForHost() {
+    cancelPendingSeek();
+    flushProgress({ beacon: true });
+    stopTranscode();
+    pausePlayerForSwitch();
+  }
+  window.__kuraHostPause = pauseForHost;
+  window.__kuraHostLeave = leaveForHost;
   // 关页/退后台时主动断掉转码会话, 服务端随之杀掉 ffmpeg; 顺便用 beacon 落下最后进度。
   window.addEventListener("pagehide", function () {
     // 退出/生命周期: 取消未提交的预览目标, 只保存真实播放位置 (避免旧定时器/预览写进进度)。
@@ -8249,9 +8568,12 @@ svg { display: block; flex: none; }
       resolve(true);
     });
   }
+  function embedBridgeHost() {
+    return Boolean(embedState.active && embedState.bridge);
+  }
   function syncLandscapeUi() {
     if (!landscapeBtn) return;
-    var active = !!fullscreenElement();
+    var active = embedBridgeHost() ? true : !!fullscreenElement();
     var label = active && landscapeMode ? "退出横屏" : active ? "锁定横屏播放" : "横屏播放";
     landscapeBtn.setAttribute("aria-label", label);
     landscapeBtn.title = label;
@@ -8266,6 +8588,13 @@ svg { display: block; flex: none; }
     });
   }
   function exitStageFullscreen() {
+    if (embedBridgeHost()) {
+      landscapeMode = false;
+      embedState.nativeLandscape = false;
+      embedState.bridge.setOrientation("portrait");
+      syncLandscapeUi();
+      return;
+    }
     unlockOrientation();
     landscapeMode = false;
     landscapePending = false;
@@ -8279,6 +8608,10 @@ svg { display: block; flex: none; }
     }
   }
   function onFullscreenChange() {
+    if (embedBridgeHost()) {
+      syncLandscapeUi();
+      return;
+    }
     var active = !!fullscreenElement();
     if (!active) {
       unlockOrientation();
@@ -8298,6 +8631,7 @@ svg { display: block; flex: none; }
   syncLandscapeUi();
 
   fsBtn.addEventListener("click", function () {
+    if (embedBridgeHost()) return;
     var active = fullscreenElement();
     if (active) {
       if (landscapeMode) unlockOrientation();
@@ -8326,6 +8660,14 @@ svg { display: block; flex: none; }
 
   if (landscapeBtn) {
     landscapeBtn.addEventListener("click", function () {
+      if (embedBridgeHost()) {
+        landscapeMode = !landscapeMode;
+        embedState.nativeLandscape = landscapeMode;
+        embedState.bridge.setOrientation(landscapeMode ? "landscape" : "portrait");
+        syncLandscapeUi();
+        showControls();
+        return;
+      }
       var active = fullscreenElement();
       if (active && landscapeMode) {
         exitStageFullscreen();
@@ -8694,6 +9036,7 @@ svg { display: block; flex: none; }
   }
 
   function route() {
+    if (embedState.active) return;
     var key = keyFromHash();
     if (key) {
       if (!listView.hidden) state.listScrollY = window.scrollY;
@@ -8787,7 +9130,7 @@ svg { display: block; flex: none; }
   renderQuickChips();
   updateHeader();
   window.addEventListener("hashchange", route);
-  route();
+  if (!initEmbedMode()) route();
   loadFacets();
 
   // PWA: 只在安全上下文 (HTTPS / localhost) 注册 Service Worker。

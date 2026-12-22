@@ -29,6 +29,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- 全屏 WebView 网页播放页 (ADR 0025): 仅应用内启动, 加载局域网 Kura 的 embed 网页播放器;
+             旧端/失败/用户选择时回退原生 ExoPlayer 或现有普通网页。 -->
+        <activity
+            android:name=".WebPlayerActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:screenOrientation="unspecified"
+            android:windowSoftInputMode="adjustResize" />
     </application>
 
 </manifest>
