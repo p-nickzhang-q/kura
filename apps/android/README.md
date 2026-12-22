@@ -152,7 +152,8 @@ Manifest 声明 `INTERNET` 与 `usesCleartextTraffic="true"`（局域网 HTTP）
   - **自动模式（默认推荐）**：按本机 `MediaCodecList` 真实解码能力（视频编码/profile/位深/最大宽高、音频编码）
     + 容器 + `/api/item` 新增的 `media` 编码信息选择；**兼容原画优先**（浏览器 `directPlay=false` 不代表设备不能解码，
     例如设备支持 HEVC Main10 时仍走原画）。设备明确不能解码且 HLS 可用时走兼容转码
-    `<base>/hls/<fileId>/index.m3u8?token=...`（4 秒一段 H.264 High 4.2 + AAC MPEG-TS，段间 PTS 连续）。
+    `<base>/hls/<fileId>/index.m3u8?token=...`（默认 2 秒一段 H.264 High 4.2 + AAC MPEG-TS，段间 PTS 连续；
+    重封装按真实关键帧，单段超过 4s 的长 GOP 自动回退 2 秒全转码，见 ADR 0023）。
   - **自动回退**：原画解码/解析失败且 HLS 可用 → 切兼容转码；HLS 失败（含 playlist 404/503/400、清单解析失败）→
     回原画；单次会话每条路径最多尝试一次，网络错误不来回切；旧回调按 attempt token 隔离；
     切换保留绝对进度、原播放/暂停意图、倍速、全屏，未 READY 的续播失败不回写虚假进度。双失败合并显示真实原因。
@@ -164,9 +165,11 @@ Manifest 声明 `INTERNET` 与 `usesCleartextTraffic="true"`（局域网 HTTP）
     404 等失败自动回原画；没有转码可用时仍尝试原文件。
   - **直连文件**仍走 `<base>/video/<fileId>?token=...` 原文件 Range 流，依赖系统硬件解码器；
     「复制直链」「外部打开」永远给 `/video/:id` 原文件。
-  - UA `KuraAndroid`；ExoPlayer 缓冲调大：`DefaultLoadControl` min 30s / max 120s / 起播 4s / 重缓冲 8s
-    （与网页端 MSE 120 秒预读接近；HLS 一段 4s，起播等满一段、重缓冲等 2 段再继续，
-    比 v0.6.75 的 2s/4s 更抗抖动）；HTTP 读超时 20s（HLS 分片已预取，首段仍可能要等 ffmpeg）。
+  - UA `KuraAndroid`；ExoPlayer 缓冲策略由纯 Kotlin `PlaybackBufferPolicy` 常量定义并单测锁定（ADR 0023）：
+    `DefaultLoadControl` min 30s / max 120s / 起播 2s / 重缓冲 4s，另加 30s 回看缓冲（从关键帧保留；
+    只用已读入样本、不额外请求/转码，30s 上限）。HLS 默认 2s 一段：首段转完即过起播门槛，
+    重缓冲后攒 2 段（4s）恢复；旧电脑端 4s 一段也兼容（首段 4s ≥ 2s、重缓冲一段 4s ≥ 4s）。
+    HTTP 读超时 20s（HLS 分片已预取，首段仍可能要等 ffmpeg）。
 - 自绘控制层（`PlayerView` 关闭原生 controller）：
   - 顶部胶囊：状态（正在播放 / 已暂停 / 缓冲中）+ 绿点 + 右侧播放源胶囊（显示实际路径，可点开手动质量选择）；
     缓冲中居中提示；
@@ -214,6 +217,7 @@ apps/android/
     │   ├── logic/Format.kt                           # 时间/大小/编号/进度文案格式化
     │   ├── logic/PlaybackLogic.kt                    # 进度阈值/续播聚合/scrub 目标/拖动判定
     │   ├── logic/PlaybackSource.kt                   # 设备能力模型/选源/回退/质量选项/失败文案 (纯函数)
+│   ├── logic/PlaybackBufferPolicy.kt              # ExoPlayer 缓冲/回看参数与不变量 (纯 Kotlin, JVM 单测)
     │   ├── logic/UpdateLogic.kt                      # 版本比较/APK 资产选择/镜像 URL 白名单/纯文本更新说明
     │   ├── data/UpdateChecker.kt                     # GitHub Releases 只读检查 + 公益节点兜底 + 可注入 HTTP 客户端
     │   ├── state/LibraryState.kt                     # 媒体库分页/筛选/facets/错误状态
@@ -229,10 +233,10 @@ apps/android/
 
 - **自动模式按设备能力选原画直连或电脑端 HLS 按需转码（阶段 1）**：
   - 设备能解码原文件（容器/视频/profile/位深/尺寸/音频都支持）优先 `/video/:id` 原画；
-    不能解码且 HLS 可用时电脑端 ffmpeg 现转 4s H.264/AAC 分段（`/hls/:id/...`）；
+    不能解码且 HLS 可用时电脑端 ffmpeg 现转 2s H.264/AAC 分段（`/hls/:id/...`，长 GOP 超 4s 回退全转码）；
     电脑端没装 ffmpeg/ffprobe 时 `/api/item` 的 `hls=false` 并带原因，App 仍尝试原文件（能不能播看设备解码器）。
   - 纯重封装（remux）、仅音频转码、连续 HLS 管线是**下一阶段**，本阶段不做；
-    h264 原画设备支持时直连、不支持时走现有 4s HLS 转码。
+    h264 原画设备支持时直连、不支持时走现有 2s HLS 转码。
   - 旧端字段缺失时按旧语义/HEAD 探测尝试 HLS，失败自动回原画；不再假定 404 就是缺 ffmpeg。
 - **不做网页端 MSE/重封装（`/transcode?mode=copy`）**：App 用 HLS TS 分段（Media3 原生支持），
   不引入 MSE/`MediaSource` 那套客户端合流；服务端 `/transcode` 继续只服务浏览器（ADR 0013/0015）。
@@ -240,7 +244,8 @@ apps/android/
   不申请安装未知应用权限；不保证 GitHub API 匿名限流或第三方公益节点（gh-proxy.com / ghfast.top）可用性，
   失败时可打开 GitHub Releases 页面兜底。
 - **无离线下载、无缓存下载**：每次播放都从电脑端流式读取（依赖电脑端 Kura 开着且同一局域网）；
-  HLS 分片由电脑端内存 LRU 缓存（24 段 / 64MB）+ 后台预取（最多 2 路、领先 8 段，空闲 25s 自动停），App 侧不落盘。
+  HLS 分片由电脑端内存 LRU 缓存（48 段 / 64MB，约 96s）+ 后台预取（最多 2 路、领先 16 段 ≈32s，
+  playlist 先预取 8 段 ≈16s，空闲 25s 自动停），App 侧不落盘。
 - **无编辑/删除/刮削/收藏切换/进度清理**：只读列表、详情与播放，进度仅通过 `/playback` 写。
 - **无 iOS、无推送、无多用户/账号、无公网访问**；`http://` 明文只用于局域网地址（`usesCleartextTraffic=true`）。
 - **无画中画/字幕/音轨切换 UI**（网页版的 PiP 属浏览器 API，原生 v1 未做）。
@@ -254,8 +259,8 @@ apps/android/
 - 原画与 HLS 自动切换后的绝对进度/暂停态/倍速/全屏保持（含续播未 READY 即失败、双失败、前后台切换）；
 - 顶部质量面板在竖屏/横屏的触控手感与不可用原因展示；
 - 实际 ExoPlayer 硬解 HEVC Main10 / MKV / MP4 与 HTTP Range 播放表现；
-- 非直连文件 HLS 播放：`HlsMediaSource` 拉 TS 分段的起播时延、并发拉段行为、拖动/续播 seek；
-- 120 秒 `DefaultLoadControl` 下的内存占用与弱网重缓冲；
+- 非直连文件 HLS 播放：2s 分段的 `HlsMediaSource` 起播时延、长 GOP 回退全转码的弱机耗时、并发拉段行为、拖动/续播 seek；
+- 120 秒 `DefaultLoadControl` + 2s/4s 门槛 + 30s 回看缓冲下的内存占用、弱网重缓冲、旧 4s 分段服务端兼容与后退手感；
 - 电脑端缺 ffmpeg / 文件被移动时 HLS 404/503 的 App 内错误提示与重试；
 - 横屏锁定 + 沉浸式系统栏进出、`onStop`/`onStart` 后按原位置恢复；
 - 真机手势（横拖 HUD、双击、自动隐藏 3s）与触控手感；
