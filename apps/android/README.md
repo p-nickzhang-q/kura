@@ -3,7 +3,8 @@
 面向局域网播放的 Kura 原生安卓客户端：**Kotlin + Jetpack Compose + Media3 ExoPlayer**，
 UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色设计，不是 WebView 套壳。
 只复用现有服务端接口（`/api/items`、`/api/facets`、`/api/item`、`/image`、`/video/:id`、`/hls/:id/...`、`/playback`）。
-不新增/修改网页代码；服务端 HLS 按需转码见 ADR 0016。
+不新增/修改网页代码；服务端 HLS 按需转码见 ADR 0016；应用内版本更新与第三方公益下载节点见
+[ADR 0017](../../docs/ADR/0017-安卓App应用内版本更新.md)。
 
 ## 构建环境
 
@@ -22,7 +23,7 @@ UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色
 ```bash
 cd apps/android
 
-./gradlew testDebugUnitTest   # JVM 单元测试（纯逻辑：URL 解析/筛选 query/格式化/进度阈值/scrub 目标/HLS 源选择）
+./gradlew testDebugUnitTest   # JVM 单元测试（URL 解析/筛选 query/格式化/进度阈值/scrub 目标/HLS 源选择/版本比较/更新检查解析与兜底/更新状态机）
 ./gradlew assembleDebug       # 产出 app/build/outputs/apk/debug/app-debug.apk（debug 签名, 仅开发自用）
 ./gradlew lintDebug           # Android Lint
 
@@ -66,6 +67,36 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 APK 信息：包名 `com.kura.remote`，应用名 `Kura`，`minSdk 26`，`compileSdk/targetSdk 35`，
 启动 Activity `com.kura.remote.MainActivity`，无 ActionBar、深色主题、edge-to-edge，
 Manifest 声明 `INTERNET` 与 `usesCleartextTraffic="true"`（局域网 HTTP）。
+
+## 设置页版本更新（App 内更新）
+
+设置页底部新增「版本更新」区（页面可滚动，不遮挡服务器地址/token 输入与连接按钮）：
+
+- 显示当前版本 `v<BuildConfig.VERSION_NAME>（versionCode <BuildConfig.VERSION_CODE>）`（随 `app/build.gradle.kts` 自动更新，
+  当前不改版本号）。点「检查更新」手动只读查询
+  `https://api.github.com/repos/p-nickzhang-q/kura/releases/latest`；直连失败/超时/限流时，
+  用固定白名单公益节点 `https://gh-proxy.com/` 转发同一个只读请求兜底。
+  请求不携带 token、设备标识、媒体库信息或局域网地址；只接受 HTTPS 白名单地址，不跟随重定向。
+- 版本比较：严格解析正式版 semver `vX.Y.Z`（数字逐段比较，忽略 `draft` / `prerelease` / 预发布或异常 tag）；
+  `versionCode` 仅在版本相等且 Release 提供（可选 `versionCode`/`version_code` 字段或 tag 的 `+<数字>`）时做 tie-break。
+- 发现新版本时展示当前/最新版本、发布日期与纯文本更新说明（剥离 HTML/脚本并截断到 1200 字符，
+  用 Compose `Text` 显示，不加载 HTML/远程脚本）。
+- **Android APK 资产命名约定**：Release 需上传 `Kura-<version>-android.apk`（通用）或
+  `Kura-<version>-android-<abi>.apk`（`arm64-v8a` / `armeabi-v7a` / `x86_64` / `x86` / `universal`），
+  且 asset URL 必须是 `https://github.com/p-nickzhang-q/kura/releases/download/<tag>/<同名文件>`。
+  App 按 `Build.SUPPORTED_ABIS` 选匹配架构，其次通用包；无匹配/无 APK/链接不合规时明确说明原因，
+  不提供下载按钮，改为「打开 Releases 页面」。
+- 下载源明确可选：**GitHub 官方直链 / 国内公益加速 `gh-proxy.com` / 备用 `ghfast.top`**。
+  镜像 URL 只由白名单节点前缀 + 已校验官方 APK asset URL 直接拼接；打开前再次校验 HTTPS 白名单
+  （拒绝 `javascript:`/`file:`/`http:`/未知域名/编码绕过/query token），用 `Intent.ACTION_VIEW`
+  交给系统浏览器/下载器，再由系统安装器更新。**不申请安装未知应用权限（`REQUEST_INSTALL_PACKAGES`），
+  不做应用内安装**。
+- UI 明确提示：第三方公益节点仅转发 GitHub 公开安装包，不接触媒体库、播放记录、设置与 token；
+  节点可能限速或失效，失败时改用 GitHub 官方直链或「打开 Releases 页面」。
+- 失败/无网络/限流/服务端 HTML 错误页均给简洁中文原因 + 「打开 Releases 页面」；
+  不清空任何已有服务器设置、播放记录或媒体配置。重复点击去重，离开设置页时取消在途请求并忽略迟到响应。
+- 更新检查只读公开数据；不新增运行时依赖；单测额外使用 `org.json:json`（仅测试，替代 Android JVM 单测里的空桩，
+  不进入 APK）。
 
 ## 首次启动 / 服务器设置
 
@@ -163,11 +194,14 @@ apps/android/
     │   ├── logic/Filters.kt                          # 筛选状态 / query 构建 / 类型可见性
     │   ├── logic/Format.kt                           # 时间/大小/编号/进度文案格式化
     │   ├── logic/PlaybackLogic.kt                    # 进度阈值/续播聚合/scrub 目标/拖动判定/HLS 源选择
+    │   ├── logic/UpdateLogic.kt                      # 版本比较/APK 资产选择/镜像 URL 白名单/纯文本更新说明
+    │   ├── data/UpdateChecker.kt                     # GitHub Releases 只读检查 + 公益节点兜底 + 可注入 HTTP 客户端
     │   ├── state/LibraryState.kt                     # 媒体库分页/筛选/facets/错误状态
     │   ├── state/DetailState.kt                      # 详情数据 + 乐观进度更新 + /playback
+    │   ├── state/UpdateState.kt                      # 更新检查 UI 状态机（单飞/取消恢复/防迟到污染）
     │   ├── player/PlayerController.kt                # ExoPlayer、手势、进度节流、全屏、生命周期
-    │   └── ui/                                       # Theme / Icons / Components / Settings / Library / FilterSheet / Detail / PlayerStage
-    └── test/java/com/kura/remote/logic/              # JVM 单元测试
+    │   └── ui/                                       # Theme / Icons / Components / Settings / UpdateSection / Library / FilterSheet / Detail / PlayerStage
+    └── test/java/com/kura/remote/                    # JVM 单元测试（logic/data/state）
 ```
 
 ## 限制 / 未做范围
@@ -179,6 +213,9 @@ apps/android/
     RMVB/AVI 等 ExoPlayer 不支持的格式会显示清晰错误并提示复制直链或外部打开。
 - **不做网页端 MSE/重封装（`/transcode?mode=copy`）**：App 用 HLS TS 分段（Media3 原生支持），
   不引入 MSE/`MediaSource` 那套客户端合流；服务端 `/transcode` 继续只服务浏览器（ADR 0013/0015）。
+- **无自动更新/应用内安装**：版本更新只在设置页手动触发检查；APK 由系统浏览器/下载器下载并由系统安装器安装，
+  不申请安装未知应用权限；不保证 GitHub API 匿名限流或第三方公益节点（gh-proxy.com / ghfast.top）可用性，
+  失败时可打开 GitHub Releases 页面兜底。
 - **无离线下载、无缓存下载**：每次播放都从电脑端流式读取（依赖电脑端 Kura 开着且同一局域网）；
   HLS 分片由电脑端内存 LRU 缓存（24 段 / 64MB）+ 后台预取（最多 2 路、领先 8 段，空闲 25s 自动停），App 侧不落盘。
 - **无编辑/删除/刮削/收藏切换/进度清理**：只读列表、详情与播放，进度仅通过 `/playback` 写。
@@ -197,4 +234,7 @@ apps/android/
 - 横屏锁定 + 沉浸式系统栏进出、`onStop`/`onStart` 后按原位置恢复；
 - 真机手势（横拖 HUD、双击、自动隐藏 3s）与触控手感；
 - `POST /playback` 对真实电脑端 Kura 的进度落库与回列表卡片刷新；
-- 首次设置页对真实服务端各错误分支（404/非 Kura/断网）的提示文案。
+- 首次设置页对真实服务端各错误分支（404/非 Kura/断网）的提示文案；
+- 版本更新：真实 GitHub Releases API 响应、国内公益节点（gh-proxy.com / ghfast.top）连通性与限速表现、
+  真实 Release 上传符合命名约定的 APK 资产后的选择结果、系统浏览器/下载器 + 系统安装器覆盖安装流程、
+  设置页更新区在真机横竖屏/大字体下的显示与触控（本次未联网、未实机验证）。

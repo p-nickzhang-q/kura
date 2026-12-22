@@ -96,6 +96,8 @@ android {
 
     buildFeatures {
         compose = true
+        // 版本更新检查显示当前版本 (BuildConfig.VERSION_NAME / VERSION_CODE), 随 build.gradle.kts 自动更新。
+        buildConfig = true
     }
 
     packaging {
@@ -133,4 +135,6 @@ dependencies {
     implementation("io.coil-kt:coil-compose:2.7.0")
 
     testImplementation("junit:junit:4.13.2")
+    // JVM 单测里 org.json 只是 Android 空桩; 测试用同一 API 的纯 JVM 实现 (不进入 APK)。
+    testImplementation("org.json:json:20240303")
 }

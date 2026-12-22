@@ -1,5 +1,8 @@
 package com.kura.remote.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,6 +26,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,6 +35,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.net.toUri
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -39,10 +45,14 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kura.remote.AppState
+import com.kura.remote.BuildConfig
 import com.kura.remote.data.KuraApi
 import com.kura.remote.logic.ConfigParseResult
+import com.kura.remote.logic.CurrentVersion
 import com.kura.remote.logic.ServerConfigParser
+import com.kura.remote.logic.UpdateUrls
 import com.kura.remote.logic.hostOf
+import com.kura.remote.state.UpdateState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -62,10 +72,51 @@ fun SettingsScreen(app: AppState, onDone: () -> Unit) {
     var showToken by remember { mutableStateOf(false) }
     var connecting by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var openUpdateError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val updateState = remember {
+        UpdateState(
+            service = com.kura.remote.data.UpdateChecker(),
+            current = CurrentVersion(
+                versionName = BuildConfig.VERSION_NAME,
+                versionCode = BuildConfig.VERSION_CODE,
+                abis = Build.SUPPORTED_ABIS.toList(),
+            ),
+            scope = scope,
+        )
+    }
+
+    // 离开设置页 / Activity 销毁时取消更新检查, 不留下悬挂请求。
+    DisposableEffect(updateState) {
+        onDispose { updateState.dispose() }
+    }
+
+    fun openExternalUpdateUrl(url: String) {
+        if (url.isEmpty() || !UpdateUrls.isAllowedExternalUrl(url)) {
+            openUpdateError = "链接未通过安全校验，已取消打开；请前往 GitHub Releases 页面手动下载。"
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, url.toUri()).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+            }
+            context.startActivity(intent)
+            openUpdateError = null
+        } catch (_: ActivityNotFoundException) {
+            openUpdateError = "未找到可用的浏览器，请前往 GitHub Releases 页面手动下载。"
+        } catch (_: Exception) {
+            openUpdateError = "无法打开浏览器，请前往 GitHub Releases 页面手动下载。"
+        }
+    }
+
+    fun leaveSettings() {
+        updateState.dispose()
+        onDone()
+    }
 
     BackHandler(enabled = initial != null) {
-        if (!connecting) onDone()
+        if (!connecting) leaveSettings()
     }
 
     Column(
@@ -86,7 +137,7 @@ fun SettingsScreen(app: AppState, onDone: () -> Unit) {
             ) {
                 KuraIconButton(
                     icon = KuraIconKind.Back,
-                    onClick = { if (!connecting) onDone() },
+                    onClick = { if (!connecting) leaveSettings() },
                     label = "返回",
                 )
                 Spacer(Modifier.width(12.dp))
@@ -302,6 +353,17 @@ fun SettingsScreen(app: AppState, onDone: () -> Unit) {
             fontSize = 12.sp,
             lineHeight = 18.sp,
             fontFamily = KuraColors.Sans,
+        )
+        Spacer(Modifier.height(24.dp))
+        Box(Modifier.fillMaxWidth().height(1.dp).background(KuraColors.Line))
+        Spacer(Modifier.height(20.dp))
+        UpdateSection(
+            controller = updateState,
+            currentVersionName = BuildConfig.VERSION_NAME,
+            currentVersionCode = BuildConfig.VERSION_CODE,
+            onOpenUrl = { url -> openExternalUpdateUrl(url) },
+            openError = openUpdateError,
+            onClearOpenError = { openUpdateError = null },
         )
         Spacer(Modifier.height(32.dp))
     }
