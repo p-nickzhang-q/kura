@@ -54,7 +54,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, message: string):
   }
 }
 
-describe("startLanServer 端口回退 (ADR 0021)", () => {
+describe("startLanServer 端口回退 (ADR 0022)", () => {
   test("默认 48620–48639 全部 EADDRINUSE/EACCES 后走系统分配端口: 200 页面/API 且 URL 用真实端口", async () => {
     const token = generateLanToken();
     const failed: number[] = [];
@@ -209,7 +209,7 @@ describe("startLanServer 端口回退 (ADR 0021)", () => {
   });
 });
 
-describe("LanServiceController 端口持久化与并发清理 (ADR 0021)", () => {
+describe("LanServiceController 端口持久化与并发清理 (ADR 0022)", () => {
   let root: string;
   let rt: Runtime;
 

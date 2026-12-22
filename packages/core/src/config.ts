@@ -79,7 +79,7 @@ export interface Settings {
    */
   lanToken: string;
   /**
-   * 上一次成功监听的实际端口 (ADR 0021)。合法区间 1024–65535; null = 还没记住。
+   * 上一次成功监听的实际端口 (ADR 0022)。合法区间 1024–65535; null = 还没记住。
    * 下次启动优先尝试它, 避免安卓已保存的 baseURL 在重启后漂移。
    */
   lanPort: number | null;

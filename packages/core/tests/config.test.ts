@@ -271,7 +271,7 @@ describe("脱敏值不许写回配置", () => {
   });
 });
 
-describe("手机播放记住的实际端口 (lanPort, ADR 0021)", () => {
+describe("手机播放记住的实际端口 (lanPort, ADR 0022)", () => {
   test("旧配置没有该字段时默认为 null, 读写不破坏其他字段和脱敏", () => {
     expect(EMPTY_SETTINGS.lanPort).toBeNull();
     expect(loadSettings(paths).lanPort).toBeNull();

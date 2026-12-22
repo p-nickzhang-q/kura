@@ -171,7 +171,7 @@ let settings: Settings = {
   lanPort: null,
 };
 
-/** 手机局域网播放: 只在主进程里跑的只读 HTTP 服务 (ADR 0012 / ADR 0021)。 */
+/** 手机局域网播放: 只在主进程里跑的只读 HTTP 服务 (ADR 0012 / ADR 0022)。 */
 let lanService: LanServiceController | null = null;
 
 /**

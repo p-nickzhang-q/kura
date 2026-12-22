@@ -2714,7 +2714,7 @@ function planFixedPorts(options: StartLanServerOptions): FixedPortPlan {
 /**
  * 启动内嵌服务。
  *
- * 端口选择: 优先已保存端口 (ADR 0021) → 默认 48620–48639 (兼容旧行为) →
+ * 端口选择: 优先已保存端口 (ADR 0022) → 默认 48620–48639 (兼容旧行为) →
  * 固定范围全部 EADDRINUSE/EACCES 时让操作系统分配可用端口。绑定始终只监听 host
  * (默认 0.0.0.0), token 鉴权/白名单/路由不变; 返回和 URL 都使用实际端口。
  */

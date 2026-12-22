@@ -5,7 +5,7 @@ import type { Paths } from "./paths";
 import type { Runtime } from "./runtime";
 
 /**
- * 手机局域网播放服务的生命周期管理器 (ADR 0021)。
+ * 手机局域网播放服务的生命周期管理器 (ADR 0022)。
  *
  * 所有 start/stop 串行排队:
  * - 启动未完成时再点开启不会建出第二个 server;

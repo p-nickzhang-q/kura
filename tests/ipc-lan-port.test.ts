@@ -10,7 +10,7 @@ const app = readFileSync(join(root, "apps/desktop/src/App.vue"), "utf8");
 const config = readFileSync(join(root, "packages/core/src/config.ts"), "utf8");
 const lanService = readFileSync(join(root, "packages/core/src/lan-service.ts"), "utf8");
 
-describe("桌面手机播放: 端口回退/记住实际端口/生命周期接线 (ADR 0021)", () => {
+describe("桌面手机播放: 端口回退/记住实际端口/生命周期接线 (ADR 0022)", () => {
   test("配置与 IPC 类型声明了可选 lanPort", () => {
     expect(config).toContain("lanPort: number | null;");
     expect(config).toContain("lanPort: normalizeLanPort(raw.lanPort)");
