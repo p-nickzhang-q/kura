@@ -93,13 +93,26 @@ import {
   type MediaProbeInfo,
 } from "../src/lan";
 import {
+  DEFAULT_HARDWARE_PROBE_TIMEOUT_MS,
   HARDWARE_ENCODERS,
+  HARDWARE_PROBE_DURATION_SEC,
+  HARDWARE_PROBE_HEIGHT,
+  HARDWARE_PROBE_MAX_SPEED_RATIO,
+  HARDWARE_PROBE_SOURCE,
+  HARDWARE_PROBE_WIDTH,
   buildHardwareProbeArgs,
+  buildSoftwareBaselineProbeArgs,
   cachedHardwareEncoder,
+  classifyHardwareProbeOutcome,
+  computeHardwareCandidateTimeoutMs,
   hardwareVideoEncodeArgs,
+  isHardwareProbeQualified,
   isHardwareProbeSettled,
+  isValidHardwareProbeOutput,
   markHardwareEncoderFailed,
   resetHardwareEncoderProbe,
+  runHardwareProbePlan,
+  selectQualifiedHardwareEncoder,
   startHardwareEncoderProbe,
 } from "../src/hardware-encode";
 import {
@@ -3164,7 +3177,7 @@ describe("阶段 3: HLS 续播起点提示与网页 copy 冷启动 (真实 LAN �
 
 async function makeFakeHardwareFfmpeg(
   root: string,
-  mode: "success" | "probe-fail" | "false-positive" | "partial-fail",
+  mode: "success" | "probe-fail" | "qsv-slow" | "false-positive" | "partial-fail",
   partialBytes = 4096,
 ): Promise<{ wrapperPath: string; logPath: string }> {
   const binDir = join(root, "fakebin");
@@ -3178,11 +3191,33 @@ async function makeFakeHardwareFfmpeg(
     'const fs = require("node:fs");',
     "const args = process.argv.slice(2);",
     "const hw = args.find((a) => a === 'h264_nvenc' || a === 'h264_qsv' || a === 'h264_amf') || null;",
-    "const probe = args.includes('testsrc2=size=256x144:rate=24:duration=0.25');",
+    "const probe = args.some((a) => a.includes('testsrc2=size=1920x1080:rate=24:duration=2'));",
     "const logPath = process.env.KURA_HW_LOG || '';",
     "if (logPath) fs.appendFileSync(logPath, JSON.stringify({ args, hw, probe }) + '\\n');",
     "const mode = process.env.KURA_FAKE_HW_MODE || 'success';",
-    "if (probe) process.exit(mode === 'probe-fail' ? 1 : 0);",
+    "if (probe) {",
+    "  // 模拟同机软件基线与硬编候选的代表性探测耗时与输出; 120ms 基线 / 0ms NVENC / 20ms QSV",
+    "  let delay = 0;",
+    "  let ok = true;",
+    "  if (mode === 'probe-fail') {",
+    "    if (hw === null) delay = 120; else ok = false;",
+    "  } else if (mode === 'qsv-slow') {",
+    "    if (hw === null) delay = 120;",
+    "    else if (hw === 'h264_qsv') delay = 1300;",
+    "    else ok = false;",
+    "  } else {",
+    "    if (hw === null) delay = 120;",
+    "    else if (hw === 'h264_nvenc') delay = 0;",
+    "    else if (hw === 'h264_qsv') delay = 20;",
+    "    else ok = false;",
+    "  }",
+    "  if (!ok) process.exit(1);",
+    "  if (delay > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);",
+    "  const ts = Buffer.alloc(376, 0xff);",
+    "  ts[0] = 0x47; ts[188] = 0x47;",
+    "  process.stdout.write(ts);",
+    "  process.exit(0);",
+    "}",
     "const real = process.env.KURA_REAL_FFMPEG || '/usr/bin/ffmpeg';",
     "function toSoftware(input) {",
     "  const out = [...input];",
@@ -3196,7 +3231,7 @@ async function makeFakeHardwareFfmpeg(
     "  c.on('error', () => process.exit(1));",
     "  c.on('exit', (code) => process.exit(code == null ? 1 : code));",
     "}",
-    "if (!hw) { delegate(false); } else if (mode === 'false-positive') {",
+    "if (!hw) { delegate(false); } else if (mode === 'false-positive' || mode === 'qsv-slow') {",
     "  process.stderr.write('fake hardware init failed\\n');",
     "  process.exit(1);",
     "} else if (mode === 'partial-fail') {",
@@ -3268,18 +3303,39 @@ describe("阶段 4: 播放诊断纯函数与配置 (可选硬件转码)", () => 
     }
   });
 
-  test("硬件编码参数只替换视频编码器, 保留 profile/level/pix_fmt/GOP/音频/容器; 探测用短合成帧", () => {
+  test("硬件编码参数只替换视频编码器, 保留 profile/level/pix_fmt/GOP/音频/容器; 探测用代表性 1080p 负载", () => {
+    expect(HARDWARE_PROBE_WIDTH).toBe(1920);
+    expect(HARDWARE_PROBE_HEIGHT).toBe(1080);
+    expect(HARDWARE_PROBE_DURATION_SEC).toBeGreaterThanOrEqual(1);
+    expect(HARDWARE_PROBE_DURATION_SEC).toBeLessThanOrEqual(2);
+    expect(HARDWARE_PROBE_MAX_SPEED_RATIO).toBe(0.8);
+    expect(DEFAULT_HARDWARE_PROBE_TIMEOUT_MS).toBeGreaterThanOrEqual(2000);
+    expect(DEFAULT_HARDWARE_PROBE_TIMEOUT_MS).toBeLessThanOrEqual(5000);
+    const softwareProbe = buildSoftwareBaselineProbeArgs().join(" ");
+    expect(softwareProbe).toContain(HARDWARE_PROBE_SOURCE);
+    expect(softwareProbe).toContain("-c:v libx264 -preset veryfast -crf 23");
+    expect(softwareProbe).toContain("-pix_fmt yuv420p -profile:v high -level:v 4.2");
+    expect(softwareProbe).toContain("-g 48 -keyint_min 48 -sc_threshold 0");
+    expect(softwareProbe).toContain("-force_key_frames expr:gte(t,n_forced*2.000000)");
+    expect(softwareProbe).toContain("-c:a aac -b:a 128k -ac 2");
+    expect(softwareProbe).toContain("-f mpegts pipe:1");
+    expect(softwareProbe).not.toContain("h264_nvenc");
+    expect(softwareProbe).not.toContain("h264_qsv");
+    expect(softwareProbe).not.toContain("h264_amf");
+    expect(softwareProbe).not.toContain("-encoders");
     for (const encoder of HARDWARE_ENCODERS) {
       const args = hardwareVideoEncodeArgs(encoder);
       expect(args[0]).toBe("-c:v");
       expect(args[1]).toBe(encoder.codec);
       const probeArgs = buildHardwareProbeArgs(encoder).join(" ");
-      expect(probeArgs).toContain("testsrc2=size=256x144:rate=24:duration=0.25");
-      expect(probeArgs).toContain("-frames:v 4");
+      expect(probeArgs).toContain(HARDWARE_PROBE_SOURCE);
       expect(probeArgs).toContain(`-c:v ${encoder.codec}`);
       expect(probeArgs).toContain("-pix_fmt yuv420p -profile:v high -level:v 4.2");
       expect(probeArgs).toContain("-g 48 -keyint_min 48 -sc_threshold 0");
-      expect(probeArgs).toContain("-f null -");
+      expect(probeArgs).toContain("-force_key_frames expr:gte(t,n_forced*2.000000)");
+      expect(probeArgs).toContain("-c:a aac -b:a 128k -ac 2");
+      expect(probeArgs).toContain("-f mpegts pipe:1");
+      expect(probeArgs).not.toContain("-f null -");
       expect(probeArgs).not.toContain("-encoders");
     }
     const nvenc = buildTranscodeArgs({
@@ -3362,52 +3418,335 @@ describe("阶段 4: 播放诊断纯函数与配置 (可选硬件转码)", () => 
     expect(parseLanSessionId(null)).toBeNull();
   });
 
-  test("探测校验真实合成帧编码, 并发去重并缓存; 运行期失败标记后本进程不再探测", async () => {
+  test("探测结果分类与超时/输出校验 (纯函数)", () => {
+    const validHead = Buffer.alloc(376, 0);
+    validHead[0] = 0x47;
+    validHead[188] = 0x47;
+    expect(isValidHardwareProbeOutput(376, validHead)).toBe(true);
+    expect(isValidHardwareProbeOutput(187, validHead)).toBe(false);
+    expect(isValidHardwareProbeOutput(376, Buffer.alloc(376, 0))).toBe(false);
+    const badSecond = Buffer.from(validHead);
+    badSecond[188] = 0;
+    expect(isValidHardwareProbeOutput(376, badSecond)).toBe(false);
+    expect(isValidHardwareProbeOutput(0, Buffer.alloc(0))).toBe(false);
+
+    expect(
+      classifyHardwareProbeOutcome({
+        exitCode: 0,
+        outputBytes: 376,
+        outputHead: validHead,
+        elapsedMs: 100,
+        timeoutMs: 1000,
+      }),
+    ).toBe("ok");
+    expect(
+      classifyHardwareProbeOutcome({
+        exitCode: 0,
+        outputBytes: 376,
+        outputHead: validHead,
+        elapsedMs: 100,
+        timeoutMs: 1000,
+        timedOut: true,
+      }),
+    ).toBe("timeout");
+    expect(
+      classifyHardwareProbeOutcome({
+        exitCode: 0,
+        outputBytes: 376,
+        outputHead: validHead,
+        elapsedMs: 1001,
+        timeoutMs: 1000,
+      }),
+    ).toBe("timeout");
+    expect(
+      classifyHardwareProbeOutcome({
+        exitCode: 1,
+        outputBytes: 376,
+        outputHead: validHead,
+        elapsedMs: 100,
+        timeoutMs: 1000,
+      }),
+    ).toBe("failed");
+    expect(
+      classifyHardwareProbeOutcome({
+        spawnError: true,
+        exitCode: null,
+        outputBytes: 0,
+        outputHead: Buffer.alloc(0),
+        elapsedMs: 10,
+        timeoutMs: 1000,
+      }),
+    ).toBe("failed");
+    expect(
+      classifyHardwareProbeOutcome({
+        exitCode: 0,
+        outputBytes: 0,
+        outputHead: Buffer.alloc(0),
+        elapsedMs: 100,
+        timeoutMs: 1000,
+      }),
+    ).toBe("invalid-output");
+    expect(
+      classifyHardwareProbeOutcome({
+        exitCode: 0,
+        outputBytes: 376,
+        outputHead: badSecond,
+        elapsedMs: 100,
+        timeoutMs: 1000,
+      }),
+    ).toBe("invalid-output");
+    expect(
+      classifyHardwareProbeOutcome({
+        exitCode: 0,
+        signal: "SIGKILL",
+        outputBytes: 376,
+        outputHead: validHead,
+        elapsedMs: 100,
+        timeoutMs: 1000,
+      }),
+    ).toBe("failed");
+    // 候选超时随同机软件基线放松但有界: 软件 0.4s -> 1s; 慢机 1.8s -> 3s; 总超时更小时不越界
+    expect(computeHardwareCandidateTimeoutMs(400, 3000)).toBe(1000);
+    expect(computeHardwareCandidateTimeoutMs(1800, 3000)).toBe(3000);
+    expect(computeHardwareCandidateTimeoutMs(250, 500)).toBe(500);
+  });
+
+  test("探测速度判定: 必须成功且 <= 0.8×同机软件基线, 多个合格时选最快", () => {
+    const baseline = { outcome: "ok" as const, durationMs: 400 };
+    const nvenc = HARDWARE_ENCODERS[0]!;
+    const qsv = HARDWARE_ENCODERS[1]!;
+    const amf = HARDWARE_ENCODERS[2]!;
+    expect(isHardwareProbeQualified(baseline, { encoder: nvenc, outcome: "ok", durationMs: 320 })).toBe(true);
+    expect(isHardwareProbeQualified(baseline, { encoder: nvenc, outcome: "ok", durationMs: 321 })).toBe(false);
+    expect(isHardwareProbeQualified(baseline, { encoder: nvenc, outcome: "timeout", durationMs: 100 })).toBe(false);
+    expect(isHardwareProbeQualified(baseline, { encoder: nvenc, outcome: "failed", durationMs: 100 })).toBe(false);
+    expect(isHardwareProbeQualified(baseline, { encoder: nvenc, outcome: "invalid-output", durationMs: 100 })).toBe(false);
+    expect(isHardwareProbeQualified(baseline, { encoder: nvenc, outcome: "ok", durationMs: 0 })).toBe(false);
+    expect(isHardwareProbeQualified(null, { encoder: nvenc, outcome: "ok", durationMs: 100 })).toBe(false);
+    expect(isHardwareProbeQualified({ outcome: "failed", durationMs: 400 }, {
+      encoder: nvenc,
+      outcome: "ok",
+      durationMs: 100,
+    })).toBe(false);
+    expect(
+      isHardwareProbeQualified(baseline, { encoder: nvenc, outcome: "ok", durationMs: 200 }, { maxSpeedRatio: 0.5 }),
+    ).toBe(true);
+    expect(
+      selectQualifiedHardwareEncoder(baseline, [
+        { encoder: nvenc, outcome: "failed", durationMs: 50 },
+        { encoder: qsv, outcome: "ok", durationMs: 500 },
+        { encoder: amf, outcome: "ok", durationMs: 250 },
+      ])?.id,
+    ).toBe("amf");
+    // 同为最快时按固定优先级 (NVENC -> QSV -> AMF) 稳定选择
+    expect(
+      selectQualifiedHardwareEncoder(baseline, [
+        { encoder: nvenc, outcome: "ok", durationMs: 200 },
+        { encoder: qsv, outcome: "ok", durationMs: 200 },
+      ])?.id,
+    ).toBe("nvenc");
+    expect(
+      selectQualifiedHardwareEncoder(baseline, [
+        { encoder: nvenc, outcome: "timeout", durationMs: 400 },
+        { encoder: qsv, outcome: "ok", durationMs: 500 },
+        { encoder: amf, outcome: "invalid-output", durationMs: 10 },
+      ]),
+    ).toBeNull();
+  });
+
+  test("探测计划 (可注入 run/clock): Windows QSV 2.2s 慢于软件 0.4s 被超时/拒绝并回退 libx264; 快则选最快合格硬件", async () => {
+    let now = 0;
+    const clock = () => now;
+    const seen: { target: string; args: string[]; timeoutMs: number }[] = [];
+    const makeRun = (table: Record<string, number | "failed" | "timeout" | "invalid-output">) => {
+      return async (request: { target: "software" | HardwareEncoder; args: string[]; timeoutMs: number }) => {
+        const target = request.target === "software" ? "software" : request.target.codec;
+        seen.push({ target, args: request.args, timeoutMs: request.timeoutMs });
+        const spec = table[target] ?? "failed";
+        if (typeof spec === "number") {
+          if (spec > request.timeoutMs) {
+            now += request.timeoutMs;
+            return "timeout" as const;
+          }
+          now += spec;
+          return "ok" as const;
+        }
+        now += Math.min(10, request.timeoutMs);
+        return spec;
+      };
+    };
+
+    // Windows 实测复现: 软件基线 400ms, QSV 2200ms; 候选超时推导为 1000ms -> QSV 超时被拒
+    let plan = await runHardwareProbePlan({
+      run: makeRun({ software: 400, "h264_nvenc": "failed", "h264_qsv": 2200, "h264_amf": "failed" }),
+      clock,
+    });
+    expect(plan.baseline).toMatchObject({ outcome: "ok", durationMs: 400 });
+    expect(plan.selected).toBeNull();
+    expect(seen.map((entry) => entry.target)).toEqual(["software", "h264_nvenc", "h264_qsv", "h264_amf"]);
+    expect(seen[0]!.timeoutMs).toBe(DEFAULT_HARDWARE_PROBE_TIMEOUT_MS);
+    expect(seen[0]!.args.join(" ")).toContain("testsrc2=size=1920x1080:rate=24:duration=2");
+    expect(seen[0]!.args.join(" ")).toContain("-c:v libx264 -preset veryfast -crf 23");
+    expect(seen[0]!.args.join(" ")).toContain("-force_key_frames expr:gte(t,n_forced*2.000000)");
+    expect(seen.slice(1).every((entry) => entry.timeoutMs === 1000)).toBe(true);
+    expect(seen[2]!.args.join(" ")).toContain("-c:v h264_qsv");
+    expect(plan.candidates.find((c) => c.encoder.id === "qsv")).toMatchObject({
+      outcome: "timeout",
+      durationMs: 1000,
+    });
+
+    // 未超时但只比软件慢一点 (500ms > 0.8×400ms) 同样被速度阈值拒绝
+    seen.length = 0;
+    plan = await runHardwareProbePlan({
+      run: makeRun({ software: 400, "h264_nvenc": 450, "h264_qsv": 500, "h264_amf": 300 }),
+      clock,
+    });
+    expect(plan.selected?.id).toBe("amf");
+
+    // 候选都合格时选最快 (不是按优先级第一个成功)
+    seen.length = 0;
+    plan = await runHardwareProbePlan({
+      run: makeRun({ software: 400, "h264_nvenc": 260, "h264_qsv": 200, "h264_amf": 300 }),
+      clock,
+    });
+    expect(plan.selected?.id).toBe("qsv");
+
+    // 失败/输出异常全部回退
+    seen.length = 0;
+    plan = await runHardwareProbePlan({
+      run: makeRun({ software: 400, "h264_nvenc": "failed", "h264_qsv": "invalid-output", "h264_amf": "timeout" }),
+      clock,
+    });
+    expect(plan.selected).toBeNull();
+
+    // 软件基线自己失败/超时: 不再测候选, 直接软件
+    seen.length = 0;
+    plan = await runHardwareProbePlan({
+      run: makeRun({ software: "timeout", "h264_nvenc": 10 }),
+      clock,
+    });
+    expect(plan.selected).toBeNull();
+    expect(plan.candidates).toEqual([]);
+    expect(seen.map((entry) => entry.target)).toEqual(["software"]);
+  });
+
+  test("探测子进程生命周期: 并发去重/缓存/负缓存/输出异常回退/超时杀进程", async () => {
     const { EventEmitter } = await import("node:events");
+    const validHead = Buffer.alloc(376, 0);
+    validHead[0] = 0x47;
+    validHead[188] = 0x47;
     resetHardwareEncoderProbe();
-    const calls: string[][] = [];
-    let succeedOn = "h264_qsv";
-    const spawnImpl = ((_cmd: string, args: string[]) => {
-      calls.push(args);
+    let now = 0;
+    const calls: string[] = [];
+    const makeChild = (codec: string) => {
       const child = new EventEmitter() as any;
+      const stdout = new EventEmitter();
+      child.stdout = stdout;
+      child.stderr = new EventEmitter();
       child.kill = () => {};
-      const codec = args[args.indexOf("-c:v") + 1];
-      setImmediate(() => child.emit("close", codec === succeedOn ? 0 : 1));
+      return { child, stdout, codec };
+    };
+    const spawnImpl = ((_cmd: string, args: string[]) => {
+      const codec = args[args.indexOf("-c:v") + 1] ?? "unknown";
+      const target = codec === "libx264" ? "software" : codec;
+      calls.push(target);
+      const { child, stdout } = makeChild(codec);
+      const duration = target === "software" ? 400 : target === "h264_nvenc" ? 260 : target === "h264_qsv" ? 200 : 900;
+      setImmediate(() => {
+        stdout.emit("data", validHead);
+        now += duration;
+        child.emit("close", 0, null);
+      });
       return child;
     }) as unknown as typeof spawn;
     try {
       const [a, b] = await Promise.all([
-        startHardwareEncoderProbe("fake-ffmpeg-hw-test", { spawnImpl, timeoutMs: 500 }),
-        startHardwareEncoderProbe("fake-ffmpeg-hw-test", { spawnImpl, timeoutMs: 500 }),
+        startHardwareEncoderProbe("fake-ffmpeg-hw-test", { spawnImpl, clock: () => now, timeoutMs: 3000 }),
+        startHardwareEncoderProbe("fake-ffmpeg-hw-test", { spawnImpl, clock: () => now, timeoutMs: 3000 }),
       ]);
       expect(a).toBe(b);
-      // 先试 nvenc 失败再试 qsv 成功; 并发两次只实际探测 2 个编码器
-      expect(calls.length).toBe(2);
-      expect(calls[0]).toContain("h264_nvenc");
-      expect(calls[1]).toContain("h264_qsv");
-      expect(a?.codec).toBe("h264_qsv");
+      expect(calls).toEqual(["software", "h264_nvenc", "h264_qsv", "h264_amf"]);
+      expect(a?.id).toBe("qsv");
       expect(isHardwareProbeSettled("fake-ffmpeg-hw-test")).toBe(true);
       expect(cachedHardwareEncoder("fake-ffmpeg-hw-test")?.id).toBe("qsv");
       // 已缓存后不再 spawn
-      await startHardwareEncoderProbe("fake-ffmpeg-hw-test", { spawnImpl, timeoutMs: 500 });
-      expect(calls.length).toBe(2);
+      await startHardwareEncoderProbe("fake-ffmpeg-hw-test", { spawnImpl, clock: () => now, timeoutMs: 3000 });
+      expect(calls.length).toBe(4);
       // 运行期失败标记: 立刻回退软件且不再探测
       markHardwareEncoderFailed("fake-ffmpeg-hw-test");
       expect(cachedHardwareEncoder("fake-ffmpeg-hw-test")).toBeNull();
-      await startHardwareEncoderProbe("fake-ffmpeg-hw-test", { spawnImpl, timeoutMs: 500 });
-      expect(calls.length).toBe(2);
+      expect(await startHardwareEncoderProbe("fake-ffmpeg-hw-test", { spawnImpl, clock: () => now, timeoutMs: 3000 })).toBeNull();
+      expect(calls.length).toBe(4);
     } finally {
       resetHardwareEncoderProbe();
     }
-    // 探测超时必须有界并杀子进程
+
+    // 输出异常 (退出码 0 但没有合法 MPEG-TS 输出) 必须被弃用, 继续选后面的合格候选
+    resetHardwareEncoderProbe();
+    now = 0;
+    const badOutputCalls: string[] = [];
+    const badOutputSpawn = ((_cmd: string, args: string[]) => {
+      const codec = args[args.indexOf("-c:v") + 1] ?? "unknown";
+      const target = codec === "libx264" ? "software" : codec;
+      badOutputCalls.push(target);
+      const { child, stdout } = makeChild(codec);
+      setImmediate(() => {
+        if (target === "software") {
+          stdout.emit("data", validHead);
+          now += 400;
+          child.emit("close", 0, null);
+        } else if (target === "h264_nvenc") {
+          // 假成功: 退出 0 但一个字节都没产出
+          now += 10;
+          child.emit("close", 0, null);
+        } else if (target === "h264_qsv") {
+          stdout.emit("data", validHead);
+          now += 200;
+          child.emit("close", 0, null);
+        } else {
+          now += 10;
+          child.emit("close", 1, null);
+        }
+      });
+      return child;
+    }) as unknown as typeof spawn;
+    try {
+      const selected = await startHardwareEncoderProbe("fake-ffmpeg-bad-output", {
+        spawnImpl: badOutputSpawn,
+        clock: () => now,
+        timeoutMs: 3000,
+      });
+      expect(selected?.id).toBe("qsv");
+      expect(badOutputCalls).toEqual(["software", "h264_nvenc", "h264_qsv", "h264_amf"]);
+    } finally {
+      resetHardwareEncoderProbe();
+    }
+
+    // 探测超时必须有界并杀子进程 (基线成功, 3 个硬件候选都挂起)
+    resetHardwareEncoderProbe();
+    now = 0;
     let killed = 0;
-    const hungSpawn = ((_cmd: string, _args: string[]) => {
-      const child = new EventEmitter() as any;
-      child.kill = () => { killed += 1; };
+    const hungSpawn = ((_cmd: string, args: string[]) => {
+      const codec = args[args.indexOf("-c:v") + 1] ?? "unknown";
+      const { child, stdout } = makeChild(codec);
+      child.kill = () => {
+        killed += 1;
+      };
+      if (codec === "libx264") {
+        setImmediate(() => {
+          stdout.emit("data", validHead);
+          now += 50;
+          child.emit("close", 0, null);
+        });
+      }
       return child;
     }) as unknown as typeof spawn;
     const started = Date.now();
-    const none = await startHardwareEncoderProbe("fake-ffmpeg-hung", { spawnImpl: hungSpawn, timeoutMs: 60 });
+    const none = await startHardwareEncoderProbe("fake-ffmpeg-hung", {
+      spawnImpl: hungSpawn,
+      clock: () => now,
+      timeoutMs: 100,
+    });
     expect(none).toBeNull();
     expect(Date.now() - started).toBeLessThan(1000);
     expect(killed).toBe(3);
@@ -3658,7 +3997,7 @@ describe("阶段 4: 可选硬件转码真实 LAN 路由 (合成素材 + 受控�
     const { rt, info, base, auth, fileId } = setup;
     try {
       rt.settings = { ...rt.settings, lanHardwareTranscode: true };
-      // 探测只看短合成帧返回 0 (假阳性), 真正转码请求 h264_nvenc 失败
+      // 假 ffmpeg 让探测看似可用 (假阳性), 真正转码请求 h264_nvenc 失败
       const probed = await startHardwareEncoderProbe(wrapperPath);
       expect(probed?.id).toBe("nvenc");
       await clearHwLog(logPath);
@@ -3823,6 +4162,90 @@ describe("阶段 4: 可选硬件转码真实 LAN 路由 (合成素材 + 受控�
     } finally {
       await info.close();
       expect(hlsSchedulerSnapshot().active).toBe(0);
+      rt.close();
+    }
+  }, 45_000);
+
+  test("关闭硬件转码配置直接软件, 不触发任何硬件探测 (网页转码与 HLS 全转码)", async () => {
+    if (!hasTools) return;
+    const { wrapperPath, logPath } = await makeFakeHardwareFfmpeg(root!, "success");
+    const setup = await setupOne(root!, "HW-OFF", [
+      "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=4",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", "-profile:v", "high444", "-g", "48",
+      "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId } = setup;
+    try {
+      rt.settings = { ...rt.settings, lanHardwareTranscode: false };
+      await clearHwLog(logPath);
+      const web = await fetch(`${base}/transcode/${fileId}?start=0&session=offweb&${auth}`);
+      expect(web.status).toBe(200);
+      expect((await web.arrayBuffer()).byteLength).toBeGreaterThan(1024);
+      const pl = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}&session=offhls`);
+      expect(pl.status).toBe(200);
+      await pl.text();
+      const seg = await fetchSegment(base, fileId, auth, 0);
+      expect(seg.status).toBe(200);
+      expect(seg.body[0]).toBe(0x47);
+      const log = await readHwLog(logPath);
+      expect(log.length).toBeGreaterThan(0);
+      expect(log.some((entry) => entry.probe)).toBe(false);
+      expect(log.filter((entry) => entry.hw !== null)).toEqual([]);
+      expect(cachedHardwareEncoder(wrapperPath)).toBeNull();
+      expect(isHardwareProbeSettled(wrapperPath)).toBe(false);
+    } finally {
+      await info.close();
+      expect(hlsSchedulerSnapshot().active).toBe(0);
+      resetLanTranscodeCache();
+      rt.close();
+    }
+  }, 45_000);
+
+  test("QSV 比同机软件慢 (Windows 2.2s vs 0.4s 等价模拟): 探测超时/拒绝并缓存软件, 转码只用 libx264", async () => {
+    if (!hasTools) return;
+    const { wrapperPath, logPath } = await makeFakeHardwareFfmpeg(root!, "qsv-slow");
+    const setup = await setupOne(root!, "HW-QSV-SLOW", [
+      "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=6",
+      "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=6",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", "-profile:v", "high444", "-g", "48",
+      "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+    ]);
+    if (!setup) return;
+    const { rt, info, base, auth, fileId } = setup;
+    try {
+      rt.settings = { ...rt.settings, lanHardwareTranscode: true };
+      const started = Date.now();
+      const probed = await startHardwareEncoderProbe(wrapperPath);
+      expect(probed).toBeNull();
+      expect(Date.now() - started).toBeLessThan(3000);
+      expect(cachedHardwareEncoder(wrapperPath)).toBeNull();
+      expect(isHardwareProbeSettled(wrapperPath)).toBe(true);
+      const probeLog = (await readHwLog(logPath)).filter((entry) => entry.probe);
+      expect(probeLog.some((entry) => entry.hw === null)).toBe(true);
+      expect(probeLog.some((entry) => entry.hw === "h264_nvenc")).toBe(true);
+      expect(probeLog.some((entry) => entry.hw === "h264_qsv")).toBe(true);
+      expect(probeLog.some((entry) => entry.hw === "h264_amf")).toBe(true);
+      await clearHwLog(logPath);
+      const pl = await fetch(`${base}/hls/${fileId}/index.m3u8?${auth}&session=qsvslow`);
+      expect(pl.status).toBe(200);
+      await pl.text();
+      const seg0 = await fetchSegment(base, fileId, auth, 0);
+      expect(seg0.status).toBe(200);
+      expect(seg0.body[0]).toBe(0x47);
+      const calls = (await readHwLog(logPath)).filter((entry) => !entry.probe);
+      expect(calls.length).toBeGreaterThan(0);
+      expect(calls.every((entry) => entry.hw === null)).toBe(true);
+      const diag = (await (await fetch(
+        `${base}/api/playback-info?fileId=${fileId}&session=qsvslow&${auth}`,
+      )).json()) as any;
+      expect(diag.mode).toBe("transcode");
+      expect(diag.encoder).toMatchObject({ codec: "libx264", hardware: false, label: "libx264" });
+    } finally {
+      await info.close();
+      expect(hlsSchedulerSnapshot().active).toBe(0);
+      resetLanTranscodeCache();
       rt.close();
     }
   }, 45_000);
