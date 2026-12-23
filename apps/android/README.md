@@ -1,4 +1,4 @@
-# Kura Android（原生 App；当前发布基线 v0.6.81）
+# Kura Android（原生 App；当前发布基线 v0.6.82）
 
 面向局域网播放的 Kura 原生安卓客户端：**Kotlin + Jetpack Compose + libVLC（VLC/FFmpeg）原生播放内核**，
 UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色设计，不是 WebView 套壳。
@@ -41,13 +41,13 @@ cd apps/android
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-### 本次临时测试包（ADR 0027）
+### 当前发布包（v0.6.82，ADR 0027）
 
-- `/tmp/kura-vlc-cache-test.apk`：长期 release 签名 + debuggable（临时 `versionCode=687`、`versionName=0.6.82-test`、
-  release `isDebuggable=true`，构建后已恢复 `681`/`0.6.81` 并删除临时 `keystore.properties`/`local.properties` 软链）。
-- 56,756,615 字节（约 54.1 MiB），包名 `com.kura.remote`，`minSdk 26`、`targetSdk 35`，ABI `arm64-v8a` + `armeabi-v7a`，
+- 长期 release 签名（非 debuggable）正式包，`versionCode=682`、`versionName=0.6.82`；
+  包名 `com.kura.remote`，`minSdk 26`、`targetSdk 35`，ABI `arm64-v8a` + `armeabi-v7a`，
   v2/v3 签名验证通过；证书 SHA-256 `12c2ec1088e17df5e0183a215534f613a35c31a797f9ea52506063e22ff4e6a8`
-  （与长期 release 证书一致）；APK SHA-256 `fbdaf935475e74d655519318e5f2ae101056bddde0ff648966b1567b7c49ab4d`。
+  （与长期 release 证书一致），APK 约 54MB。
+- 发布资产名 `Kura-0.6.82-android.apk`，可覆盖 0.6.80/0.6.81 安装。
 
 ## Release 签名
 
@@ -77,7 +77,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
   $ANDROID_HOME/build-tools/35.0.0/zipalign -c -v 4 app/build/outputs/apk/release/app-release.apk
   ```
 
-- `versionCode` 随版本递增（当前 `681`，对应 `versionName 0.6.81`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
+- `versionCode` 随版本递增（当前 `682`，对应 `versionName 0.6.82`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
 
 APK 信息：包名 `com.kura.remote`，应用名 `Kura`，`minSdk 26`，`compileSdk/targetSdk 35`，
 启动 Activity `com.kura.remote.MainActivity`，无 ActionBar、深色主题、edge-to-edge，
@@ -99,8 +99,8 @@ ABI `arm64-v8a` + `armeabi-v7a`（libVLC 原生库压缩打包，debug APK 约 5
 
 设置页底部新增「版本更新」区（页面可滚动，不遮挡服务器地址/token 输入与连接按钮）：
 
-- 显示当前版本 `v<BuildConfig.VERSION_NAME>（versionCode <BuildConfig.VERSION_CODE>）`（随 `app/build.gradle.kts` 自动更新，
-  当前不改版本号）。点「检查更新」手动只读查询
+- 显示当前版本 `v<BuildConfig.VERSION_NAME>（versionCode <BuildConfig.VERSION_CODE>）`（随 `app/build.gradle.kts` 自动更新）。
+  点「检查更新」手动只读查询
   `https://api.github.com/repos/p-nickzhang-q/kura/releases/latest`；直连失败/超时/限流时，
   用固定白名单公益节点 `https://gh-proxy.com/` 转发同一个只读请求兜底。
   请求不携带 token、设备标识、媒体库信息或局域网地址；只接受 HTTPS 白名单地址，不跟随重定向。
@@ -333,11 +333,11 @@ apps/android/
 构建环境无连接设备/模拟器（`adb devices` 为空），以下需真机验证：
 - 原画与 HLS 自动切换后的绝对进度/暂停态/倍速/全屏保持（含续播未 READY 即失败、双失败、前后台切换）；
 - 顶部质量面板在竖屏/横屏的触控手感与不可用原因展示；
-- 687 测试包（长期 release 签名 + debuggable；ADR 0027）真机待验证：原画直连走本地回环缓存代理后
+- 0.6.82 正式包（长期 release 签名；ADR 0027）真机待验证：原画直连走本地回环缓存代理后
   04:25→05:30 seek 是否从约 4.4s 明显下降、起播是否仍约 1.2s、`KuraPerf` 的 `CACHE_REQUEST`/`CACHE_UPSTREAM`/
   `CACHE_WINDOW`/`SEEK_FIRST_FRAME`、弱网/预读带宽/磁盘写入、HEVC Main10/MKV/RMVB 直连、硬解/软件回退、
   代理启动失败回退原直连、切源/`onStop`/`onStart` 代理释放与缓存复用；
-- 686 测试包修复（libVLC 初始化选项列表改为可变列表，见 ADR 0026）已在 687 中保留：
+- libVLC 初始化修复（选项列表改为可变列表，见 ADR 0026）已包含在 0.6.82：
   libVLC 原画直连 HEVC Main10 / MKV / MP4 起播、硬解是否生效或回退软件、快速/关键帧 seek 手感与落点精度、
   长时间播放稳定性；
 - 本地缓存代理 JVM 单测覆盖：Range/HEAD/206/416/404/405/错误关闭、命中不回源、预读窗口/seek 窗口移动与
