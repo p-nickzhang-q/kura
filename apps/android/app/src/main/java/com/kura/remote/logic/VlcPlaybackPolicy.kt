@@ -75,6 +75,14 @@ object VlcPlaybackPolicy {
     )
 
     /**
+     * 交给 `LibVLC(Context, List<String>)` 的**可变**参数列表。
+     * libvlcjni 的构造函数会在列表里追加 `--aout=...` 与 `--android-display-chroma RV16`:
+     * 若直接传 Kotlin `listOf(...)` 的定长列表, `options.add(...)` 会抛 `UnsupportedOperationException`
+     * (真机表现为「无法加载 libVLC 原生库」且 LibVLC 对象未 native 初始化、GC 时报 VLCObject 泄漏断言)。
+     */
+    fun libvlcOptions(): MutableList<String> = ArrayList(libvlcArgs())
+
+    /**
      * 传给单个 `Media` 的选项。顺序有讲究: `:network-caching=` / `:file-caching=` 必须在
      * `setHWDecoderEnabled` 之前加入, 否则 libvlcjni 会补上它自己的 1500ms 默认值。
      */

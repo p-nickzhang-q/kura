@@ -57,7 +57,7 @@
   排除 x86/x86_64，x86 模拟器不在支持范围；`VLCUtil.hasCompatibleCPU` 不兼容时给可读错误而不是崩）。
 - **APK 体积**：libVLC 原生库很大（arm64 `libvlc.so` ≈ 42.8MB + `libc++_shared` ≈ 9.2MB；v7a ≈ 38.4MB + 0.55MB，
   解压后合计 ≈ 95MB）。`packaging.jniLibs.useLegacyPackaging = true` 压缩存放（安装时解压），
-  debug APK 实测 **55MB**（56,686,111 字节测试包；其中原生库压缩后约 51.6MB，其余应用约 3–4MB）。
+  debug APK 实测 **55MB**（56,688,291 字节测试包；其中原生库压缩后约 51.6MB，其余应用约 3–4MB）。
   这是本 ADR 的已知代价；后续如只需 arm64 可去掉 v7a 再降约 20MB。
 - **许可**：新增 `apps/android/THIRD-PARTY-NOTICES.md` 记录 libVLC 3.7.0 / LGPL-2.1、动态链接方式、源码与许可链接、
   传递依赖；Kura 自身仍为 MIT；不提供法律保证，发布前需自行复核 LGPL 义务（提供源码获取方式、允许替换库等）。
@@ -144,7 +144,7 @@
 
 ## 测试与覆盖（本次执行）
 
-- Android JVM 单测（`./gradlew --offline testDebugUnitTest`，**95 用例全过**）：
+- Android JVM 单测（`./gradlew --offline testDebugUnitTest`，**99 用例全过**）：
   - `VlcPlaybackPolicyTest`：缓存默认值/区间不变量、`libvlcArgs`/`mediaOptions`（含 `:input-fast-seek` 与缓存、
     无 URL/token）、硬解/快 seek 策略文案、`seekTimeMs` 钳制与非法输入、libvlc 状态常量；
   - `PlaybackSourceTest`：新端/旧端 HLS 可用性（ffmpeg/ffprobe/文件缺失/旧字段/HEAD 缓存）、
@@ -161,11 +161,54 @@
 - Android：`./gradlew --offline testDebugUnitTest lintDebug assembleDebug compileReleaseKotlin` 全部通过
   （libVLC 依赖先在线下载一次后，后续离线验证通过）。
 - 测试 APK（长期 release 签名临时配置构建，构建后已恢复 `versionCode=681`/`versionName=0.6.81`、清理
-  `keystore.properties`）：`/tmp/kura-vlc-test.apk`，56,686,111 字节（约 54.1 MiB），
-  `versionCode=685`、`versionName=0.6.82-test`、`application-debuggable`、`minSdk 26`、`targetSdk 35`、
+  `keystore.properties`）：`/tmp/kura-vlc-test.apk`，56,688,291 字节（约 54.1 MiB），
+  `versionCode=686`、`versionName=0.6.82-test`、`application-debuggable`、`minSdk 26`、`targetSdk 35`、
   包名 `com.kura.remote`、ABI `arm64-v8a` + `armeabi-v7a`、v2/v3 签名，
   证书 SHA-256 `12c2ec1088e17df5e0183a215534f613a35c31a797f9ea52506063e22ff4e6a8`（与长期 release 证书一致），
-  APK SHA-256 `9631cbb71b81a556dd9ebaced6e5e5e4ec415ebb6df06e9c61988fd2ddbfc02d`。
+  APK SHA-256 `c421f96a3bfe8a0691c772d599f63418fced86085e6793fca9b62af79c431fa3`。
+  （685 是首次真机测试包，因下面的 libVLC 初始化异常无法播放；686 为修复后的重构建测试包。）
+
+## 后续修订（2026-12-23）：Android 16 真机 libVLC 初始化修复
+
+**真机现象**（vivo V2183A，Android 16 / API 36，adb reverse 连本地合成库，已排除网络）：
+685 测试包能连测试库看到 TEST-001，点播放立即显示「无法加载 libVLC 原生库」（`ensureLibVlc` catch 分支），
+完全不能播放；logcat 有 `VLC/LibVLC/Util: ELF ABI = arm, 64bits`、`ELF arch = null`、`ELF fpu = false`，
+GC 时出现 `AssertionError: VLCObject (org.videolan.libvlc.LibVLC) finalized but not natively released (1 refs)`；
+没有 `VLC/LibVLC: Can't load ...` E 日志（`loadLibraries()` 未失败、应用未 `System.exit`）。
+
+**排查结论**（不需要换 libvlc-all 3.7.8 / libvlc 4，也不需要升级 compileSdk 36 或改参数）：
+- `ELF arch = null` / `ELF fpu = false` 是 `VLCUtil.readLib` 对 arm64 ELF 不解析 ARM32 attributes 的**正常日志**
+  （公开 VLC Android 日志同样出现），`hasCompatibleCPU` 仍返回 true；不是 ABI/Android 16 不兼容。
+- 3.7.0 AAR 的 arm64-v8a `libvlc.so`、`libvlcjni.so`、`libc++_shared.so` 的 ELF `LOAD` 对齐均为 `0x4000`（16KB），
+  满足 Android 15/16 的 16KB page size 要求；`--network-caching` / `--file-caching` / `--live-caching` /
+  `--no-video-title-show` 在 libVLC 3.0.23 的 option 表中都存在。
+- **真正根因**：`VlcPlaybackPolicy.libvlcArgs()` 返回 Kotlin `listOf(...)` 的**定长列表**；libvlcjni 的
+  `LibVLC(Context, List<String>)` 构造函数会在列表里追加 `--aout=android_audiotrack` 与
+  `--android-display-chroma`、`RV16`，`options.add(...)` 在定长列表上抛 `UnsupportedOperationException`；
+  该异常被 `ensureLibVlc` 的 `catch (_: Throwable)` 吞掉并统一显示「无法加载 libVLC 原生库」。
+  `LibVLC` Java 对象构造中断、未执行 `nativeNew`，`mNativeRefCount` 仍为 1，GC finalizer 触发上述 AssertionError。
+  这与 Android 16/ABI 无关，任何设备都会复现。
+
+**修复**：
+- 新增 `VlcPlaybackPolicy.libvlcOptions(): MutableList<String> = ArrayList(libvlcArgs())`，`ensureLibVlc` 改传可变列表
+  （仍保留原 `libvlcArgs()` 纯函数供测试/文档）；新增单测锁定「`listOf` 定长列表 add 会失败、`libvlcOptions` 可追加
+  `--aout`/`--android-display-chroma`/`RV16` 且不污染原参数」。
+- `ensureLibVlc` / `ensureMediaPlayer` / `startAttempt` 的 `catch (Throwable)` 不再静默吞异常：
+  用 `KuraPerf.describeThrowable`（仅 `BuildConfig.DEBUG`，脱敏 URL 与 token/密钥参数、折叠换行、截断）把
+  **异常 class + message + 一层 cause** 写入 logcat `KuraPerf`；release 仍为空操作、不泄露 URL/token。
+  新增 DEBUG 事件：`VLC_LIB_MISSING`、`VLC_CPU`、`VLC_CPU_ERROR`、`VLC_INIT_TRY`、`VLC_INIT`、`VLC_INIT_ERROR`、
+  `VLC_PLAYER_INIT_ERROR`、`VLC_ATTACH_ERROR`、`VLC_MEDIA_ERROR`。
+- 失败对象释放：`MediaPlayer(vlc)` 构造失败时释放刚创建的 `LibVLC` 并置空；`Media` 构造/`setMedia` 失败时释放
+  本地 `Media` 引用；`LibVLC` 构造成功后才写入字段，`releasePlayer()` 依次 `setEventListener(null)`、`stop()`、
+  `MediaPlayer.release()`、`LibVLC.release()`。构造前检查 `nativeLibraryDir` 中 `libc++_shared.so`/`libvlc.so`/
+  `libvlcjni.so` 是否存在，缺失时给可读错误而不是让 libvlcjni `loadLibraries()` 的 `System.exit(1)` 杀进程。
+- 新增 `KuraPerfTest` 覆盖脱敏/截断/class+cause；Android JVM 单测增至 **99 用例全过**。
+- 重构建测试 APK：`versionCode=686`、`versionName=0.6.82-test`、同长期 release 签名（证书 SHA-256 不变），
+  56,688,291 字节，SHA-256 `c421f96a3bfe8a0691c772d599f63418fced86085e6793fca9b62af79c431fa3`。
+
+**686 仍需真机确认**：点播放能否实际起播/首帧/seek/硬解/`VLCVideoLayout` 挂接/音频焦点/进度落库；
+若仍失败，请抓 `adb logcat -s KuraPerf VLC/LibVLC VLC/LibVLC/Util AndroidRuntime`，
+`KuraPerf` 的 `VLC_LIB_MISSING`/`VLC_CPU`/`VLC_INIT_TRY`/`VLC_INIT_ERROR` 会给出异常 class+脱敏 message。
 
 ## 未验证 / 边界
 

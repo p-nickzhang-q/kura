@@ -47,4 +47,32 @@ object KuraPerf {
         if (!value.isFinite()) "nan" else String.format(Locale.US, "%.3f", value)
 
     fun ms(value: Double): String = String.format(Locale.US, "%.1f", value)
+
+    private val URL_PATTERN = Regex("https?://\\S+", RegexOption.IGNORE_CASE)
+    private val TOKEN_PATTERN = Regex("(?i)(token|auth|password|passwd|secret|key)=([^&\\s]+)")
+
+    /** 脱敏异常文案: 去掉 URL 与 token/密钥参数, 折叠换行/制表符并截断。 */
+    fun safeMessage(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        val cleaned = raw
+            .replace(URL_PATTERN, "<url>")
+            .replace(TOKEN_PATTERN, "${'$'}1=<redacted>")
+            .replace(Regex("[\\r\\n\\t]+"), " ")
+            .trim()
+        return cleaned.take(240)
+    }
+
+    /** 仅 DEBUG 日志用的异常描述 (class + 脱敏 message + 一层 cause); 不输出堆栈/URL/token。 */
+    fun describeThrowable(t: Throwable): String {
+        val sb = StringBuilder(t.javaClass.name)
+        val message = safeMessage(t.message)
+        if (message.isNotEmpty()) sb.append(": ").append(message)
+        val cause = t.cause
+        if (cause != null && cause !== t) {
+            sb.append(" | cause=").append(cause.javaClass.name)
+            val causeMessage = safeMessage(cause.message)
+            if (causeMessage.isNotEmpty()) sb.append(": ").append(causeMessage)
+        }
+        return sb.toString().take(320)
+    }
 }

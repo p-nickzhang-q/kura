@@ -189,9 +189,11 @@ ABI `arm64-v8a` + `armeabi-v7a`（libVLC 原生库压缩打包，debug APK 约 5
     客户端视频轨（libVLC `getCurrentVideoTrack()` 的 codec+分辨率）、解码策略（诚实说明 MediaCodec 优先/软件回退、
     实际解码器 libVLC 不公开）、网络缓存 15 秒、缓冲（未知）、掉帧（`getStats().lostPictures`，无统计显示未知）、
     重缓冲次数、服务端转码速度；不显示 URL/token/本地路径，不伪造 ExoPlayer 字段。
-    `KuraPerf`（`BuildConfig.DEBUG` 才启用，release 永远关闭）向 logcat 打 `VLC_INIT/PLAY_FILE/ATTEMPT_START/
+    `KuraPerf`（`BuildConfig.DEBUG` 才启用，release 永远关闭）向 logcat 打 `VLC_LIB_MISSING/VLC_CPU/VLC_INIT_TRY/
+    VLC_INIT/VLC_INIT_ERROR/VLC_PLAYER_INIT_ERROR/VLC_ATTACH_ERROR/VLC_MEDIA_ERROR/PLAY_FILE/ATTEMPT_START/
     STATE/PLAYING/PAUSED/STOPPED/ENDED/BUFFERING/FIRST_TIME/FIRST_VOUT/LENGTH/SEEKABLE/SEEK_REQUEST/SEEK_APPLY/
-    ERROR/FALLBACK` 计时事件（路径枚举/绝对秒/毫秒/策略），不记录 token、URL、文件路径或媒体元数据。
+    ERROR/FALLBACK` 计时事件（路径枚举/绝对秒/毫秒/策略；初始化异常只记 class+脱敏 message+cause，不含 URL/token），
+    不记录 token、URL、文件路径或媒体元数据。
   - **音频焦点与生命周期**：libVLC 不自带 Android 音频焦点处理，控制器播放时申请 `AUDIOFOCUS_GAIN`
     （`USAGE_MEDIA`/`CONTENT_TYPE_MOVIE`），暂停/结束/释放/最终错误时放弃，`LOSS_TRANSIENT` 暂停并在 `GAIN` 恢复；
     `onStop`/销毁保存进度并释放 `MediaPlayer`/`Media`/`LibVLC` 与解绑 `VLCVideoLayout`，`onStart` 按原路径/原位置/
@@ -288,7 +290,9 @@ apps/android/
 构建环境无连接设备/模拟器（`adb devices` 为空），以下需真机验证：
 - 原画与 HLS 自动切换后的绝对进度/暂停态/倍速/全屏保持（含续播未 READY 即失败、双失败、前后台切换）；
 - 顶部质量面板在竖屏/横屏的触控手感与不可用原因展示；
-- libVLC 原画直连真机表现：HEVC Main10 / MKV / MP4 起播、硬解是否生效或回退软件、快速/关键帧 seek 手感与落点精度、
+- 686 测试包真机起播（685 因 `LibVLC` 构造函数追加 aout/chroma 时传入 Kotlin 定长列表抛
+  `UnsupportedOperationException` 而显示「无法加载 libVLC 原生库」，已改用可变列表并加 DEBUG 脱敏异常日志，见 ADR 0026）：
+  libVLC 原画直连 HEVC Main10 / MKV / MP4 起播、硬解是否生效或回退软件、快速/关键帧 seek 手感与落点精度、
   15s 网络缓存下的内存/弱网重缓冲、长时间播放稳定性；
 - `VLCVideoLayout` 在 Compose 全屏/横竖屏切换/详情返回时的挂接与解绑（黑屏/双 surface/内存泄漏）；
 - libVLC HLS 2s 回退路径：起播时延、长 GOP 回退全转码的弱机耗时、拖动/续播 seek、旧端/旧 4s 分段服务端兼容；

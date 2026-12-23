@@ -53,6 +53,26 @@ class VlcPlaybackPolicyTest {
     }
 
     @Test
+    fun libvlcOptionsIsMutableBecauseLibvlcConstructorAppendsAoutAndChroma() {
+        // 回归: LibVLC(Context, List) 会向传入列表 append --aout / --android-display-chroma RV16;
+        // Kotlin listOf(...) 的定长列表会抛 UnsupportedOperationException, 真机表现为「无法加载 libVLC 原生库」。
+        val args = VlcPlaybackPolicy.libvlcArgs()
+        @Suppress("UNCHECKED_CAST")
+        assertTrue(runCatching { (args as MutableList<String>).add("--probe") }.isFailure)
+        assertEquals(4, args.size)
+
+        val options = VlcPlaybackPolicy.libvlcOptions()
+        options.add("--aout=android_audiotrack")
+        options.add("--android-display-chroma")
+        options.add("RV16")
+        assertTrue(options.contains("--aout=android_audiotrack"))
+        assertTrue(options.contains("--android-display-chroma"))
+        assertTrue(options.contains("RV16"))
+        assertEquals(4, VlcPlaybackPolicy.libvlcArgs().size)
+        assertTrue(options.containsAll(VlcPlaybackPolicy.libvlcArgs()))
+    }
+
+    @Test
     fun hwDecodeAndFastSeekFlagsMatchAdrDecision() {
         assertTrue(VlcPlaybackPolicy.HW_DECODER_ENABLED)
         assertFalse(VlcPlaybackPolicy.HW_DECODER_FORCE)

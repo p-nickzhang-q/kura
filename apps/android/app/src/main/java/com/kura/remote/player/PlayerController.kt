@@ -50,6 +50,7 @@ import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.util.VLCUtil
 import org.videolan.libvlc.util.VLCVideoLayout
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
@@ -284,14 +285,42 @@ class PlayerController(
     private fun ensureLibVlc(): LibVLC? {
         val existing = libVLC
         if (existing != null && !existing.isReleased) return existing
-        val compatible = runCatching { VLCUtil.hasCompatibleCPU(context) }.getOrDefault(true)
+        // libvlcjni 的 loadLibraries() 在缺少原生库时会直接 System.exit(1); 先检查本机 ABI 对应的
+        // 已安装库文件 (APK 仅含 arm64-v8a / armeabi-v7a), 缺失时给可读错误而不是杀进程。
+        val nativeDir = context.applicationInfo.nativeLibraryDir
+        val missing = listOf("libc++_shared.so", "libvlc.so", "libvlcjni.so").filter { name ->
+            nativeDir.isNullOrBlank() || !File(nativeDir, name).isFile
+        }
+        if (missing.isNotEmpty()) {
+            KuraPerf.log("VLC_LIB_MISSING", "missing=${missing.joinToString(",")}")
+            errorMessage = "当前设备缺少 libVLC 原生库（仅支持 arm64-v8a / armeabi-v7a）"
+            return null
+        }
+        val compatible = runCatching { VLCUtil.hasCompatibleCPU(context) }.getOrElse { t ->
+            KuraPerf.log("VLC_CPU_ERROR", KuraPerf.describeThrowable(t))
+            true
+        }
+        KuraPerf.log(
+            "VLC_CPU",
+            "compatible=$compatible error=${KuraPerf.safeMessage(runCatching { VLCUtil.getErrorMsg() }.getOrNull())}",
+        )
         if (!compatible) {
             errorMessage = "当前设备架构不支持 libVLC 原生库（APK 仅包含 arm64-v8a / armeabi-v7a）"
             return null
         }
+        // 必须传可变列表: LibVLC 构造函数会向列表追加 --aout / --android-display-chroma RV16,
+        // 传 Kotlin listOf(...) 的定长列表会抛 UnsupportedOperationException (真机报「无法加载 libVLC 原生库」)。
+        val options = VlcPlaybackPolicy.libvlcOptions()
+        KuraPerf.log(
+            "VLC_INIT_TRY",
+            "options=${options.size} hw=${VlcPlaybackPolicy.HW_DECODER_ENABLED} forceHw=${VlcPlaybackPolicy.HW_DECODER_FORCE}" +
+                " fastSeek=${VlcPlaybackPolicy.USE_FAST_SEEK} netCacheMs=${VlcPlaybackPolicy.NETWORK_CACHING_MS}",
+        )
         val vlc = try {
-            LibVLC(context.applicationContext, VlcPlaybackPolicy.libvlcArgs())
-        } catch (_: Throwable) {
+            LibVLC(context.applicationContext, options)
+        } catch (t: Throwable) {
+            // DEBUG 脱敏记录异常 class+message (不记 URL/token); release 不输出。
+            KuraPerf.log("VLC_INIT_ERROR", "stage=libvlc ${KuraPerf.describeThrowable(t)}")
             errorMessage = "无法加载 libVLC 原生库"
             return null
         }
@@ -299,8 +328,9 @@ class PlayerController(
         vlcVersion = runCatching { LibVLC.version() }.getOrNull()?.replace(Regex("[\\r\\n\\t]"), " ")?.trim()?.take(40)
         KuraPerf.log(
             "VLC_INIT",
-            "version=${vlcVersion ?: "unknown"} hw=${VlcPlaybackPolicy.HW_DECODER_ENABLED} forceHw=${VlcPlaybackPolicy.HW_DECODER_FORCE}" +
-                " fastSeek=${VlcPlaybackPolicy.USE_FAST_SEEK} netCacheMs=${VlcPlaybackPolicy.NETWORK_CACHING_MS}",
+            "version=${vlcVersion ?: "unknown"} options=${options.size} hw=${VlcPlaybackPolicy.HW_DECODER_ENABLED}" +
+                " forceHw=${VlcPlaybackPolicy.HW_DECODER_FORCE} fastSeek=${VlcPlaybackPolicy.USE_FAST_SEEK}" +
+                " netCacheMs=${VlcPlaybackPolicy.NETWORK_CACHING_MS}",
         )
         return vlc
     }
@@ -311,7 +341,11 @@ class PlayerController(
         val vlc = ensureLibVlc() ?: return null
         val mp = try {
             MediaPlayer(vlc)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            KuraPerf.log("VLC_PLAYER_INIT_ERROR", KuraPerf.describeThrowable(t))
+            // 失败时释放刚创建的 LibVLC, 不保留半成品/不泄漏原生实例。
+            libVLC = null
+            runCatching { vlc.release() }
             errorMessage = "无法初始化 libVLC 播放器"
             return null
         }
@@ -331,7 +365,10 @@ class PlayerController(
             mp.attachViews(layout, null, false, false)
             attachedLayout = layout
             mp.updateVideoSurfaces()
-        }.onFailure { attachedLayout = null }
+        }.onFailure { t ->
+            attachedLayout = null
+            KuraPerf.log("VLC_ATTACH_ERROR", KuraPerf.describeThrowable(t))
+        }
     }
 
     /** PlayerStage 创建 VLCVideoLayout 后调用 (主线程); 视图重建时重新挂接。 */
@@ -661,15 +698,20 @@ class PlayerController(
             stopProgressTracking()
             return
         }
+        var createdMedia: Media? = null
         try {
             val media = Media(vlc, Uri.parse(url))
+            createdMedia = media
             // 先加缓存选项再 setHWDecoderEnabled: 否则 libvlcjni 会补 1500ms 默认值。
             VlcPlaybackPolicy.mediaOptions().forEach { media.addOption(it) }
             media.setHWDecoderEnabled(VlcPlaybackPolicy.HW_DECODER_ENABLED, VlcPlaybackPolicy.HW_DECODER_FORCE)
             mp.setMedia(media)
             // setMedia 已 retain; 释放本地这份引用, 由 MediaPlayer 持有。
             media.release()
-        } catch (_: Throwable) {
+            createdMedia = null
+        } catch (t: Throwable) {
+            runCatching { createdMedia?.release() }
+            KuraPerf.log("VLC_MEDIA_ERROR", "path=$path ${KuraPerf.describeThrowable(t)}")
             errorMessage = "无法创建 libVLC 媒体"
             isBuffering = false
             isPlaying = false
