@@ -1,14 +1,19 @@
 package com.kura.remote.logic
 
 /**
- * libVLC 播放内核策略 (ADR 0026)。
+ * libVLC 播放内核策略 (ADR 0026 / ADR 0027)。
  *
  * 纯 Kotlin 常量与纯函数: 不依赖 Android / libVLC 类, 以便 JVM 单测锁定参数;
  * `PlayerController` 只负责把这里的参数应用到 `LibVLC` / `Media` / `MediaPlayer`。
  *
- * 取舍口径 (对齐 VidHub 的 libVLC 原画直连路线, 让直接播放/seek 更接近本地视频):
- * - **缓存有界**: 网络缓存 15s (10–30s 区间内可调)、本地文件缓存 1.5s、直播/HLS 15s。
- *   足够覆盖局域网抖动与 HLS 2s 分段切换, 又不会把整部片读进内存/无界缓冲。
+ * 取舍口径 (对齐 VidHub 的 libVLC 原画直连 + 本地磁盘缓存路线, 让直接播放/seek 更接近本地视频):
+ * - **直连缓存分两层**:
+ *   - 本地回环缓存代理 (`VlcCachePolicy` / `VlcCacheProxy`) 负责把 `/video/:id` 分块落盘,
+ *     围绕播放点主动预读前方 90 秒 (封顶 128MB/缓存上限)、保留 30 秒回看; seek 到已缓存区间
+ *     由本地磁盘立即响应, 不再让 VLC 每次 seek 重连/重新预读网络缓存 (ADR 0027)。
+ *   - libVLC 自己的 `network-caching` 对本地代理降到 2 秒 (1.5–3s 区间), 只覆盖回环抖动,
+ *     不拖慢起播/seek; HLS 兼容转码仍走网络, 单独用 4 秒 (3–5s 区间)。
+ *   - `file-caching = 1.5s` 保持小值; 不把整部片读进内存。
  * - **快速/关键帧 seek**: libVLC 的 `setTime(ms, fast=true)` + `:input-fast-seek`
  *   让 seek 直接落到目标前的关键帧, 不再从上一个关键帧逐帧解码丢弃 (ExoPlayer 默认
  *   exact seek 在长 GOP 上慢的根因, 见 ExoPlayer #7743/#10587/#8671 与 ADR 0026)。
@@ -19,14 +24,22 @@ package com.kura.remote.logic
  *   libVLC 仍可回退到内置软件解码; 实际用了哪个解码器 Java API 不暴露, 诊断面板不猜。
  */
 object VlcPlaybackPolicy {
-    /** 网络流缓存秒数 (10–30s 合理区间; 15s 兼顾弱网与内存上限)。 */
-    const val NETWORK_CACHING_MS = 15_000
+    /** 直连原文件走本地回环缓存代理: VLC 只做低延迟网络缓存 (1.5–3s 区间)。 */
+    const val DIRECT_NETWORK_CACHING_MS = 2_000
+    /** HLS 兼容转码仍走局域网网络: 3–5s 区间, 兼顾 2s 分段切换与弱网。 */
+    const val HLS_NETWORK_CACHING_MS = 4_000
+    /** 默认网络缓存 (直连/本地代理口径); 保留兼容命名供诊断默认值使用。 */
+    const val NETWORK_CACHING_MS = DIRECT_NETWORK_CACHING_MS
     /** 本地/文件缓存 (libVLC 默认量级, 避免过度预读)。 */
     const val FILE_CACHING_MS = 1_500
-    /** HLS / 直播类输入缓存, 与网络缓存同量级。 */
-    const val LIVE_CACHING_MS = 15_000
-    const val MIN_CACHING_MS = 10_000
-    const val MAX_CACHING_MS = 30_000
+    /** HLS / 直播类输入缓存, 与 HLS 网络缓存同量级。 */
+    const val LIVE_CACHING_MS = HLS_NETWORK_CACHING_MS
+    const val MIN_DIRECT_CACHING_MS = 1_500
+    const val MAX_DIRECT_CACHING_MS = 3_000
+    const val MIN_HLS_CACHING_MS = 3_000
+    const val MAX_HLS_CACHING_MS = 5_000
+    const val MIN_CACHING_MS = MIN_DIRECT_CACHING_MS
+    const val MAX_CACHING_MS = MAX_HLS_CACHING_MS
 
     /** 快速/关键帧 seek (setTime(ms, true) + :input-fast-seek)。 */
     const val USE_FAST_SEEK = true
@@ -48,28 +61,32 @@ object VlcPlaybackPolicy {
     const val PLAYER_STATE_ERROR = 7
 
     data class CacheConfig(
-        val networkCachingMs: Int,
-        val fileCachingMs: Int,
-        val liveCachingMs: Int,
+        val directNetworkCachingMs: Int = DIRECT_NETWORK_CACHING_MS,
+        val hlsNetworkCachingMs: Int = HLS_NETWORK_CACHING_MS,
+        val fileCachingMs: Int = FILE_CACHING_MS,
+        val liveCachingMs: Int = LIVE_CACHING_MS,
     )
 
-    val cacheConfig: CacheConfig = CacheConfig(
-        networkCachingMs = NETWORK_CACHING_MS,
-        fileCachingMs = FILE_CACHING_MS,
-        liveCachingMs = LIVE_CACHING_MS,
-    )
+    val cacheConfig: CacheConfig = CacheConfig()
 
-    /** 缓存参数不变量: 网络/直播缓存落在 10–30s 有界区间, 文件缓存为正且不超过网络缓存。 */
+    /** 缓存参数不变量: 直连 1.5–3s, HLS 3–5s, 文件缓存为正且不超过直连/HLS 较小值。 */
     fun isValidCache(config: CacheConfig): Boolean =
-        config.networkCachingMs in MIN_CACHING_MS..MAX_CACHING_MS &&
-            config.liveCachingMs in MIN_CACHING_MS..MAX_CACHING_MS &&
+        config.directNetworkCachingMs in MIN_DIRECT_CACHING_MS..MAX_DIRECT_CACHING_MS &&
+            config.hlsNetworkCachingMs in MIN_HLS_CACHING_MS..MAX_HLS_CACHING_MS &&
             config.fileCachingMs > 0 &&
-            config.fileCachingMs <= config.networkCachingMs
+            config.fileCachingMs <= minOf(config.directNetworkCachingMs, config.hlsNetworkCachingMs) &&
+            config.liveCachingMs in MIN_DIRECT_CACHING_MS..MAX_HLS_CACHING_MS
 
-    /** 传给 `LibVLC(context, options)` 的全局参数 (不把 token/URL 放进来)。 */
+    fun networkCachingMsFor(path: SourcePath?): Int =
+        if (path == SourcePath.HLS) HLS_NETWORK_CACHING_MS else DIRECT_NETWORK_CACHING_MS
+
+    private fun liveCachingMsFor(path: SourcePath): Int =
+        if (path == SourcePath.HLS) HLS_NETWORK_CACHING_MS else DIRECT_NETWORK_CACHING_MS
+
+    /** 传给 `LibVLC(context, options)` 的全局参数 (不把 token/URL 放进来); 默认按直连低延迟口径。 */
     fun libvlcArgs(): List<String> = listOf(
         "--no-video-title-show",
-        "--network-caching=$NETWORK_CACHING_MS",
+        "--network-caching=$DIRECT_NETWORK_CACHING_MS",
         "--file-caching=$FILE_CACHING_MS",
         "--live-caching=$LIVE_CACHING_MS",
     )
@@ -83,13 +100,13 @@ object VlcPlaybackPolicy {
     fun libvlcOptions(): MutableList<String> = ArrayList(libvlcArgs())
 
     /**
-     * 传给单个 `Media` 的选项。顺序有讲究: `:network-caching=` / `:file-caching=` 必须在
-     * `setHWDecoderEnabled` 之前加入, 否则 libvlcjni 会补上它自己的 1500ms 默认值。
+     * 传给单个 `Media` 的选项 (按路径区分网络缓存)。顺序有讲究: `:network-caching=` / `:file-caching=`
+     * 必须在 `setHWDecoderEnabled` 之前加入, 否则 libvlcjni 会补上它自己的 1500ms 默认值。
      */
-    fun mediaOptions(): List<String> = listOf(
-        ":network-caching=$NETWORK_CACHING_MS",
+    fun mediaOptions(path: SourcePath = SourcePath.DIRECT): List<String> = listOf(
+        ":network-caching=${networkCachingMsFor(path)}",
         ":file-caching=$FILE_CACHING_MS",
-        ":live-caching=$LIVE_CACHING_MS",
+        ":live-caching=${liveCachingMsFor(path)}",
         ":input-fast-seek",
     )
 
@@ -105,8 +122,8 @@ object VlcPlaybackPolicy {
     }
 
     /** 诊断面板展示的网络缓存文案。 */
-    fun networkCachingLabel(ms: Int = NETWORK_CACHING_MS): String {
-        val safe = if (ms > 0) ms else NETWORK_CACHING_MS
+    fun networkCachingLabel(ms: Int = DIRECT_NETWORK_CACHING_MS): String {
+        val safe = if (ms > 0) ms else DIRECT_NETWORK_CACHING_MS
         return if (safe % 1000 == 0) "${safe / 1000} 秒（network-caching）" else "${safe} 毫秒（network-caching）"
     }
 

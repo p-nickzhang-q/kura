@@ -20,10 +20,12 @@ data class PlaybackDiagnosticsInput(
     /** libVLC 原生库版本 (LibVLC.version()), 拿不到为 null。 */
     val vlcVersion: String? = null,
     val decoderPolicy: String = VlcPlaybackPolicy.decoderPolicyLabel(),
-    val networkCachingMs: Int = VlcPlaybackPolicy.NETWORK_CACHING_MS,
+    val networkCachingMs: Int = VlcPlaybackPolicy.DIRECT_NETWORK_CACHING_MS,
     val droppedFrames: Long = 0L,
     val droppedKnown: Boolean = false,
     val rebufferCount: Int = 0,
+    /** 直连本地缓存代理快照 (ADR 0027); null 表示未运行/HLS 不适用。 */
+    val cacheDiagnostics: VlcCachePolicy.CacheDiagnostics? = null,
 )
 
 /**
@@ -79,6 +81,9 @@ object PlaybackDiagnostics {
         rows += DiagnosticsRow("客户端视频轨", clientTrackText(input.hasSource, input.activePath, input.clientVideoTrack))
         rows += DiagnosticsRow("解码策略", input.decoderPolicy.replace(SAFE_TEXT, " ").trim())
         rows += DiagnosticsRow("网络缓存", VlcPlaybackPolicy.networkCachingLabel(input.networkCachingMs))
+        rows += DiagnosticsRow("缓存策略", cacheStrategyText(input.activePath, input.cacheDiagnostics))
+        rows += DiagnosticsRow("缓存范围", cacheRangeTextFor(input.activePath, input.cacheDiagnostics))
+        rows += DiagnosticsRow("缓存命中/回源", cacheTrafficTextFor(input.activePath, input.cacheDiagnostics))
         rows += DiagnosticsRow("缓冲", "未知（libVLC 不提供前方缓冲秒数）")
         rows += DiagnosticsRow(
             "掉帧",
@@ -90,6 +95,31 @@ object PlaybackDiagnostics {
             rows += DiagnosticsRow("转码速度", String.format(Locale.US, "%.2fx", speed))
         }
         return rows
+    }
+
+    /** 本地缓存策略 (ADR 0027): 直连显示代理策略; HLS 明确不适用; 未播放/代理不可用诚实说明。 */
+    fun cacheStrategyText(activePath: SourcePath?, cache: VlcCachePolicy.CacheDiagnostics?): String {
+        if (activePath == null) return if (cache != null) "未知" else "尚未播放"
+        return when (activePath) {
+            SourcePath.DIRECT -> cache?.strategyLabel?.takeIf { it.isNotBlank() } ?: "未启用（直连 / 本地缓存代理不可用）"
+            SourcePath.HLS -> "不适用（HLS 兼容转码不经本地缓存代理，由服务端分片缓存/预取）"
+        }
+    }
+
+    fun cacheRangeTextFor(activePath: SourcePath?, cache: VlcCachePolicy.CacheDiagnostics?): String {
+        if (activePath == null) return "未知（尚未播放）"
+        return when (activePath) {
+            SourcePath.DIRECT -> VlcCachePolicy.cacheRangeText(cache)
+            SourcePath.HLS -> "不适用（HLS 不经本地缓存代理）"
+        }
+    }
+
+    fun cacheTrafficTextFor(activePath: SourcePath?, cache: VlcCachePolicy.CacheDiagnostics?): String {
+        if (activePath == null) return "未知（尚未播放）"
+        return when (activePath) {
+            SourcePath.DIRECT -> VlcCachePolicy.cacheTrafficText(cache)
+            SourcePath.HLS -> "不适用（HLS 不经本地缓存代理）"
+        }
     }
 
     fun serverEncoderText(activePath: SourcePath?, serverInfo: ServerPlaybackInfo?): String {

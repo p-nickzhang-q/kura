@@ -33,8 +33,11 @@ import com.kura.remote.logic.PlaybackSourceLogic
 import com.kura.remote.logic.QualityOption
 import com.kura.remote.logic.SourceDecision
 import com.kura.remote.logic.SourcePath
+import com.kura.remote.logic.VlcCachePolicy
 import com.kura.remote.logic.VlcPlaybackPolicy
 import com.kura.remote.logic.authUrl
+import com.kura.remote.player.cache.UpstreamSource
+import com.kura.remote.player.cache.VlcCacheProxy
 import com.kura.remote.state.DetailState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -203,6 +206,14 @@ class PlayerController(
     private var releasedByStop = false
     private var resumePositionAfterStop = 0.0
     private var wasPlayingBeforeStop = false
+
+    /** 直连本地回环缓存代理 (ADR 0027); 仅 DIRECT 尝试期间存活。 */
+    private var cacheProxy: VlcCacheProxy? = null
+    private var cacheDiagnostics by mutableStateOf<VlcCachePolicy.CacheDiagnostics?>(null)
+    private var lastCachePositionPushAt = 0L
+    private var seekTimingStartedAt = 0L
+    private var seekTimingTargetSec: Double? = null
+    private var seekTimingLogged = false
 
     /* ---------- 音频焦点 (libVLC 不自带 Android 音频焦点处理) ---------- */
 
@@ -396,6 +407,8 @@ class PlayerController(
     }
 
     private fun releasePlayer() {
+        stopCacheProxy()
+        clearSeekTiming()
         val mp = mediaPlayer
         val vlc = libVLC
         mediaPlayer = null
@@ -416,6 +429,93 @@ class PlayerController(
         abandonAudioFocus()
         isPlaying = false
         isBuffering = false
+    }
+
+    /* ---------- 直连本地缓存代理 (ADR 0027) ---------- */
+
+    private fun startDirectCacheProxy(
+        cfg: ServerConfig,
+        file: MediaFile,
+        startSec: Double,
+        durationSec: Double,
+    ): VlcCacheProxy? {
+        val extension = VlcCachePolicy.extensionForFileName(file.name)
+        val upstream = UpstreamSource(
+            baseUrl = cfg.baseUrl,
+            token = cfg.token,
+            fileId = file.id,
+            expectedSize = file.size,
+            durationSec = durationSec,
+            initialPositionSec = startSec,
+            contentTypeHint = VlcCachePolicy.contentTypeForExtension(extension),
+            extensionHint = extension,
+        )
+        return try {
+            val proxy = VlcCacheProxy(
+                config = VlcCachePolicy.defaultConfig,
+                cacheRoot = File(context.applicationContext.cacheDir, VlcCachePolicy.CACHE_DIR_NAME),
+                source = upstream,
+                logger = { event, detail -> KuraPerf.log(event, detail) },
+            )
+            proxy.start()
+            proxy
+        } catch (t: Throwable) {
+            KuraPerf.log("CACHE_PROXY_ERROR", "stage=start ${KuraPerf.describeThrowable(t)}")
+            KuraPerf.log("CACHE_PROXY_FALLBACK", "fileId=${file.id} path=DIRECT reason=proxy-unavailable")
+            null
+        }
+    }
+
+    private fun stopCacheProxy() {
+        val proxy = cacheProxy
+        cacheProxy = null
+        cacheDiagnostics = null
+        if (proxy != null) {
+            runCatching { proxy.close() }.onFailure { t ->
+                KuraPerf.log("CACHE_PROXY_ERROR", "stage=stop ${KuraPerf.describeThrowable(t)}")
+            }
+        }
+    }
+
+    private fun pushCachePosition(sec: Double, dur: Double, reason: String, force: Boolean = false) {
+        val proxy = cacheProxy ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && reason != "SEEK" && now - lastCachePositionPushAt < 500L) return
+        lastCachePositionPushAt = now
+        runCatching { proxy.updatePlaybackPosition(sec, dur, reason) }
+    }
+
+    private fun armSeekTiming(targetSec: Double) {
+        seekTimingStartedAt = SystemClock.elapsedRealtime()
+        seekTimingTargetSec = targetSec
+        seekTimingLogged = false
+    }
+
+    private fun clearSeekTiming() {
+        seekTimingStartedAt = 0L
+        seekTimingTargetSec = null
+        seekTimingLogged = false
+    }
+
+    /** seek 后首个 Playing/TimeChanged 回报计时 (脱敏; 仅 DEBUG KuraPerf 输出)。 */
+    private fun maybeLogSeekFirstFrame(path: SourcePath, actualSec: Double?) {
+        if (seekTimingStartedAt <= 0L || seekTimingLogged) return
+        seekTimingLogged = true
+        val elapsed = SystemClock.elapsedRealtime() - seekTimingStartedAt
+        val snap = runCatching { cacheProxy?.snapshot() }.getOrNull()
+        KuraPerf.log(
+            "SEEK_FIRST_FRAME",
+            "path=$path targetSec=${KuraPerf.sec(seekTimingTargetSec ?: 0.0)}" +
+                " actualSec=${actualSec?.let { KuraPerf.sec(it) } ?: "unknown"} ms=$elapsed" +
+                " cachedAheadBytes=${snap?.cachedAheadBytes ?: -1}" +
+                " cachedAheadSec=${snap?.cachedAheadSec?.let { KuraPerf.sec(it) } ?: "unknown"}",
+        )
+        clearSeekTiming()
+    }
+
+    private fun updateCacheDiagnostics() {
+        val proxy = cacheProxy
+        cacheDiagnostics = if (proxy == null) null else runCatching { proxy.snapshot() }.getOrNull()
     }
 
     /* ---------- 音频焦点 ---------- */
@@ -505,6 +605,7 @@ class PlayerController(
     /** 播放信息面板打开时低频刷新 (只读端点; 旧端 404 静默为 null)。 */
     fun refreshPlaybackInfo() {
         sampleVlcStats()
+        updateCacheDiagnostics()
         val cfg = app.config ?: return
         val file = activeFile ?: return
         val token = playbackToken
@@ -535,9 +636,11 @@ class PlayerController(
             fileMedia = activeFile?.media,
             clientVideoTrack = clientVideoTrack,
             vlcVersion = vlcVersion,
+            networkCachingMs = VlcPlaybackPolicy.networkCachingMsFor(activePath),
             droppedFrames = droppedFrames,
             droppedKnown = droppedKnown,
             rebufferCount = rebufferCount,
+            cacheDiagnostics = runCatching { cacheProxy?.snapshot() }.getOrNull() ?: cacheDiagnostics,
         ),
     )
 
@@ -559,6 +662,8 @@ class PlayerController(
         )
         cancelPendingSeek()
         timelineDragState.cancel()
+        stopCacheProxy()
+        clearSeekTiming()
         if (flushPrevious) flushProgress(force = true)
         selectionJob?.cancel()
         selectionJob = null
@@ -642,6 +747,8 @@ class PlayerController(
         cancelPendingSeek()
         timelineDragState.cancel()
         timelinePreview = null
+        stopCacheProxy()
+        clearSeekTiming()
         val mp = ensureMediaPlayer()
         if (mp == null) {
             hasSource = false
@@ -678,21 +785,33 @@ class PlayerController(
         bufferedPositionSec = 0.0
         playIntent = autoPlay
 
-        val url = authUrl(
+        val mediaUrl = authUrl(
             cfg.baseUrl,
             cfg.token,
             PlaybackSourceLogic.playbackPath(file, path, start, currentSessionId),
         )
+        var playbackUrl = mediaUrl
+        var usingCacheProxy = false
+        if (path == SourcePath.DIRECT) {
+            val proxy = startDirectCacheProxy(cfg, file, start, currentDuration())
+            if (proxy != null) {
+                cacheProxy = proxy
+                cacheDiagnostics = runCatching { proxy.snapshot() }.getOrNull()
+                playbackUrl = proxy.localUrl
+                usingCacheProxy = true
+            }
+        }
         KuraPerf.log(
             "ATTEMPT_START",
             "fileId=${file.id} path=$path start=${KuraPerf.sec(start)} duration=${KuraPerf.sec(currentDuration())}" +
                 " autoPlay=$autoPlay rate=$rate hw=${VlcPlaybackPolicy.HW_DECODER_ENABLED}" +
-                " fastSeek=${VlcPlaybackPolicy.USE_FAST_SEEK} netCacheMs=${VlcPlaybackPolicy.NETWORK_CACHING_MS}" +
-                " session=$currentSessionId",
+                " fastSeek=${VlcPlaybackPolicy.USE_FAST_SEEK} netCacheMs=${VlcPlaybackPolicy.networkCachingMsFor(path)}" +
+                " proxy=$usingCacheProxy session=$currentSessionId",
         )
 
         val vlc = libVLC
         if (vlc == null || vlc.isReleased) {
+            stopCacheProxy()
             errorMessage = "libVLC 未初始化"
             isBuffering = false
             stopProgressTracking()
@@ -700,10 +819,10 @@ class PlayerController(
         }
         var createdMedia: Media? = null
         try {
-            val media = Media(vlc, Uri.parse(url))
+            val media = Media(vlc, Uri.parse(playbackUrl))
             createdMedia = media
             // 先加缓存选项再 setHWDecoderEnabled: 否则 libvlcjni 会补 1500ms 默认值。
-            VlcPlaybackPolicy.mediaOptions().forEach { media.addOption(it) }
+            VlcPlaybackPolicy.mediaOptions(path).forEach { media.addOption(it) }
             media.setHWDecoderEnabled(VlcPlaybackPolicy.HW_DECODER_ENABLED, VlcPlaybackPolicy.HW_DECODER_FORCE)
             mp.setMedia(media)
             // setMedia 已 retain; 释放本地这份引用, 由 MediaPlayer 持有。
@@ -711,6 +830,7 @@ class PlayerController(
             createdMedia = null
         } catch (t: Throwable) {
             runCatching { createdMedia?.release() }
+            stopCacheProxy()
             KuraPerf.log("VLC_MEDIA_ERROR", "path=$path ${KuraPerf.describeThrowable(t)}")
             errorMessage = "无法创建 libVLC 媒体"
             isBuffering = false
@@ -808,6 +928,11 @@ class PlayerController(
                     "path=$path absPos=${KuraPerf.sec(currentAbsPosition())} t=+${sinceAttemptMs()}ms",
                 )
                 maybeApplyPendingSeek(mp, path)
+                if (seekTimingStartedAt > 0L) {
+                    val actual = runCatching { mp.time }.getOrDefault(-1L)
+                        .takeIf { it >= 0L }?.div(1000.0)
+                    maybeLogSeekFirstFrame(path, actual)
+                }
                 runCatching { mp.setRate(rate) }
                 refreshVideoTrack(mp)
                 maybeResetFinishedOnStart()
@@ -880,6 +1005,9 @@ class PlayerController(
                         if (!ended && scrubTarget == null && timelinePreview == null && pendingSeekState.target == null) {
                             positionSec = if (dur > 0) sec.coerceIn(0.0, dur) else sec.coerceAtLeast(0.0)
                         }
+                        val requiringSeek = seekTimingStartedAt > 0L
+                        pushCachePosition(sec, dur, if (requiringSeek) "SEEK" else "PLAYBACK", force = requiringSeek)
+                        if (requiringSeek) maybeLogSeekFirstFrame(path, sec)
                         if (isBuffering && mp.playerState == VlcPlaybackPolicy.PLAYER_STATE_PLAYING) {
                             isBuffering = false
                         }
@@ -1039,12 +1167,14 @@ class PlayerController(
         val failurePos = captureSwitchPosition()
         positionSec = failurePos
         cancelPendingSeek()
+        clearSeekTiming()
         // 失败后先停掉旧输入/连接, 再做有界 HTTP 状态探测分类 (libVLC 事件本身不带状态码)。
         val mp = mediaPlayer
         if (mp != null && !mp.isReleased) {
             runCatching { mp.setEventListener(null) }
             runCatching { mp.stop() }
         }
+        stopCacheProxy()
         // 探测期间保持「缓冲中」提示, 避免用户误点播放; 探测结束后由回退/最终错误接管。
         isBuffering = true
         isPlaying = false
@@ -1136,6 +1266,7 @@ class PlayerController(
         cancelPendingSeek()
         isBuffering = false
         isPlaying = false
+        stopCacheProxy()
         errorMessage = if (attemptedOrder.size > 1) {
             PlaybackSourceLogic.combineFailureMessages(attemptedOrder.toList(), failureReasons)
         } else {
@@ -1302,6 +1433,8 @@ class PlayerController(
         }
         val resume = wasPlaying ?: playIntent
         val targetMs = VlcPlaybackPolicy.seekTimeMs(clamped, duration)
+        armSeekTiming(clamped)
+        pushCachePosition(clamped, duration, "SEEK", force = true)
         if (!mediaReady || !pendingStartApplied) {
             // 媒体还没就绪: 记下目标, 等 Playing/TimeChanged/LengthChanged 后应用。
             pendingStartMs = targetMs

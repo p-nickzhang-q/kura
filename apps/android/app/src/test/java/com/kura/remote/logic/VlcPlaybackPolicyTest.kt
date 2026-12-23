@@ -10,42 +10,60 @@ class VlcPlaybackPolicyTest {
     @Test
     fun cacheDefaultsAreBoundedAndValid() {
         val config = VlcPlaybackPolicy.cacheConfig
-        assertEquals(15_000, config.networkCachingMs)
+        // ADR 0027: 直连走本地回环缓存代理, VLC 网络缓存降到低延迟 2s; HLS 仍走网络用 4s。
+        assertEquals(2_000, config.directNetworkCachingMs)
+        assertEquals(4_000, config.hlsNetworkCachingMs)
         assertEquals(1_500, config.fileCachingMs)
-        assertEquals(15_000, config.liveCachingMs)
+        assertEquals(4_000, config.liveCachingMs)
+        assertEquals(2_000, VlcPlaybackPolicy.DIRECT_NETWORK_CACHING_MS)
+        assertEquals(4_000, VlcPlaybackPolicy.HLS_NETWORK_CACHING_MS)
+        assertEquals(2_000, VlcPlaybackPolicy.networkCachingMsFor(SourcePath.DIRECT))
+        assertEquals(4_000, VlcPlaybackPolicy.networkCachingMsFor(SourcePath.HLS))
+        assertEquals(2_000, VlcPlaybackPolicy.networkCachingMsFor(null))
         assertTrue(VlcPlaybackPolicy.isValidCache(config))
-        assertTrue(config.networkCachingMs in VlcPlaybackPolicy.MIN_CACHING_MS..VlcPlaybackPolicy.MAX_CACHING_MS)
-        assertTrue(config.liveCachingMs in VlcPlaybackPolicy.MIN_CACHING_MS..VlcPlaybackPolicy.MAX_CACHING_MS)
+        assertTrue(config.directNetworkCachingMs in VlcPlaybackPolicy.MIN_DIRECT_CACHING_MS..VlcPlaybackPolicy.MAX_DIRECT_CACHING_MS)
+        assertTrue(config.hlsNetworkCachingMs in VlcPlaybackPolicy.MIN_HLS_CACHING_MS..VlcPlaybackPolicy.MAX_HLS_CACHING_MS)
+        assertTrue(config.directNetworkCachingMs in 1_500..3_000)
+        assertTrue(config.hlsNetworkCachingMs in 3_000..5_000)
         assertTrue(config.fileCachingMs > 0)
     }
 
     @Test
     fun invalidCacheConfigsAreRejected() {
         val base = VlcPlaybackPolicy.cacheConfig
-        assertFalse(VlcPlaybackPolicy.isValidCache(base.copy(networkCachingMs = 9_999)))
-        assertFalse(VlcPlaybackPolicy.isValidCache(base.copy(networkCachingMs = 30_001)))
-        assertFalse(VlcPlaybackPolicy.isValidCache(base.copy(liveCachingMs = 0)))
-        assertFalse(VlcPlaybackPolicy.isValidCache(base.copy(liveCachingMs = 60_000)))
+        assertFalse(VlcPlaybackPolicy.isValidCache(base.copy(directNetworkCachingMs = 1_499)))
+        assertFalse(VlcPlaybackPolicy.isValidCache(base.copy(directNetworkCachingMs = 3_001)))
+        assertFalse(VlcPlaybackPolicy.isValidCache(base.copy(hlsNetworkCachingMs = 2_999)))
+        assertFalse(VlcPlaybackPolicy.isValidCache(base.copy(hlsNetworkCachingMs = 5_001)))
         assertFalse(VlcPlaybackPolicy.isValidCache(base.copy(fileCachingMs = 0)))
-        assertFalse(VlcPlaybackPolicy.isValidCache(base.copy(fileCachingMs = 20_000)))
+        assertFalse(VlcPlaybackPolicy.isValidCache(base.copy(fileCachingMs = 2_001)))
+        assertFalse(VlcPlaybackPolicy.isValidCache(base.copy(liveCachingMs = 1_000)))
+        assertFalse(VlcPlaybackPolicy.isValidCache(base.copy(liveCachingMs = 6_000)))
     }
 
     @Test
     fun libvlcArgsAndMediaOptionsCarryCacheAndFastSeekWithoutSecrets() {
         val args = VlcPlaybackPolicy.libvlcArgs()
         assertTrue(args.contains("--no-video-title-show"))
-        assertTrue(args.contains("--network-caching=15000"))
+        assertTrue(args.contains("--network-caching=2000"))
         assertTrue(args.contains("--file-caching=1500"))
-        assertTrue(args.contains("--live-caching=15000"))
+        assertTrue(args.contains("--live-caching=4000"))
 
-        val mediaOptions = VlcPlaybackPolicy.mediaOptions()
+        val directOptions = VlcPlaybackPolicy.mediaOptions(SourcePath.DIRECT)
         // 缓存选项必须显式存在, 避免 libvlcjni 的 setHWDecoderEnabled 补 1500ms 默认值
-        assertTrue(mediaOptions.contains(":network-caching=15000"))
-        assertTrue(mediaOptions.contains(":file-caching=1500"))
-        assertTrue(mediaOptions.contains(":live-caching=15000"))
-        assertTrue(mediaOptions.contains(":input-fast-seek"))
+        assertTrue(directOptions.contains(":network-caching=2000"))
+        assertTrue(directOptions.contains(":file-caching=1500"))
+        assertTrue(directOptions.contains(":live-caching=2000"))
+        assertTrue(directOptions.contains(":input-fast-seek"))
+
+        val hlsOptions = VlcPlaybackPolicy.mediaOptions(SourcePath.HLS)
+        assertTrue(hlsOptions.contains(":network-caching=4000"))
+        assertTrue(hlsOptions.contains(":file-caching=1500"))
+        assertTrue(hlsOptions.contains(":live-caching=4000"))
+        assertTrue(hlsOptions.contains(":input-fast-seek"))
+
         // 选项里不出现 URL/token/路径
-        val joined = (args + mediaOptions).joinToString(" ")
+        val joined = (args + directOptions + hlsOptions).joinToString(" ")
         assertFalse(joined.contains("http"))
         assertFalse(joined.contains("token"))
         assertFalse(joined.contains("/video/"))
@@ -99,10 +117,10 @@ class VlcPlaybackPolicyTest {
 
     @Test
     fun labelsAreReadableAndDoNotExposeSensitiveData() {
-        assertEquals("15 秒（network-caching）", VlcPlaybackPolicy.networkCachingLabel())
-        assertEquals("12 秒（network-caching）", VlcPlaybackPolicy.networkCachingLabel(12_000))
+        assertEquals("2 秒（network-caching）", VlcPlaybackPolicy.networkCachingLabel())
+        assertEquals("4 秒（network-caching）", VlcPlaybackPolicy.networkCachingLabel(4_000))
         assertEquals("500 毫秒（network-caching）", VlcPlaybackPolicy.networkCachingLabel(500))
-        assertEquals("15 秒（network-caching）", VlcPlaybackPolicy.networkCachingLabel(-1))
+        assertEquals("2 秒（network-caching）", VlcPlaybackPolicy.networkCachingLabel(-1))
         // libvlc 播放器状态常量与 libvlc_state_t 对齐 (用于结束/暂停判断)
         assertEquals(0, VlcPlaybackPolicy.PLAYER_STATE_NOTHING_SPECIAL)
         assertEquals(3, VlcPlaybackPolicy.PLAYER_STATE_PLAYING)

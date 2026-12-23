@@ -106,6 +106,7 @@ class PlaybackDiagnosticsTest {
                 droppedFrames = 3,
                 droppedKnown = true,
                 rebufferCount = 2,
+                networkCachingMs = VlcPlaybackPolicy.HLS_NETWORK_CACHING_MS,
             ),
         )
         assertEquals("HLS · 全转码", map["实际路径"])
@@ -120,7 +121,10 @@ class PlaybackDiagnosticsTest {
         assertEquals("HEVC 1920×1080", map["客户端视频轨"])
         assertTrue(map["解码策略"]!!.contains("MediaCodec 硬件优先"))
         assertTrue(map["解码策略"]!!.contains("实际解码器 libVLC 不公开"))
-        assertEquals("15 秒（network-caching）", map["网络缓存"])
+        assertEquals("4 秒（network-caching）", map["网络缓存"])
+        assertTrue(map["缓存策略"]!!.contains("不适用"))
+        assertTrue(map["缓存范围"]!!.contains("不适用"))
+        assertTrue(map["缓存命中/回源"]!!.contains("不适用"))
         assertEquals("未知（libVLC 不提供前方缓冲秒数）", map["缓冲"])
         assertEquals("3 帧", map["掉帧"])
         assertEquals("2 次", map["重缓冲"])
@@ -153,6 +157,9 @@ class PlaybackDiagnosticsTest {
         assertEquals("未知（尚未解析到视频轨）", map["客户端视频轨"])
         assertEquals("未知（libVLC 未提供统计）", map["掉帧"])
         assertEquals("0 次", map["重缓冲"])
+        assertEquals("2 秒（network-caching）", map["网络缓存"])
+        assertEquals("未启用（直连 / 本地缓存代理不可用）", map["缓存策略"])
+        assertTrue(map["缓存范围"]!!.contains("未知"))
         val joined = map.values.joinToString(" ")
         assertFalse(joined.contains("http"))
         assertFalse(joined.contains("token"))
@@ -205,6 +212,66 @@ class PlaybackDiagnosticsTest {
         assertEquals("libVLC（版本未知）", PlaybackDiagnostics.vlcVersionText("   "))
         assertEquals("libVLC 3.0.25", PlaybackDiagnostics.vlcVersionText("3.0.25\n"))
         assertEquals(40 + "libVLC ".length, PlaybackDiagnostics.vlcVersionText("v".repeat(80)).length)
+    }
+
+    @Test
+    fun directCacheRowsReportHonestAheadBytesAndSecondsOrUnknown() {
+        val readyCache = VlcCachePolicy.CacheDiagnostics(
+            ready = true,
+            strategyLabel = VlcCachePolicy.strategyLabel(),
+            cachedAheadBytes = 60L * 1024 * 1024,
+            cachedAheadSec = 88.5,
+            totalCachedBytes = 70L * 1024 * 1024,
+            maxCacheBytes = 512L * 1024 * 1024,
+            windowStartByte = 100,
+            windowEndByte = 300,
+            fileSize = 400,
+            servedHitBytes = 12L * 1024 * 1024,
+            servedMissBytes = 3L * 1024 * 1024,
+            upstreamBytes = 40L * 1024 * 1024,
+            prefetchBytes = 35L * 1024 * 1024,
+            upstreamRequests = 4,
+        )
+        val map = rows(
+            PlaybackDiagnosticsInput(
+                activePath = SourcePath.DIRECT,
+                hasSource = true,
+                cacheDiagnostics = readyCache,
+            ),
+        )
+        assertTrue(map["缓存策略"]!!.contains("本地磁盘缓存代理"))
+        assertTrue(map["缓存策略"]!!.contains("分块 1 MB"))
+        assertTrue(map["缓存策略"]!!.contains("预读 90 秒 / 回看 30 秒"))
+        assertTrue(map["缓存范围"]!!.contains("88.5 秒"))
+        assertTrue(map["缓存范围"]!!.contains("60 MB"))
+        assertTrue(map["缓存范围"]!!.contains("70 MB"))
+        assertTrue(map["缓存范围"]!!.contains("512 MB"))
+        assertTrue(map["缓存命中/回源"]!!.contains("12 MB"))
+        assertTrue(map["缓存命中/回源"]!!.contains("3 MB"))
+        assertTrue(map["缓存命中/回源"]!!.contains("4 次"))
+        assertTrue(map["缓存命中/回源"]!!.contains("35 MB"))
+
+        // 时长未知: 不伪造秒数
+        val unknownSec = readyCache.copy(cachedAheadSec = null)
+        val map2 = rows(
+            PlaybackDiagnosticsInput(activePath = SourcePath.DIRECT, hasSource = true, cacheDiagnostics = unknownSec),
+        )
+        assertTrue(map2["缓存范围"]!!.contains("时长未知，无法换算秒数"))
+
+        // 未就绪: 诚实显示未知
+        val notReady = VlcCachePolicy.CacheDiagnostics(ready = false, strategyLabel = VlcCachePolicy.strategyLabel())
+        val map3 = rows(
+            PlaybackDiagnosticsInput(activePath = SourcePath.DIRECT, hasSource = true, cacheDiagnostics = notReady),
+        )
+        assertTrue(map3["缓存范围"]!!.contains("未知（尚未建立缓存窗口）"))
+        assertTrue(map3["缓存命中/回源"]!!.contains("未知（尚未建立缓存窗口）"))
+
+        // 面板不泄露 URL/token/本地路径
+        val joined = (map.values + map2.values + map3.values).joinToString(" ")
+        assertFalse(joined.contains("http"))
+        assertFalse(joined.contains("token"))
+        assertFalse(joined.contains("/video/"))
+        assertFalse(joined.contains("/hls/"))
     }
 
     @Test
