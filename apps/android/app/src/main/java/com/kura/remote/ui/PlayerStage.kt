@@ -107,7 +107,6 @@ fun PlayerStage(
     item: ItemDetail,
     modifier: Modifier = Modifier,
     fullscreen: Boolean = false,
-    onExit: (() -> Unit)? = null,
 ) {
     val density = LocalDensity.current
     val thresholdPx = with(density) { PlaybackLogic.SCRUB_DRAG_THRESHOLD_DP.dp.toPx().toDouble() }
@@ -276,25 +275,7 @@ fun PlayerStage(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (onExit != null) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(KuraColors.Glass)
-                                        .border(1.dp, KuraColors.Line, RoundedCornerShape(12.dp))
-                                        .clickable(onClickLabel = "退出播放") { onExit() },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    KuraIcon(KuraIconKind.Back, 20.dp, KuraColors.Text)
-                                }
-                            }
-                            LivePill(controller)
-                        }
+                        LivePill(controller)
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),

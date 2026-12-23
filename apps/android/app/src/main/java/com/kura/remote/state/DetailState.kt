@@ -20,7 +20,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -39,7 +38,6 @@ class DetailState(private val app: AppState, val key: String) {
     var capabilities by mutableStateOf<ServerCapabilities?>(null)
 
     private var loadSeq = 0
-    private var refreshSeq = 0
     // 单调递增的本地时间戳: 手机与电脑时钟有偏差时也能保证乐观更新不被旧值覆盖。
     private var maxUpdatedAt = 0L
 
@@ -166,31 +164,8 @@ class DetailState(private val app: AppState, val key: String) {
         }
     }
 
-    /**
-     * 从 WebView 播放页返回后从服务端刷新进度/已看/续播并同步列表卡片。
-     * 稍等页面的 sendBeacon 进度请求落库后再拉取，避免刚关页就读到旧进度；失败保留当前已显示状态。
-     */
-    fun refreshAfterPlayback() {
-        val cfg = app.config ?: return
-        val seq = ++refreshSeq
-        scope.launch {
-            delay(300)
-            val fresh = withContext(Dispatchers.IO) {
-                runCatching { KuraApi(cfg).fetchItem(key) }.getOrNull()
-            } ?: return@launch
-            if (seq != refreshSeq) return@launch
-            item = fresh
-            files = fresh.files
-            loading = false
-            error = null
-            val summary = PlaybackLogic.computePlaybackSummary(fresh.files)
-            app.library?.applyProgressToItem(key, summary)
-        }
-    }
-
     fun dispose() {
         loadSeq++
-        refreshSeq++
         scope.cancel()
     }
 }

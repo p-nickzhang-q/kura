@@ -303,12 +303,6 @@ WSL 里指向宿主机 Clash 要用网关地址，`auto` 会自动探测。
 不会被结束，只给 PID/进程名或 `netsh` 保留端口提示。关闭开关、退出或关窗会释放监听，启停串行不遗留连接。
 细节见 [ADR 0012](docs/ADR/0012-手机局域网播放.md) 与 [ADR 0022](docs/ADR/0022-局域网播放端口固定范围与旧进程清理.md)。
 
-安卓 App（`apps/android`）的播放页自 [ADR 0025](docs/ADR/0025-安卓WebView网页播放页.md) 起改用受控全屏 WebView
-加载电脑端现有网页播放器的 `embed=1&item=<key>&file=<id>&start=<秒>&autoplay=1` 模式（MSE + `/transcode` fMP4，
-与网页端同引擎）；列表、详情、设置保持原生 Compose，原生 ExoPlayer/HLS/progressive 保留为旧版电脑端、
-页面加载失败/桥超时或用户选择时的降级路径。普通浏览器不带 `embed=1` 时网页行为不变；
-`/api/capabilities` 新增 `embedPlayer: true` 供 App 判断旧端兼容。
-
 ## 任务与日志
 
 批量操作会留下一条任务记录（进度、失败数、中断状态），关掉软件后仍能查到并重试：

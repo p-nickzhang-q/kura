@@ -51,14 +51,12 @@ class KuraApi(private val config: ServerConfig) {
         val text = request("GET", "/api/capabilities")
         val json = parseJson(text)
         val hasHls = json.has("hls") && !json.isNull("hls")
-        val hasEmbedPlayer = json.has("embedPlayer") && !json.isNull("embedPlayer")
         return ServerCapabilities(
             ffmpeg = json.optBoolean("ffmpeg", false),
             ffprobe = json.optBoolean("ffprobe", false),
             transcode = json.optBoolean("transcode", false),
             duration = json.optBoolean("duration", false),
             hls = if (hasHls) json.optBoolean("hls", false) else null,
-            embedPlayer = if (hasEmbedPlayer) json.optBoolean("embedPlayer", false) else null,
         )
     }
 
