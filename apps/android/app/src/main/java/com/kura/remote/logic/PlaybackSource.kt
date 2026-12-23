@@ -1,24 +1,21 @@
 package com.kura.remote.logic
 
 import com.kura.remote.data.MediaFile
-import com.kura.remote.data.MediaInfo
 import com.kura.remote.data.ServerCapabilities
 import java.util.Locale
 
-/** 播放器质量标签选择: 自动（推荐）/ 原画直连 / 兼容转码；HLS 仅 DEBUG 测试构建可见。 */
+/** 播放器质量标签选择: 自动（推荐）/ 原画直连 / 兼容转码。 */
 enum class PlaybackPreference(val label: String) {
     AUTO("自动（推荐）"),
     DIRECT("原画直连"),
     TRANSCODE("兼容转码"),
-    /** 仅 BuildConfig.DEBUG 可见/生效: 强制走现有 2s HLS 分段，供真机对比流式转码。 */
-    HLS("强制 HLS 2s（调试）"),
 }
 
-/** 真正落到 HTTP 的播放路径。 */
+/** 真正落到 HTTP 的播放路径 (ADR 0026: libVLC 原生播放内核)。 */
 enum class SourcePath {
+    /** `/video/:id` 原文件 HTTP Range 直连 (libVLC 解复用 + 硬/软解, HEVC Main10/MKV 等)。 */
     DIRECT,
-    /** 服务端 `/transcode?start=` 的 fMP4 渐进流（ADR 0024，原生 ExoPlayer 边转边播）。 */
-    PROGRESSIVE,
+    /** `/hls/:id/index.m3u8` 服务端 2 秒分段转码 (兼容转码 / 自动回退 / 旧端兼容)。 */
     HLS,
 }
 
@@ -36,46 +33,11 @@ data class PlaybackFailure(
     val statusCode: Int? = null,
 )
 
-/** 设备解码能力快照 (由 Android MediaCodecList 异步探测转换而来, 单测可直接构造)。 */
-data class VideoDecoderCapability(
-    val codec: String,
-    val profiles: Set<String> = emptySet(),
-    val bitDepths: Set<Int> = setOf(8),
-    val maxWidth: Int? = null,
-    val maxHeight: Int? = null,
-)
-
-data class DeviceDecodeProfile(
-    val probed: Boolean = false,
-    val video: List<VideoDecoderCapability> = emptyList(),
-    val audioCodecs: Set<String> = emptySet(),
-    val containers: Set<String> = emptySet(),
-) {
-    companion object {
-        val UNKNOWN = DeviceDecodeProfile(probed = false)
-    }
-}
-
-sealed class DirectCompatibility {
-    data object Compatible : DirectCompatibility()
-    data object Unknown : DirectCompatibility()
-    data class Incompatible(val reason: String) : DirectCompatibility()
-}
-
 sealed class HlsAvailability {
     data object Available : HlsAvailability()
     /** 0.6.75/.76 已有 HLS 路由但 /api/item 没新字段: 允许尝试, 失败自动回原画。 */
     data object LegacyUnknown : HlsAvailability()
     data class Unavailable(val reasonCode: String) : HlsAvailability()
-}
-
-/**
- * `/transcode/:id?start=` 流式转码（fMP4 渐进流）可用性。
- * 只依赖电脑端 ffmpeg 与文件存在（0.6.72+ 已支持该路由，不需要 ffprobe/时长）。
- */
-sealed class ProgressiveAvailability {
-    data object Available : ProgressiveAvailability()
-    data class Unavailable(val reasonCode: String) : ProgressiveAvailability()
 }
 
 sealed class SourceDecision {
@@ -94,186 +56,6 @@ data class QualityOption(
 
 /** 纯逻辑播放源选择 / 回退 / 文案口径, 不依赖 Android 框架, JVM 单测覆盖。 */
 object PlaybackSourceLogic {
-
-    fun normalizeVideoCodec(raw: String?): String {
-        val v = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        return when (v) {
-            "h264", "avc", "avc1", "x264" -> "h264"
-            "hevc", "h265", "hvc1", "hev1", "x265" -> "hevc"
-            "vp9", "vp09" -> "vp9"
-            "av1", "av01" -> "av1"
-            "mpeg4", "mp4v" -> "mpeg4"
-            "mpeg2video", "mpeg2" -> "mpeg2"
-            else -> v
-        }
-    }
-
-    fun normalizeAudioCodec(raw: String?): String {
-        val a = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        return when {
-            a.isEmpty() -> ""
-            a == "aac" || a.startsWith("mp4a") -> "aac"
-            a == "mp3" || a == "mp3float" -> "mp3"
-            a == "ac3" || a == "ac-3" -> "ac3"
-            a == "eac3" || a == "e-ac-3" -> "eac3"
-            a.startsWith("pcm") -> "pcm"
-            else -> a
-        }
-    }
-
-    fun normalizeContainer(fileName: String): String? {
-        val dot = fileName.lastIndexOf('.')
-        if (dot <= 0 || dot == fileName.length - 1) return null
-        val ext = fileName.substring(dot + 1).lowercase(Locale.ROOT)
-            .takeWhile { it.isLetterOrDigit() }
-        if (ext.isEmpty()) return null
-        return when (ext) {
-            "m4v", "mov" -> "mp4"
-            "m2ts", "m2t", "mts" -> "ts"
-            else -> ext
-        }
-    }
-
-    fun normalizeProfile(videoCodec: String, raw: String?): String? {
-        val text = raw?.trim()?.lowercase(Locale.ROOT)?.replace(Regex("\\s+"), " ") ?: return null
-        if (text.isEmpty()) return null
-        val compact = text.replace(" ", "").replace("-", "").replace("_", "")
-        return when (normalizeVideoCodec(videoCodec)) {
-            "hevc" -> when {
-                compact.contains("main10") -> "main10"
-                compact.contains("mainstill") -> "mainstill"
-                compact.startsWith("main") -> "main"
-                else -> compact
-            }
-            "h264" -> when {
-                compact.contains("high444") || compact.contains("high4:4:4") -> "high444"
-                compact.contains("high422") || compact.contains("high4:2:2") -> "high422"
-                compact.contains("high10") -> "high10"
-                compact.contains("high") -> "high"
-                compact.contains("baseline") -> "baseline"
-                compact.contains("main") -> "main"
-                compact.contains("extended") -> "extended"
-                else -> compact
-            }
-            "vp9" -> when {
-                compact.contains("profile3") -> "profile3"
-                compact.contains("profile2") -> "profile2"
-                compact.contains("profile1") -> "profile1"
-                compact.contains("profile0") -> "profile0"
-                else -> compact
-            }
-            "av1" -> when {
-                compact.contains("main10") -> "main10"
-                compact.contains("professional") -> "professional"
-                compact.contains("high") -> "high"
-                compact.contains("main") -> "main"
-                else -> compact
-            }
-            else -> compact
-        }
-    }
-
-    fun bitDepthOf(media: MediaInfo): Int? {
-        val fmt = media.pixFmt?.trim()?.lowercase(Locale.ROOT) ?: return null
-        if (fmt.isEmpty()) return null
-        if (fmt.contains("12")) return 12
-        if (fmt.contains("10") || fmt.startsWith("p010")) return 10
-        return 8
-    }
-
-    private fun displayCodec(codec: String): String = when (codec) {
-        "h264" -> "H.264"
-        "hevc" -> "HEVC"
-        "vp9" -> "VP9"
-        "av1" -> "AV1"
-        "mpeg4" -> "MPEG-4"
-        "mpeg2" -> "MPEG-2"
-        else -> codec.uppercase(Locale.ROOT)
-    }
-
-    private fun displayAudio(codec: String): String = when (codec) {
-        "aac" -> "AAC"
-        "mp3" -> "MP3"
-        "ac3" -> "AC-3"
-        "eac3" -> "E-AC-3"
-        else -> codec.uppercase(Locale.ROOT)
-    }
-
-    private fun profileAllowed(codec: String, profile: String, supported: Set<String>): Boolean {
-        if (supported.isEmpty()) return true
-        if (profile in supported) return true
-        return when (codec) {
-            "h264" -> when (profile) {
-                "baseline" -> supported.any { it in setOf("baseline", "main", "high", "high10", "high422", "high444") }
-                "main" -> supported.any { it in setOf("main", "high", "high10", "high422", "high444") }
-                "high" -> supported.any { it in setOf("high", "high10", "high422", "high444") }
-                else -> false
-            }
-            "hevc" -> when (profile) {
-                "main" -> "main" in supported || "main10" in supported
-                "main10" -> "main10" in supported
-                else -> false
-            }
-            "vp9" -> when (profile) {
-                "profile0" -> supported.any { it in setOf("profile0", "profile1", "profile2", "profile3") }
-                "profile1" -> supported.any { it in setOf("profile1", "profile2", "profile3") }
-                "profile2" -> supported.any { it in setOf("profile2", "profile3") }
-                else -> profile in supported
-            }
-            "av1" -> when (profile) {
-                "main" -> supported.any { it in setOf("main", "main10", "high", "professional") }
-                "main10" -> supported.any { it in setOf("main10", "high", "professional") }
-                else -> profile in supported
-            }
-            else -> false
-        }
-    }
-
-    /** 按设备真实解码能力评估原文件能否直连: 容器 + 视频编码/profile/位深/尺寸 + 音频。 */
-    fun evaluateDirectCompatibility(
-        media: MediaInfo?,
-        fileName: String,
-        device: DeviceDecodeProfile,
-    ): DirectCompatibility {
-        if (!device.probed) return DirectCompatibility.Unknown
-        val container = normalizeContainer(fileName)
-        if (container != null && device.containers.isNotEmpty() && container !in device.containers) {
-            return DirectCompatibility.Incompatible("设备不支持 .$container 容器")
-        }
-        if (media == null) return DirectCompatibility.Unknown
-        val videoCodec = normalizeVideoCodec(media.videoCodec)
-        if (videoCodec.isNotEmpty()) {
-            val cap = device.video.firstOrNull { normalizeVideoCodec(it.codec) == videoCodec }
-                ?: return DirectCompatibility.Incompatible("设备没有 ${displayCodec(videoCodec)} 解码器")
-            val depth = bitDepthOf(media)
-            if (depth != null && cap.bitDepths.isNotEmpty() && depth !in cap.bitDepths) {
-                return DirectCompatibility.Incompatible("设备不支持 ${displayCodec(videoCodec)} ${depth}-bit 解码")
-            }
-            val profile = normalizeProfile(videoCodec, media.profile)
-            if (profile != null && cap.profiles.isNotEmpty() && !profileAllowed(videoCodec, profile, cap.profiles)) {
-                val label = media.profile?.trim()?.ifEmpty { profile } ?: profile
-                return DirectCompatibility.Incompatible("设备不支持 ${displayCodec(videoCodec)} $label 解码")
-            }
-            val width = media.width
-            val height = media.height
-            val maxWidth = cap.maxWidth
-            val maxHeight = cap.maxHeight
-            if (width != null && height != null && width > 0 && height > 0 &&
-                maxWidth != null && maxHeight != null && maxWidth > 0 && maxHeight > 0 &&
-                (width > maxWidth || height > maxHeight)
-            ) {
-                return DirectCompatibility.Incompatible(
-                    "分辨率 ${width}×${height} 超出设备解码上限 ${maxWidth}×${maxHeight}",
-                )
-            }
-        }
-        val audio = normalizeAudioCodec(media.audioCodec)
-        if (audio.isNotEmpty() && device.audioCodecs.isNotEmpty() && audio !in device.audioCodecs) {
-            return DirectCompatibility.Incompatible("设备不支持音频编码 ${displayAudio(audio)}")
-        }
-        if (videoCodec.isEmpty() && audio.isEmpty()) return DirectCompatibility.Unknown
-        return DirectCompatibility.Compatible
-    }
 
     /**
      * 服务端单文件 HLS 能力:
@@ -309,72 +91,6 @@ object PlaybackSourceLogic {
         return null
     }
 
-    /**
-     * 流式转码（`/transcode/:id?start=`，0.6.72+）可用性:
-     * - 新版 `/api/capabilities` 明确 ffmpeg/transcode 才可用；缺 ffprobe/duration 不影响流式转码；
-     * - 文件被移动/缺失（hlsReason=file-missing）或声明缺 ffmpeg -> 不可用；
-     * - 旧端字段缺失/capabilities 不可用: 只要旧端声明可转码或可尝试 HLS（0.6.75+ 必有 `/transcode`）就允许尝试，
-     *   运行时 404/503 再由有界回退处理。
-     */
-    fun resolveProgressiveAvailability(
-        file: MediaFile?,
-        capabilities: ServerCapabilities?,
-        hls: HlsAvailability? = null,
-    ): ProgressiveAvailability {
-        if (file == null) return ProgressiveAvailability.Unavailable("no-file")
-        val reason = file.hlsReason
-        if (file.hls == false && (reason == "ffmpeg-missing" || reason == "file-missing")) {
-            return ProgressiveAvailability.Unavailable(reason)
-        }
-        if (capabilities != null) {
-            if (!capabilities.ffmpeg) return ProgressiveAvailability.Unavailable("ffmpeg-missing")
-            if (!capabilities.transcode) return ProgressiveAvailability.Unavailable("legacy-transcode-disabled")
-            return ProgressiveAvailability.Available
-        }
-        if (hls is HlsAvailability.Unavailable) {
-            when (hls.reasonCode) {
-                "ffmpeg-missing" -> return ProgressiveAvailability.Unavailable("ffmpeg-missing")
-                "file-missing" -> return ProgressiveAvailability.Unavailable("file-missing")
-                "legacy-transcode-disabled" -> return ProgressiveAvailability.Unavailable("legacy-transcode-disabled")
-                else -> Unit
-            }
-        }
-        if (file.transcode || file.hls == true) return ProgressiveAvailability.Available
-        if (file.hls == false) {
-            return when (reason) {
-                // ffprobe 缺失/时长未知只挡 HLS 分段，流式转码只依赖 ffmpeg 与文件。
-                "ffprobe-missing", "duration-unknown" -> ProgressiveAvailability.Available
-                null -> ProgressiveAvailability.Available
-                else -> ProgressiveAvailability.Unavailable(reason)
-            }
-        }
-        if (hls is HlsAvailability.Available || hls is HlsAvailability.LegacyUnknown) {
-            return ProgressiveAvailability.Available
-        }
-        return if (file.directPlay) {
-            ProgressiveAvailability.Unavailable("legacy-transcode-unknown")
-        } else {
-            ProgressiveAvailability.Unavailable("legacy-transcode-disabled")
-        }
-    }
-
-    fun progressiveUnavailableMessage(reasonCode: String, capabilities: ServerCapabilities?): String {
-        return when (reasonCode) {
-            "ffmpeg-missing" -> "电脑端缺少 ffmpeg，无法流式转码"
-            "ffprobe-missing" -> "电脑端缺少 ffprobe，无法读取时长/分段转码"
-            "file-missing" -> "视频文件不在库中或已被移动，无法转码"
-            "duration-unknown" -> "无法读取视频时长，无法分段转码"
-            "legacy-transcode-disabled" -> "电脑端未启用转码（缺少 ffmpeg 或旧版未声明能力）"
-            "legacy-transcode-unknown" -> "旧版电脑端无法确认是否支持流式转码"
-            "no-file" -> "尚未选择文件"
-            else -> {
-                val capsReason = hlsReasonFromCaps(capabilities)
-                if (capsReason != null) progressiveUnavailableMessage(capsReason, capabilities)
-                else "电脑端未启用流式转码（/transcode）"
-            }
-        }
-    }
-
     fun hlsUnavailableMessage(reasonCode: String, capabilities: ServerCapabilities?): String {
         return when (reasonCode) {
             "ffmpeg-missing" -> "电脑端缺少 ffmpeg，无法转码"
@@ -396,70 +112,39 @@ object PlaybackSourceLogic {
     }
 
     /**
-     * 默认自动模式选源:
-     * - 原画优先: 设备能解码原文件就直连 (不套用浏览器 directPlay 规则);
-     * - 设备明确不能解码且可转码 -> 优先流式转码（/transcode fMP4），否则 HLS 分段；都不可用仍尝试原文件；
-     * - 旧端没有编码信息时沿用原有字段语义 (!directPlay && transcode 需要转码), 失败由会话回退兜底;
-     * - 无转码可用仍尝试原文件。
+     * 默认自动模式选源 (ADR 0026, 对齐 VidHub 的 libVLC 路线):
+     * - 自动 = **原画直连优先** (`/video/:id`)：libVLC 自带解复用/解码器，HEVC Main10 / MKV / RMVB
+     *   等原文件都直接播，硬件解码优先、失败自动回退软件；
+     * - 原画解码/解析失败时由会话回退到兼容转码 HLS（若电脑端可用/旧端可尝试），每条路径每会话最多一次；
+     * - 手动「原画直连」= 强制原画不自动切换；
+     * - 手动「兼容转码」= HLS 2s 分段（不可用则禁用并说明原因）；
+     * - 旧端/无 ffmpeg 时自动仍可播原文件。
      */
     fun chooseInitialPath(
         file: MediaFile,
         preference: PlaybackPreference,
-        device: DeviceDecodeProfile,
         hls: HlsAvailability,
-        progressive: ProgressiveAvailability = resolveProgressiveAvailability(file, null, hls),
-        debugHlsEnabled: Boolean = false,
     ): SourceDecision {
-        val progressiveOk = progressive !is ProgressiveAvailability.Unavailable
-        val hlsOk = hls !is HlsAvailability.Unavailable
-        when (preference) {
-            PlaybackPreference.DIRECT -> return SourceDecision.Play(SourcePath.DIRECT)
-            PlaybackPreference.HLS -> {
-                if (!debugHlsEnabled) return SourceDecision.Unavailable("debug-only")
-                if (hls is HlsAvailability.Unavailable) return SourceDecision.Unavailable(hls.reasonCode)
-                return SourceDecision.Play(SourcePath.HLS)
-            }
+        return when (preference) {
+            PlaybackPreference.DIRECT -> SourceDecision.Play(SourcePath.DIRECT)
             PlaybackPreference.TRANSCODE -> {
-                if (progressiveOk) return SourceDecision.Play(SourcePath.PROGRESSIVE)
-                if (hlsOk) return SourceDecision.Play(SourcePath.HLS)
-                val reason = (progressive as? ProgressiveAvailability.Unavailable)?.reasonCode
-                    ?: (hls as HlsAvailability.Unavailable).reasonCode
-                return SourceDecision.Unavailable(reason)
-            }
-            PlaybackPreference.AUTO -> {}
-        }
-        val compat = evaluateDirectCompatibility(file.media, file.name, device)
-        if (compat is DirectCompatibility.Incompatible) {
-            return when {
-                progressiveOk -> SourceDecision.Play(SourcePath.PROGRESSIVE)
-                hlsOk -> SourceDecision.Play(SourcePath.HLS)
-                else -> SourceDecision.Play(SourcePath.DIRECT)
-            }
-        }
-        if (compat is DirectCompatibility.Compatible) {
-            return SourceDecision.Play(SourcePath.DIRECT)
-        }
-        // Unknown: 无媒体信息 (旧端/探测失败) 时按旧字段判断, 需要转码时优先流式转码。
-        if (file.media == null) {
-            if (!file.directPlay && (file.transcode || hlsOk)) {
-                return when {
-                    progressiveOk -> SourceDecision.Play(SourcePath.PROGRESSIVE)
-                    hlsOk -> SourceDecision.Play(SourcePath.HLS)
-                    else -> SourceDecision.Play(SourcePath.DIRECT)
+                if (hls is HlsAvailability.Unavailable) {
+                    SourceDecision.Unavailable(hls.reasonCode)
+                } else {
+                    SourceDecision.Play(SourcePath.HLS)
                 }
             }
-            return SourceDecision.Play(SourcePath.DIRECT)
+            PlaybackPreference.AUTO -> SourceDecision.Play(SourcePath.DIRECT)
         }
-        return SourceDecision.Play(SourcePath.DIRECT)
     }
 
     /**
      * 失败后是否切到另一条路径 (每条路径每会话最多一次, 防循环):
-     * - 网络错误/未知错误不切 (各路径共享同一网络);
-     * - 原画解码/解析失败 -> 优先流式转码，其次 HLS;
-     * - 流式转码失败 (HTTP/解析/解码) -> 先试 HLS，自动模式再兜底原画；手动「兼容转码」允许在两条转码传输间回退，但不擅自切原画;
-     * - HLS 失败 (HTTP 404/503、解析/解码) -> 未试过且可用的流式转码，或自动模式回原画；
-     * - 强制原画永不自动切换。
+     * - 网络错误/未知错误不切 (两条路径共享同一网络/同一服务端);
+     * - 自动模式: 原画解码/解析/HTTP 失败 → 兼容转码 HLS (可用/旧端可尝试且未试过);
+     *   HLS 失败 → 原画 (未试过); 都试过就报错, 不回切;
+     * - 手动「原画直连」/「兼容转码」不自动切换 (强制所选路径, 失败给可读原因);
+     * - HLS 明确不可用 (缺 ffmpeg/ffprobe/文件缺失/旧端探测 404) 时原画失败不再回退。
      */
     fun decideFallback(
         current: SourcePath,
@@ -467,41 +152,33 @@ object PlaybackSourceLogic {
         preference: PlaybackPreference,
         hls: HlsAvailability,
         attempted: Set<SourcePath>,
-        progressive: ProgressiveAvailability = ProgressiveAvailability.Unavailable("not-specified"),
     ): SourcePath? {
-        if (preference == PlaybackPreference.DIRECT || preference == PlaybackPreference.HLS) return null
+        if (preference != PlaybackPreference.AUTO) return null
         if (failure.kind == FailureKind.NETWORK || failure.kind == FailureKind.OTHER) return null
-        val progressiveOk = progressive !is ProgressiveAvailability.Unavailable
         val hlsOk = hls !is HlsAvailability.Unavailable
-        fun nextProgressive(): SourcePath? =
-            if (progressiveOk && SourcePath.PROGRESSIVE !in attempted) SourcePath.PROGRESSIVE else null
         fun nextHls(): SourcePath? =
             if (hlsOk && SourcePath.HLS !in attempted) SourcePath.HLS else null
         fun nextDirect(): SourcePath? =
             if (SourcePath.DIRECT !in attempted) SourcePath.DIRECT else null
         return when (current) {
-            SourcePath.DIRECT -> {
-                if (failure.kind != FailureKind.DECODE && failure.kind != FailureKind.PARSE) return null
-                nextProgressive() ?: nextHls()
-            }
-            SourcePath.PROGRESSIVE -> {
-                if (failure.kind != FailureKind.HTTP && failure.kind != FailureKind.DECODE &&
-                    failure.kind != FailureKind.PARSE
-                ) return null
-                val hlsNext = nextHls()
-                if (hlsNext != null) hlsNext
-                else if (preference == PlaybackPreference.AUTO) nextDirect()
-                else null
-            }
-            SourcePath.HLS -> {
-                if (failure.kind != FailureKind.HTTP && failure.kind != FailureKind.DECODE &&
-                    failure.kind != FailureKind.PARSE
-                ) return null
-                val progressiveNext = nextProgressive()
-                if (progressiveNext != null) progressiveNext
-                else if (preference == PlaybackPreference.AUTO) nextDirect()
-                else null
-            }
+            SourcePath.DIRECT -> nextHls()
+            SourcePath.HLS -> nextDirect()
+        }
+    }
+
+    /**
+     * 失败后探测 HTTP 状态码的分类:
+     * - 探测连不上 → 网络错误 (不切源, 避免两条路径撞同一断网);
+     * - 2xx/3xx (服务器正常返回字节但播放器仍失败) → 解码/解析错误 (自动模式可回退 HLS/原画);
+     * - >=400 → HTTP 错误 (404/503/400 等, 文案按状态码区分);
+     * - 其它 → 未知错误 (不自动切换)。
+     */
+    fun classifyProbeFailure(statusCode: Int?): PlaybackFailure {
+        if (statusCode == null) return PlaybackFailure(FailureKind.NETWORK)
+        return when {
+            statusCode in 200..399 -> PlaybackFailure(FailureKind.DECODE)
+            statusCode >= 400 -> PlaybackFailure(FailureKind.HTTP, statusCode)
+            else -> PlaybackFailure(FailureKind.OTHER)
         }
     }
 
@@ -533,15 +210,14 @@ object PlaybackSourceLogic {
 
     fun sourceLabel(path: SourcePath): String = when (path) {
         SourcePath.DIRECT -> "原画直连"
-        SourcePath.PROGRESSIVE -> "流式转码"
         SourcePath.HLS -> "HLS 分段转码"
     }
 
     /**
      * 实际播放路径:
-     * - 流式转码 `/transcode/:id?start=<秒>`（fMP4 渐进流，旧端不支持时由会话回退到 HLS/直连）；
-     * - HLS 可选携带绝对起点提示 `?start=<秒>`: 服务端据此从覆盖目标的真实分段开始预取；
-     * - 原画直连 `/video/:id` 不变。
+     * - 原画直连 `/video/:id` 不变;
+     * - HLS 可选携带绝对起点提示 `?start=<秒>`: 服务端据此从覆盖目标的真实分段开始预取;
+     * - 可选 `session` 只用于只读播放诊断关联 (随机短串, 旧端忽略未知 query)。
      */
     fun playbackPath(
         file: MediaFile,
@@ -550,14 +226,14 @@ object PlaybackSourceLogic {
         sessionId: String? = null,
     ): String = when (path) {
         SourcePath.DIRECT -> "/video/${file.id}"
-        SourcePath.PROGRESSIVE -> ProgressivePlayback.streamPath(file.id, startSec, sessionId)
         SourcePath.HLS -> {
             val query = ArrayList<String>()
             if (startSec.isFinite() && startSec > 0.0) {
                 query += "start=" + String.format(Locale.US, "%.3f", startSec)
             }
-            // 只读诊断会话关联键 (随机短串); 旧版电脑端忽略未知 query, 不影响播放。
-            val safeSession = sessionId?.trim()?.takeIf { it.isNotEmpty() && it.length <= 64 && it.all { ch -> ch.isLetterOrDigit() || ch == '_' || ch == '-' } }
+            val safeSession = sessionId?.trim()?.takeIf {
+                it.isNotEmpty() && it.length <= 64 && it.all { ch -> ch.isLetterOrDigit() || ch == '_' || ch == '-' }
+            }
             if (safeSession != null) query += "session=$safeSession"
             val base = "/hls/${file.id}/index.m3u8"
             if (query.isEmpty()) base else base + "?" + query.joinToString("&")
@@ -577,24 +253,12 @@ object PlaybackSourceLogic {
     fun qualityOptions(
         current: PlaybackPreference,
         file: MediaFile?,
-        device: DeviceDecodeProfile,
         hls: HlsAvailability,
         capabilities: ServerCapabilities?,
-        progressive: ProgressiveAvailability? = null,
-        debugHlsEnabled: Boolean = false,
     ): List<QualityOption> {
-        val progressiveAvailability = progressive
-            ?: resolveProgressiveAvailability(file, capabilities, hls)
-        val progressiveOk = progressiveAvailability !is ProgressiveAvailability.Unavailable
         val hlsOk = hls !is HlsAvailability.Unavailable
-        val compat = if (file != null) {
-            evaluateDirectCompatibility(file.media, file.name, device)
-        } else {
-            DirectCompatibility.Unknown
-        }
-        val directReason = (compat as? DirectCompatibility.Incompatible)?.reason
         val autoPreview = if (file != null) {
-            when (val decision = chooseInitialPath(file, PlaybackPreference.AUTO, device, hls, progressiveAvailability)) {
+            when (val decision = chooseInitialPath(file, PlaybackPreference.AUTO, hls)) {
                 is SourceDecision.Play -> "当前预测：${sourceLabel(decision.path)}"
                 is SourceDecision.Unavailable -> "当前预测：不可用"
             }
@@ -602,34 +266,25 @@ object PlaybackSourceLogic {
             "尚未选择文件"
         }
         val autoDesc = buildString {
-            append("按本机解码能力选源，兼容原画优先；需要转码时优先流式转码（fMP4 连续流），失败在原画 / 流式转码 / HLS 分段间自动回退（每条路径每会话最多一次）。")
+            append("按 libVLC 原画直连优先（HEVC Main10 / MKV 等直接解复用与解码，硬件优先、失败自动回退软件）；原画解码/解析失败时自动回退兼容转码（HLS 2 秒分段，若电脑端可用），每条路径每会话最多一次。")
             append(autoPreview)
-            if (directReason != null) append("；设备预测无法解码：").append(directReason)
+            if (!hlsOk) append("；电脑端兼容转码当前不可用")
         }
         val directEnabled = file != null
-        val directDesc = when {
-            file == null -> "尚未选择文件"
-            directReason != null -> "强制播放原文件 /video，不自动切换；设备可能无法解码：$directReason"
-            else -> "强制播放原文件 /video，不自动切换；设备解码失败时直接报错"
-        }
+        val directDesc = "强制用 libVLC 播放原文件 /video（HTTP Range），不自动切换；解码/解析失败时直接报错"
         val transcodeMessage = when {
             file == null -> "尚未选择文件"
-            progressiveOk || hlsOk -> null
-            else -> {
-                val progReason = (progressiveAvailability as? ProgressiveAvailability.Unavailable)?.reasonCode
-                if (progReason != null) progressiveUnavailableMessage(progReason, capabilities)
-                else hlsUnavailableMessage((hls as HlsAvailability.Unavailable).reasonCode, capabilities)
-            }
+            hlsOk -> null
+            else -> hlsUnavailableMessage((hls as HlsAvailability.Unavailable).reasonCode, capabilities)
         }
         val transcodeDesc = when {
             file == null -> "尚未选择文件"
             transcodeMessage != null -> transcodeMessage
-            progressiveOk -> "强制服务端转码：优先流式转码 /transcode（fMP4 连续流，边转边播，H.264/AAC）；旧端不支持时回退 HLS 分段；不自动切原画"
             hls is HlsAvailability.LegacyUnknown ->
-                "强制服务端 HLS 分段转码 /hls（H.264/AAC）；旧版电脑端未声明 HLS 能力，将尝试，失败请切回原画"
-            else -> "强制服务端 HLS 分段转码 /hls（2 秒分段 H.264/AAC），不自动切换；失败时直接报错"
+                "强制兼容转码：服务端 HLS 分段 /hls（2 秒分段 H.264/AAC，libVLC 播放）；旧版电脑端未声明 HLS 能力，将尝试，失败请切回原画直连"
+            else -> "强制兼容转码：服务端 HLS 分段 /hls（2 秒分段 H.264/AAC，libVLC 播放），不自动切原画；失败时直接报错"
         }
-        val options = ArrayList<QualityOption>(4)
+        val options = ArrayList<QualityOption>(3)
         options += QualityOption(
             preference = PlaybackPreference.AUTO,
             label = PlaybackPreference.AUTO.label,
@@ -650,37 +305,14 @@ object PlaybackSourceLogic {
             preference = PlaybackPreference.TRANSCODE,
             label = PlaybackPreference.TRANSCODE.label,
             description = transcodeDesc,
-            enabled = file != null && (progressiveOk || hlsOk),
+            enabled = file != null && hlsOk,
             unavailableReason = transcodeMessage,
             current = current == PlaybackPreference.TRANSCODE,
         )
-        if (debugHlsEnabled) {
-            val hlsUnavailableCode = (hls as? HlsAvailability.Unavailable)?.reasonCode
-            val hlsDebugMessage = when {
-                file == null -> "尚未选择文件"
-                hlsUnavailableCode != null -> hlsUnavailableMessage(hlsUnavailableCode, capabilities)
-                else -> null
-            }
-            val hlsDebugDesc = when {
-                file == null -> "尚未选择文件"
-                hlsDebugMessage != null -> hlsDebugMessage
-                hls is HlsAvailability.LegacyUnknown ->
-                    "DEBUG 测试：强制 HLS 2s（/hls，2 秒分段 H.264/AAC），旧版电脑端未声明 HLS 能力，将尝试；不自动切换"
-                else -> "DEBUG 测试：强制 HLS 2s（/hls，2 秒分段 H.264/AAC），不自动切换；用于真机对比缓冲内/远距 seek 与缓冲"
-            }
-            options += QualityOption(
-                preference = PlaybackPreference.HLS,
-                label = PlaybackPreference.HLS.label,
-                description = hlsDebugDesc,
-                enabled = file != null && hlsUnavailableCode == null,
-                unavailableReason = hlsDebugMessage,
-                current = current == PlaybackPreference.HLS,
-            )
-        }
         return options
     }
 
-    /** 基于实际错误码/HTTP 状态给可读原因, 不把 404 一概说成缺 ffmpeg。 */
+    /** 基于实际错误码/HTTP 状态给可读原因, 不把 404 一概说成缺 ffmpeg; 不泄露 URL/token/路径。 */
     fun describeFailure(path: SourcePath, failure: PlaybackFailure): String {
         return when (failure.kind) {
             FailureKind.NETWORK -> "网络连接中断或超时，请检查手机与电脑在同一 Wi-Fi 后重试"
@@ -693,13 +325,6 @@ object PlaybackSourceLogic {
                         null -> "读取原文件时服务器返回错误"
                         else -> "读取原文件失败（HTTP $code）"
                     }
-                    SourcePath.PROGRESSIVE -> when (code) {
-                        404 -> "找不到流式转码流（HTTP 404）：文件可能已移动，或电脑端版本过旧不支持 /transcode"
-                        503 -> "电脑端暂时无法提供流式转码（HTTP 503）：可能缺少 ffmpeg，或转码并发已满（最多 3 路）"
-                        400 -> "电脑端拒绝了流式转码请求（HTTP 400），无法转码"
-                        null -> "读取流式转码流时服务器返回错误"
-                        else -> "读取流式转码流失败（HTTP $code）"
-                    }
                     SourcePath.HLS -> when (code) {
                         404 -> "找不到 HLS 转码流（HTTP 404）：文件可能已移动，或电脑端版本不支持 HLS 路由"
                         503 -> "电脑端暂时无法提供 HLS 转码（HTTP 503）：可能缺少 ffmpeg/ffprobe、无法读取时长，或转码并发已满"
@@ -710,19 +335,17 @@ object PlaybackSourceLogic {
                 }
             }
             FailureKind.DECODE -> when (path) {
-                SourcePath.DIRECT -> "设备无法解码原文件：解码器不支持该编码/profile/分辨率（如 HEVC Main10 / 超出能力）"
-                SourcePath.PROGRESSIVE -> "设备无法解码流式转码流（H.264/AAC），可重试或复制直链用外部播放器"
-                SourcePath.HLS -> "设备无法解码服务端转码流（H.264/AAC），可重试或复制直链用外部播放器"
+                SourcePath.DIRECT ->
+                    "libVLC 无法解码原文件：容器/编码不受支持，或硬件解码失败且软件回退不可用（HEVC Main10 等可尝试兼容转码）"
+                SourcePath.HLS -> "libVLC 无法解码服务端转码流（H.264/AAC），可重试或复制直链用外部播放器"
             }
             FailureKind.PARSE -> when (path) {
-                SourcePath.DIRECT -> "无法解析原文件容器或编码（格式不受设备/ExoPlayer 支持）"
-                SourcePath.PROGRESSIVE -> "无法解析流式转码的 fMP4 分片流"
-                SourcePath.HLS -> "无法解析 HLS 转码清单或分片"
+                SourcePath.DIRECT -> "libVLC 无法解析原文件容器或编码（格式不受支持或文件损坏）"
+                SourcePath.HLS -> "libVLC 无法解析 HLS 转码清单或分片"
             }
             FailureKind.OTHER -> when (path) {
-                SourcePath.DIRECT -> "无法播放原文件（播放器或系统限制）"
-                SourcePath.PROGRESSIVE -> "无法播放流式转码流（播放器或系统限制）"
-                SourcePath.HLS -> "无法播放 HLS 转码流（播放器或系统限制）"
+                SourcePath.DIRECT -> "无法播放原文件（libVLC 播放失败）"
+                SourcePath.HLS -> "无法播放 HLS 转码流（libVLC 播放失败）"
             }
         }
     }

@@ -198,3 +198,12 @@ v0.6.80 双端真机试用后，用户反馈**网页跳转更流畅**。代码�
   不要静默放松上限或让回退循环。
 - 若真机发现 Media3 对 ffmpeg fMP4 的 live 时间轴/结束/AV 同步有兼容问题 → 再评估给 `/transcode` 增加
   可选 mehd/sidx 或使用更短分片/LL-HLS，保留现有 HLS/直连回退。
+
+
+## 后续说明（ADR 0026，2026-12-23）
+
+安卓客户端已改用 **libVLC** 播放内核（[ADR 0026](0026-安卓播放内核改用libVLC.md)）：
+自动模式为原画直连优先（`/video/:id`，libVLC 解复用/硬解优先），解码/解析/HTTP 失败时**有界回退**到
+HLS 2s 分段（`/hls/:id/index.m3u8`）；不再使用 `/transcode` progressive fMP4、Media3 `ProgressiveMediaSource`、
+`FragmentedMp4Extractor` 与 `ProgressivePlayback` 代码，Android 侧相关测试已删除。
+服务端 `/transcode` 路由与网页 MSE/copy 路径保持不变（仍服务网页端），ADR 0024 的服务端结论继续有效。

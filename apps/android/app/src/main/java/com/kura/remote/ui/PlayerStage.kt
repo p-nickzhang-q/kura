@@ -68,15 +68,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.annotation.OptIn
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.PlayerView
+import org.videolan.libvlc.util.VLCVideoLayout
 import com.kura.remote.data.ItemDetail
 import com.kura.remote.logic.DragAxis
 import com.kura.remote.logic.Format
@@ -96,12 +93,11 @@ private class TapHolder {
 }
 
 /**
- * 播放器画面 + 自绘控制层 (Media3 PlayerView useController=false)。
+ * 播放器画面 + 自绘控制层 (libVLC VLCVideoLayout, 自绘控制层, ADR 0026)。
  * 手势与网页版一致: 单击显隐控制层 (播放中 3s 自动淡出), 双击暂停/继续,
  * 画面内横拖 scrub (span=min(duration,180s), 横移>10dp 且横向主导), 竖滑忽略。
  */
 @Composable
-@OptIn(UnstableApi::class)
 fun PlayerStage(
     controller: PlayerController,
     item: ItemDetail,
@@ -131,7 +127,6 @@ fun PlayerStage(
         }
     }
 
-    val currentPlayer = controller.player
     val hasSource = controller.hasSource
     val controlsHidden = controller.controlsHidden
     val errorText = controller.errorMessage
@@ -151,17 +146,13 @@ fun PlayerStage(
         } else {
             AndroidView(
                 factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        setUseController(false)
-                        setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        setShutterBackgroundColor(android.graphics.Color.BLACK)
+                    VLCVideoLayout(ctx).apply {
                         keepScreenOn = true
+                        controller.attachVideoLayout(this)
                     }
                 },
-                update = { view ->
-                    if (view.player !== currentPlayer) view.setPlayer(currentPlayer)
-                },
+                update = { view -> controller.attachVideoLayout(view) },
+                onRelease = { view -> controller.detachVideoLayout(view) },
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -720,7 +711,7 @@ private fun QualityPickerSheet(
             }
             Spacer(Modifier.height(10.dp))
             Text(
-                text = "自动模式按本机解码能力选源，需要转码时优先流式转码（fMP4 连续流），失败自动回退 HLS 分段/原画；手动选原画直连不会自动切换，兼容转码优先流式转码。不可用项会标明原因。",
+                text = "自动模式原画直连优先（libVLC 解码 HEVC/MKV 等，硬件优先、失败自动回退软件），解码/解析失败时自动回退兼容转码（HLS 2 秒分段）；手动原画直连不自动切换，兼容转码走 HLS 分段。不可用项会标明原因。",
                 color = KuraColors.Faint,
                 fontSize = 11.sp,
                 lineHeight = 16.sp,

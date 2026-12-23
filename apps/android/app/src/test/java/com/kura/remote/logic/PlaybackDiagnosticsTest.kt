@@ -40,15 +40,14 @@ class PlaybackDiagnosticsTest {
         PlaybackDiagnostics.buildRows(input).associate { it.label to it.value }
 
     @Test
-    fun pathLabelCoversDirectRemuxAudioOnlyTranscodeAndOldServer() {
+    fun pathLabelCoversDirectHlsModesAndOldServer() {
         assertEquals("原画直连", PlaybackDiagnostics.pathLabel(SourcePath.DIRECT, true, null))
-        assertEquals("流式转码（fMP4）", PlaybackDiagnostics.pathLabel(SourcePath.PROGRESSIVE, true, "transcode"))
-        assertEquals("流式转码（fMP4）", PlaybackDiagnostics.pathLabel(SourcePath.PROGRESSIVE, true, null))
         assertEquals("HLS · 无损重封装", PlaybackDiagnostics.pathLabel(SourcePath.HLS, true, "remux"))
         assertEquals("HLS · 仅转音频", PlaybackDiagnostics.pathLabel(SourcePath.HLS, true, "audio-only"))
         assertEquals("HLS · 全转码", PlaybackDiagnostics.pathLabel(SourcePath.HLS, true, "transcode"))
         assertEquals("HLS 分段转码（旧版电脑端未细分）", PlaybackDiagnostics.pathLabel(SourcePath.HLS, true, null))
         assertEquals("尚未播放", PlaybackDiagnostics.pathLabel(null, false, null))
+        assertEquals("未知", PlaybackDiagnostics.pathLabel(null, true, null))
     }
 
     @Test
@@ -88,12 +87,13 @@ class PlaybackDiagnosticsTest {
     }
 
     @Test
-    fun buildRowsShowsSourceOutputMetricsAndOmitsUnavailableThroughput() {
+    fun buildRowsShowsLibVlcInfoServerMetricsAndHonestUnknowns() {
         val info = ServerPlaybackInfo(
             source = source(),
             mode = "transcode",
             encoder = PlaybackEncoderInfo(codec = "h264_nvenc", hardware = true, label = "NVIDIA NVENC"),
             output = output(),
+            speed = 2.35,
         )
         val map = rows(
             PlaybackDiagnosticsInput(
@@ -101,15 +101,15 @@ class PlaybackDiagnosticsTest {
                 hasSource = true,
                 serverInfo = info,
                 fileMedia = source(),
-                clientDecoderName = "c2.android.avc.decoder",
-                bufferedSec = 12.34,
+                clientVideoTrack = "HEVC 1920×1080",
+                vlcVersion = "3.0.25 Vetinari",
                 droppedFrames = 3,
                 droppedKnown = true,
                 rebufferCount = 2,
-                bandwidthEstimateBps = 0,
             ),
         )
         assertEquals("HLS · 全转码", map["实际路径"])
+        assertEquals("libVLC 3.0.25 Vetinari", map["播放内核"])
         assertTrue(map["源视频/音频"]!!.contains("HEVC Main 10"))
         assertTrue(map["源视频/音频"]!!.contains("1920×1080"))
         assertTrue(map["源视频/音频"]!!.contains("AC-3"))
@@ -117,12 +117,48 @@ class PlaybackDiagnosticsTest {
         assertTrue(map["输出视频/音频"]!!.contains("AAC LC"))
         assertTrue(map["输出视频/音频"]!!.contains("2 声道"))
         assertEquals("NVIDIA NVENC（硬件）", map["服务端编码器"])
-        assertEquals("c2.android.avc.decoder", map["客户端解码器"])
-        assertEquals("12.3 秒", map["缓冲"])
+        assertEquals("HEVC 1920×1080", map["客户端视频轨"])
+        assertTrue(map["解码策略"]!!.contains("MediaCodec 硬件优先"))
+        assertTrue(map["解码策略"]!!.contains("实际解码器 libVLC 不公开"))
+        assertEquals("15 秒（network-caching）", map["网络缓存"])
+        assertEquals("未知（libVLC 不提供前方缓冲秒数）", map["缓冲"])
         assertEquals("3 帧", map["掉帧"])
         assertEquals("2 次", map["重缓冲"])
+        assertEquals("2.35x", map["转码速度"])
+        // 不再伪造 ExoPlayer 专属字段
         assertFalse(map.containsKey("吞吐量"))
-        assertFalse(map.containsKey("转码速度"))
+    }
+
+    @Test
+    fun directRowsUseFileMediaAndExplicitUnknownsWithoutSensitiveValues() {
+        val map = rows(
+            PlaybackDiagnosticsInput(
+                activePath = SourcePath.DIRECT,
+                hasSource = true,
+                serverInfo = null,
+                fileMedia = source(),
+                clientVideoTrack = null,
+                vlcVersion = null,
+                droppedFrames = 0,
+                droppedKnown = false,
+                rebufferCount = 0,
+            ),
+        )
+        assertEquals("原画直连", map["实际路径"])
+        assertEquals("libVLC（版本未知）", map["播放内核"])
+        assertTrue(map["源视频/音频"]!!.contains("HEVC Main 10"))
+        // 原画直连输出就是源
+        assertEquals(map["源视频/音频"], map["输出视频/音频"])
+        assertEquals("不适用（原文件直通）", map["服务端编码器"])
+        assertEquals("未知（尚未解析到视频轨）", map["客户端视频轨"])
+        assertEquals("未知（libVLC 未提供统计）", map["掉帧"])
+        assertEquals("0 次", map["重缓冲"])
+        val joined = map.values.joinToString(" ")
+        assertFalse(joined.contains("http"))
+        assertFalse(joined.contains("token"))
+        assertFalse(joined.contains("/video/"))
+        assertFalse(joined.contains("/hls/"))
+        assertFalse(joined.contains("C:"))
     }
 
     @Test
@@ -133,78 +169,42 @@ class PlaybackDiagnosticsTest {
                 hasSource = true,
                 serverInfo = null,
                 fileMedia = null,
-                clientDecoderName = null,
-                bufferedSec = Double.NaN,
+                clientVideoTrack = null,
+                vlcVersion = "3.0.25",
                 droppedFrames = 0,
                 droppedKnown = false,
                 rebufferCount = 0,
-                bandwidthEstimateBps = 12_500_000,
             ),
         )
         assertEquals("HLS 分段转码（旧版电脑端未细分）", map["实际路径"])
+        assertEquals("libVLC 3.0.25", map["播放内核"])
         assertEquals("未知", map["源视频/音频"])
         assertEquals("未知（旧版电脑端未提供）", map["输出视频/音频"])
         assertEquals("未知（旧版电脑端或当前会话信息不可用）", map["服务端编码器"])
-        assertEquals("未知（尚未开始解码）", map["客户端解码器"])
-        assertEquals("0.0 秒", map["缓冲"])
-        assertEquals("未知", map["掉帧"])
+        assertEquals("未知（尚未解析到视频轨）", map["客户端视频轨"])
+        assertEquals("未知（libVLC 未提供统计）", map["掉帧"])
         assertEquals("0 次", map["重缓冲"])
-        assertTrue(map["吞吐量"]!!.contains("Mbps"))
         val joined = map.values.joinToString(" ")
         assertFalse(joined.contains("http"))
         assertFalse(joined.contains("token"))
         assertFalse(joined.contains("/video/"))
+        assertFalse(joined.contains("/hls/"))
         assertFalse(joined.contains("C:"))
     }
 
     @Test
-    fun progressiveRowsShowRealPathOutputAndAbsoluteBufferedAhead() {
-        val info = ServerPlaybackInfo(
-            source = source(),
-            mode = "transcode",
-            encoder = PlaybackEncoderInfo(codec = "libx264", hardware = false, label = "libx264"),
-            output = output(),
-            speed = 2.35,
-        )
-        val map = rows(
-            PlaybackDiagnosticsInput(
-                activePath = SourcePath.PROGRESSIVE,
-                hasSource = true,
-                serverInfo = info,
-                fileMedia = source(),
-                clientDecoderName = "c2.android.avc.decoder",
-                bufferedSec = 8.5,
-                droppedFrames = 1,
-                droppedKnown = true,
-                rebufferCount = 1,
-                bandwidthEstimateBps = 0,
-            ),
-        )
-        assertEquals("流式转码（fMP4）", map["实际路径"])
-        assertTrue(map["源视频/音频"]!!.contains("HEVC Main 10"))
-        assertTrue(map["输出视频/音频"]!!.contains("H.264 High"))
-        assertTrue(map["输出视频/音频"]!!.contains("AAC"))
-        assertEquals("libx264（软件）", map["服务端编码器"])
-        assertEquals("c2.android.avc.decoder", map["客户端解码器"])
-        assertEquals("8.5 秒", map["缓冲"])
-        assertEquals("1 帧", map["掉帧"])
-        assertEquals("1 次", map["重缓冲"])
-        assertEquals("2.35x", map["转码速度"])
-        val joined = map.values.joinToString(" ")
-        assertFalse(joined.contains("http"))
-        assertFalse(joined.contains("token"))
-        assertFalse(joined.contains("/transcode"))
-    }
-
-    @Test
-    fun clientDecoderTextSanitizesAndLimitsLength() {
-        assertEquals("尚未开始播放", PlaybackDiagnostics.clientDecoderText(false, null, "decoder"))
-        assertEquals("未知（尚未开始解码）", PlaybackDiagnostics.clientDecoderText(true, SourcePath.HLS, null))
+    fun clientTrackAndVersionTextSanitizeAndLimitLength() {
+        assertEquals("尚未开始播放", PlaybackDiagnostics.clientTrackText(false, null, "HEVC"))
+        assertEquals("未知（尚未解析到视频轨）", PlaybackDiagnostics.clientTrackText(true, SourcePath.DIRECT, null))
         assertEquals(
-            "decoder name",
-            PlaybackDiagnostics.clientDecoderText(true, SourcePath.DIRECT, "decoder\nname\t"),
+            "HEVC 1920×1080",
+            PlaybackDiagnostics.clientTrackText(true, SourcePath.DIRECT, "HEVC\n1920×1080\t"),
         )
-        assertEquals(80, PlaybackDiagnostics.clientDecoderText(true, SourcePath.DIRECT, "x".repeat(120)).length)
+        assertEquals(80, PlaybackDiagnostics.clientTrackText(true, SourcePath.DIRECT, "x".repeat(120)).length)
+        assertEquals("libVLC（版本未知）", PlaybackDiagnostics.vlcVersionText(null))
+        assertEquals("libVLC（版本未知）", PlaybackDiagnostics.vlcVersionText("   "))
+        assertEquals("libVLC 3.0.25", PlaybackDiagnostics.vlcVersionText("3.0.25\n"))
+        assertEquals(40 + "libVLC ".length, PlaybackDiagnostics.vlcVersionText("v".repeat(80)).length)
     }
 
     @Test
@@ -240,13 +240,5 @@ class PlaybackDiagnosticsTest {
         )
         // 原画直连永远 /video/:id, 不携带诊断 query
         assertEquals("/video/7", PlaybackSourceLogic.playbackPath(file, SourcePath.DIRECT, 12.5, "abc"))
-        assertEquals(
-            "/transcode/7?start=12.500&session=abc_123",
-            PlaybackSourceLogic.playbackPath(file, SourcePath.PROGRESSIVE, 12.5, "abc_123"),
-        )
-        assertEquals(
-            "/transcode/7?start=0.000",
-            PlaybackSourceLogic.playbackPath(file, SourcePath.PROGRESSIVE, 0.0, null),
-        )
     }
 }

@@ -15,27 +15,30 @@ data class PlaybackDiagnosticsInput(
     val hasSource: Boolean,
     val serverInfo: ServerPlaybackInfo? = null,
     val fileMedia: MediaInfo? = null,
-    val clientDecoderName: String? = null,
-    val bufferedSec: Double = 0.0,
+    /** libVLC 当前视频轨 (codec + 分辨率), 来自 MediaPlayer.getCurrentVideoTrack(); 未解析到为 null。 */
+    val clientVideoTrack: String? = null,
+    /** libVLC 原生库版本 (LibVLC.version()), 拿不到为 null。 */
+    val vlcVersion: String? = null,
+    val decoderPolicy: String = VlcPlaybackPolicy.decoderPolicyLabel(),
+    val networkCachingMs: Int = VlcPlaybackPolicy.NETWORK_CACHING_MS,
     val droppedFrames: Long = 0L,
-    val droppedKnown: Boolean = true,
+    val droppedKnown: Boolean = false,
     val rebufferCount: Int = 0,
-    val bandwidthEstimateBps: Long = 0L,
 )
 
 /**
- * 播放信息面板的纯展示口径 (JVM 单测覆盖)。
- * 只消费本机播放器状态 + 新版服务端只读诊断; 不接收 URL/token/文件路径,
- * 不把「硬件可用」当成「正在使用」——服务端编码器只认会话实际返回的 encoder。
+ * 播放信息面板的纯展示口径 (JVM 单测覆盖, ADR 0026)。
+ * 只消费本机 libVLC 状态 + 新版服务端只读诊断; 不接收 URL/token/文件路径。
+ * libVLC 不公开实际解码器与前方缓冲秒数 —— 这两项诚实显示「未知」, 不伪造 ExoPlayer 字段;
+ * 服务端编码器只认会话实际返回的 encoder。
  */
 object PlaybackDiagnostics {
-    private val SAFE_DECODER = Regex("[\\r\\n\\t]")
+    private val SAFE_TEXT = Regex("[\\r\\n\\t]")
 
     fun pathLabel(activePath: SourcePath?, hasSource: Boolean, serverMode: String?): String {
         if (activePath == null) return if (hasSource) "未知" else "尚未播放"
         return when (activePath) {
             SourcePath.DIRECT -> "原画直连"
-            SourcePath.PROGRESSIVE -> "流式转码（fMP4）"
             SourcePath.HLS -> when (serverMode) {
                 "remux" -> "HLS · 无损重封装"
                 "audio-only" -> "HLS · 仅转音频"
@@ -45,6 +48,17 @@ object PlaybackDiagnostics {
         }
     }
 
+    fun vlcVersionText(version: String?): String {
+        val cleaned = version?.replace(SAFE_TEXT, " ")?.trim()?.take(40)
+        return if (cleaned.isNullOrEmpty()) "libVLC（版本未知）" else "libVLC $cleaned"
+    }
+
+    fun clientTrackText(hasSource: Boolean, activePath: SourcePath?, track: String?): String {
+        if (!hasSource || activePath == null) return "尚未开始播放"
+        val cleaned = track?.replace(SAFE_TEXT, " ")?.trim()?.takeIf { it.isNotEmpty() }
+        return cleaned?.take(80) ?: "未知（尚未解析到视频轨）"
+    }
+
     fun buildRows(input: PlaybackDiagnosticsInput): List<DiagnosticsRow> {
         val path = pathLabel(input.activePath, input.hasSource, input.serverInfo?.mode)
         val source = input.serverInfo?.source ?: input.fileMedia
@@ -52,29 +66,25 @@ object PlaybackDiagnostics {
         val outputText = when {
             input.activePath == SourcePath.DIRECT -> sourceText
             input.serverInfo?.output != null -> formatOutput(input.serverInfo.output)
-            input.activePath == SourcePath.PROGRESSIVE || input.activePath == SourcePath.HLS ->
+            input.activePath == SourcePath.HLS ->
                 if (input.serverInfo?.mode == null) "未知（旧版电脑端未提供）" else "未知"
             else -> "未知"
         }
         val rows = ArrayList<DiagnosticsRow>()
         rows += DiagnosticsRow("实际路径", path)
+        rows += DiagnosticsRow("播放内核", vlcVersionText(input.vlcVersion))
         rows += DiagnosticsRow("源视频/音频", sourceText)
         rows += DiagnosticsRow("输出视频/音频", outputText)
         rows += DiagnosticsRow("服务端编码器", serverEncoderText(input.activePath, input.serverInfo))
-        rows += DiagnosticsRow("客户端解码器", clientDecoderText(input.hasSource, input.activePath, input.clientDecoderName))
-        val buffered = if (input.bufferedSec.isFinite() && input.bufferedSec > 0) input.bufferedSec else 0.0
-        rows += DiagnosticsRow("缓冲", String.format(Locale.US, "%.1f 秒", buffered))
+        rows += DiagnosticsRow("客户端视频轨", clientTrackText(input.hasSource, input.activePath, input.clientVideoTrack))
+        rows += DiagnosticsRow("解码策略", input.decoderPolicy.replace(SAFE_TEXT, " ").trim())
+        rows += DiagnosticsRow("网络缓存", VlcPlaybackPolicy.networkCachingLabel(input.networkCachingMs))
+        rows += DiagnosticsRow("缓冲", "未知（libVLC 不提供前方缓冲秒数）")
         rows += DiagnosticsRow(
             "掉帧",
-            if (input.droppedKnown) "${input.droppedFrames.coerceAtLeast(0L)} 帧" else "未知",
+            if (input.droppedKnown) "${input.droppedFrames.coerceAtLeast(0L)} 帧" else "未知（libVLC 未提供统计）",
         )
         rows += DiagnosticsRow("重缓冲", "${input.rebufferCount.coerceAtLeast(0)} 次")
-        if (input.bandwidthEstimateBps > 0) {
-            rows += DiagnosticsRow(
-                "吞吐量",
-                String.format(Locale.US, "约 %.2f Mbps", input.bandwidthEstimateBps / 1_000_000.0),
-            )
-        }
         val speed = input.serverInfo?.speed
         if (speed != null && speed.isFinite() && speed > 0) {
             rows += DiagnosticsRow("转码速度", String.format(Locale.US, "%.2fx", speed))
@@ -93,13 +103,6 @@ object PlaybackDiagnostics {
             return name + if (encoder.hardware) "（硬件）" else "（软件）"
         }
         return "未知（旧版电脑端或当前会话信息不可用）"
-    }
-
-    fun clientDecoderText(hasSource: Boolean, activePath: SourcePath?, decoderName: String?): String {
-        if (!hasSource || activePath == null) return "尚未开始播放"
-        val cleaned = decoderName?.replace(SAFE_DECODER, " ")?.trim()?.takeIf { it.isNotEmpty() }
-        if (cleaned != null) return cleaned.take(80)
-        return "未知（尚未开始解码）"
     }
 
     private fun codecLabel(codec: String?): String {

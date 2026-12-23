@@ -1,10 +1,16 @@
 # Kura Android（原生 App；当前发布基线 v0.6.81）
 
-面向局域网播放的 Kura 原生安卓客户端：**Kotlin + Jetpack Compose + Media3 ExoPlayer**，
+面向局域网播放的 Kura 原生安卓客户端：**Kotlin + Jetpack Compose + libVLC（VLC/FFmpeg）原生播放内核**，
 UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色设计，不是 WebView 套壳。
-只复用现有服务端接口（`/api/items`、`/api/facets`、`/api/item`、`/image`、`/video/:id`、`/transcode/:id`、`/hls/:id/...`、`/playback`）。
-不新增/修改网页代码；服务端 HLS 按需转码见 ADR 0016；应用内版本更新与第三方公益下载节点见
+只复用现有服务端接口（`/api/items`、`/api/facets`、`/api/item`、`/image`、`/video/:id`、`/hls/:id/...`、`/playback`、`/api/playback-info`）。
+不新增/修改网页代码；服务端 HLS 按需转码见 ADR 0016；播放内核与选源/回退/seek/缓存见
+[ADR 0026](../../docs/ADR/0026-安卓播放内核改用libVLC.md)；应用内版本更新与第三方公益下载节点见
 [ADR 0021](../../docs/ADR/0021-安卓App应用内版本更新.md)。
+
+> **许可**：APK 动态链接 libVLC（`org.videolan.android:libvlc-all:3.7.0`，LGPL-2.1）。
+> 组件、许可与源码链接见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)；Kura 自身仍为 MIT。
+> 依赖版本说明：`3.7.8` 的 AAR 要求 `compileSdk 36`，本项目保持 `compileSdk/target 35`，故用同为稳定版、
+> API 一致的 `3.7.0`（内置 libVLC 3.0.23）。
 
 ## 构建环境
 
@@ -23,8 +29,8 @@ UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色
 ```bash
 cd apps/android
 
-./gradlew testDebugUnitTest   # JVM 单元测试（URL 解析/筛选 query/格式化/进度阈值/scrub 目标/流式转码与选源回退/进度与已看/诊断/版本更新等）
-./gradlew assembleDebug       # 产出 app/build/outputs/apk/debug/app-debug.apk（debug 签名, 仅开发自用）
+./gradlew testDebugUnitTest   # JVM 单元测试（URL 解析/筛选 query/格式化/进度阈值/scrub 目标/libVLC 策略/选源与有界回退/进度与已看/诊断/版本更新等）
+./gradlew assembleDebug       # 产出 app/build/outputs/apk/debug/app-debug.apk（debug 签名, 仅开发自用；约 55MB，含 arm64-v8a + armeabi-v7a libVLC 原生库）
 ./gradlew lintDebug           # Android Lint
 
 # release 签名包（需本机 keystore.properties, 见下节）
@@ -51,7 +57,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
   `app/build.gradle.kts` 在配置 phase 读取它（`rootProject.file("keystore.properties")`），据此创建
   `signingConfigs.release` 并挂到 `buildTypes.release`；开启 v2/v3 签名（minSdk 26 不需 v1），**不开 R8/资源压缩**（`isMinifyEnabled = false`，
-  避免 Compose/Media3 反射问题）。
+  避免 Compose/libVLC 反射问题）。
 - 缺 `keystore.properties` 时 `assembleRelease` 仍可执行，产出**未签名**包（`app-release-unsigned.apk`，debug/单测不受影响）；
   若 properties 存在但 keystore 本体缺失，只有 release 任务会报清晰错误。
 - 校验产物：
@@ -66,15 +72,16 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 APK 信息：包名 `com.kura.remote`，应用名 `Kura`，`minSdk 26`，`compileSdk/targetSdk 35`，
 启动 Activity `com.kura.remote.MainActivity`，无 ActionBar、深色主题、edge-to-edge，
-Manifest 声明 `INTERNET` 与 `usesCleartextTraffic="true"`（局域网 HTTP）。
+Manifest 声明 `INTERNET` 与 `usesCleartextTraffic="true"`（局域网 HTTP）；
+ABI `arm64-v8a` + `armeabi-v7a`（libVLC 原生库压缩打包，debug APK 约 55MB，见 ADR 0026）。
 
 
 ### 播放交互与续播（阶段 3）
 
 - 时间轴拖动：按下/移动只预览目标，松手才真实定位一次；取消手势不定位；保留点击跳转、画面横拖、
   暂停状态与原倍速，预览目标不写入播放进度。
-- 连续 ±10 秒：目标在当前已知缓冲内立即跳；缓冲外短暂合并（200ms）连续意图，按预览目标累加并钳制，
-  只提交一次最终定位；往回跳不假定历史缓冲已缓存；暂停/切源/回退/重试/退出与生命周期会取消或落定
+- 连续 ±10 秒：libVLC 不暴露前方缓冲区间，一律 200ms 短暂合并连续意图，按预览目标累加并钳制，
+  只提交一次最终定位（快速/关键帧 seek）；暂停/切源/回退/重试/退出与生命周期会取消或落定
   待提交目标，避免旧定时器影响新片或误写进度。
 - HLS 续播/非零位置：playlist 请求可选携带 `?start=<秒>`，服务端按实际分段计划从覆盖目标的段开始
   预取（不先预取片头、不额外起进程），完整 VOD 时间轴与绝对 PTS 不变；无提示旧客户端与旧服务端兼容。
@@ -148,54 +155,55 @@ Manifest 声明 `INTERNET` 与 `usesCleartextTraffic="true"`（局域网 HTTP）
 ### 详情 / 播放
 
 - 顶部返回按钮 + 编号 crumb；视频区 16:9 全宽（横屏全屏时铺满屏幕）。
-- 播放源（ADR 0016 + ADR 0017 + **ADR 0024 流式转码**）：
-  - **路径语义**：`原画直连`（`/video/:id`，Range 原文件）、`流式转码`（`/transcode/:id?start=<绝对秒>`，
-    服务端 `streamFfmpegResponse` 边转边 pipe 的 fragmented MP4 连续流，Media3 `ProgressiveMediaSource` +
-    `FragmentedMp4Extractor` 原生播放，**不是 WebView/MSE，不叫 HLS**）、`HLS 分段转码`
-    （`/hls/:id/index.m3u8`，2 秒 H.264/AAC MPEG-TS，保留为回退/内部路径，旧 App 不受影响）。
-  - **自动模式（默认推荐）**：按本机 `MediaCodecList` 真实解码能力（视频编码/profile/位深/最大宽高、音频编码）
-    + 容器 + `/api/item` 的 `media` 编码信息选择；**兼容原画优先**（浏览器 `directPlay=false` 不代表设备不能解码，
-    例如设备支持 HEVC Main10 时仍走原画直连）。设备明确不能解码或旧端需要转码时**优先流式转码**；
-    流式转码不可用/旧端不支持时回退 HLS 2s；都不行再尝试原画，保持可播性。
-  - **自动回退（有界防循环）**：原画解码/解析失败 → 流式转码（可用/旧端可尝试）→ HLS 2s；
-    流式转码失败（HTTP 404/503/400、fMP4 解析、解码）→ HLS 2s → 原画；HLS 失败 → 未试过的流式转码或原画；
-    **每条路径每会话最多尝试一次**；网络错误/未知错误不来回切；旧回调按 attempt token 隔离；
-    切换保留绝对进度、原播放/暂停意图、倍速、全屏，未 READY 的失败不回写虚假进度；双/三失败合并显示真实原因。
-  - **手动质量**：顶部质量胶囊（实际路径，如「自动 · 原画直连」「自动 · 流式转码」「自动 · HLS 分段转码」）
-    点开可选「自动（推荐）/ 原画直连 / 兼容转码」；强制原画不自动切换；强制兼容转码优先流式转码，
-    旧端或运行时失败回退 HLS（同类服务端转码，不擅自切原画），都不可用时禁用并显示原因。
-    **仅 DEBUG 测试构建**额外显示「强制 HLS 2s（调试）」选项（release 不显示且逻辑拒绝），用于真机对比
-    现有 2s `/hls` 的缓冲内/远距 seek 与缓冲表现；走原 `HlsMediaSource`，KuraPerf 日志同样记录（`path=HLS`）。
-  - **旧端兼容**：`/api/capabilities` 的 `ffmpeg` + `transcode`（0.6.72+ 已有 `/transcode`）决定流式转码可用性，
-    不依赖 ffprobe/时长（`ffprobe-missing` 时仍可流式，仅 HLS 不可用）；文件缺失/缺 ffmpeg 明确不可用；
-    capabilities 缺失时按旧字段/旧 HLS 兼容尝试；`/api/item` 没有 `hls/media` 字段时仍按 0.6.75/.76 做有界 HEAD 探测备份。
-  - **流式转码会话/offset/seek（ADR 0024）**：
-    - `/transcode?start=target` 输出时间轴从 ~0 开始，客户端记 `streamOffset = target`（3 位小数、按真实时长钳制），
-      **绝对位置 = offset + ExoPlayer 相对位置**；播放信息/UI/缓冲/进度/已看全部使用绝对秒，时长用
-      `activeFile.durationSec`（真实时长），不用 progressive live 流的相对 `player.duration`。
-    - Media3 `ProgressiveMediaPeriod` 对无 sidx/无 mehd 的 fMP4 只给 `SeekMap.Unseekable`，原生 `seekTo` 会被强制归 0，
-      因此**所有有效跳转（时间轴/画面横拖松手、±10 秒、续播定位、结束后重播）都从目标绝对秒重建新
-      `/transcode?start=target` 会话**；拖动中只预览不重建，连续 ±10 秒 200ms 合并最后一次；目标与当前位置
-      ≤0.05s 不重建；重建保留播放/暂停状态、倍速、横竖屏，暂停/恢复/倍速切换不重启流。
-    - 旧 HTTP 连接取消（stop/clearMediaItems/切源/退出/生命周期）后服务端 `streamFfmpegResponse` 立即杀 ffmpeg
-      并释放 `/transcode` 3 路并发名额；流结束按现有 finished 逻辑保存。
-    - 重建/切源/退出/暂停/生命周期在尚未 READY 时保留**最后已知绝对位置**（请求起点/seek 目标），不写 0 或相对 offset；
-      失败不写虚构进度；进度/续播/已看口径仍与网页/ADR 0014 一致。
-  - **诊断与测试计时**：播放信息面板显示实际路径（`流式转码（fMP4）` / `HLS · 全转码` 等）、源/输出编码、
-    服务端编码器（只认会话实际返回）、客户端解码器、缓冲（绝对映射后的前方秒数）、掉帧、重缓冲、吞吐量/转码速度，
-    不泄露 URL/token/路径。`KuraPerf`（`BuildConfig.DEBUG` 才启用，release 永远关闭）向 logcat 打带毫秒时间戳的
-    起播/seek 重建/`STATE_BUFFERING`/`STATE_READY`/首帧/HTTP 首字节与字节数/耗时事件，供真机排查；
-    不记录 token、URL 或文件路径；HTTP 事件带当前路径枚举（`path=HLS/PROGRESSIVE/DIRECT`）便于真机对照。
-  - **原画直连文件**仍走 `<base>/video/<fileId>?token=...` 原文件 Range 流；「复制直链」「外部打开」永远给 `/video/:id` 原文件。
-  - UA `KuraAndroid`；ExoPlayer 缓冲策略由纯 Kotlin `PlaybackBufferPolicy` 常量定义并单测锁定（ADR 0023）：
-    `DefaultLoadControl` min 30s / max 120s / 起播 2s / 重缓冲 4s，另加 30s 回看缓冲（从关键帧保留）；
-    流式转码与 HLS/直连共用同一 LoadControl；HTTP 读超时 20s。
-- 自绘控制层（`PlayerView` 关闭原生 controller）：
+- 播放内核与播放源（ADR 0026，取代 ADR 0025 WebView 与 ADR 0024 安卓 progressive）：
+  - **内核**：`LibVLC` + `MediaPlayer` + `Media` + `VLCVideoLayout`（单 SurfaceView，主线程事件映射到 Compose 状态）。
+    已移除 Media3/ExoPlayer/`PlayerView` 与 progressive fMP4 客户端代码（单播放引擎）；WebView 播放页已回退。
+  - **路径语义**：`原画直连`（`/video/:id`，HTTP Range 原文件，libVLC 解复用/解码 HEVC Main10/MKV/RMVB 等）、
+    `HLS 分段转码`（`/hls/:id/index.m3u8`，服务端 2 秒 H.264/AAC 分段，兼容转码/自动回退/旧端兼容）。
+  - **自动模式（默认）**：**原画直连优先**（对齐 VidHub 路线）；libVLC 直接解复用/解码，
+    硬件解码 `Media.setHWDecoderEnabled(true, false)`（MediaCodec 优先，失败自动回退软件）。
+    原画解码/解析/HTTP 失败时**有界回退**兼容转码 HLS（若电脑端可用/旧端可尝试），每条路径每会话最多一次，
+    失败回原画后不再回切；网络/未知错误不切源。旧端/无 ffmpeg 时自动模式仍可播原文件。
+  - **手动质量**：顶部质量胶囊（实际路径，如「自动 · 原画直连」「自动 · HLS 分段转码」「HLS 分段转码」）
+    点开可选「自动（推荐）/ 原画直连 / 兼容转码」；强制原画不自动切换；强制兼容转码走 HLS 2s 分段，
+    不可用时禁用并显示原因（缺 ffmpeg/ffprobe、文件缺失、旧端探测 404 等），不擅自切原画。
+  - **旧端兼容**：`/api/capabilities` 的 `ffmpeg`/`ffprobe`/`transcode`/`hls` 决定 HLS 可用性；
+    旧端字段缺失按 0.6.75/.76 兼容尝试（`LegacyUnknown`）并在详情后台做一次有界 HEAD 探测缓存
+    （404/503/400 写入 `HlsAvailabilityCache`）；`/api/item` 没有 `hls/media` 字段时仍按旧字段判断。
+  - **失败分类与文案**：libVLC `EncounteredError` 不带 HTTP 状态码，失败后做一次有界 HTTP 探测
+    （HEAD，405 时退回 GET `Range: bytes=0-0`；连接/读取各 2.5s，不读正文、不记录 URL/token）：
+    连不上→网络错误（不切源）；2xx→解码/解析错误（自动可回退）；≥400→HTTP 404/503/400 等；
+    文案区分原文件/HLS、404/503/400、解码/解析，不泄露 URL/token/路径；双失败合并显示。
+  - **seek 与缓存（纯 Kotlin `VlcPlaybackPolicy`，JVM 单测锁定）**：
+    - 网络缓存 15s（10–30s 合理区间）、文件缓存 1.5s、直播/HLS 15s，有界不整片读入内存；
+      `:network-caching=`/`:file-caching=` 在 `setHWDecoderEnabled` 前加入，避免被 libvlcjni 默认 1500ms 覆盖。
+    - **快速/关键帧 seek**：`MediaPlayer.setTime(ms, fast=true)` + `:input-fast-seek`；落点可能略早于目标
+      （受 GOP 与 HLS 2s 分段限制），位置/进度/已看一律以 libVLC 实际回报的 `TimeChanged`/`setTime` 返回值为准，
+      不伪造目标时间；时间轴/进度/±10/拖动预览语义保持原口径。媒体未就绪时 seek 记为 pending，就绪后应用一次。
+    - libVLC 不提供前方缓冲秒数：时间轴不画伪造缓冲条，诊断显示未知；连续 ±10s 一律 200ms 合并后提交一次 fast seek。
+  - **进度/已看/续播（ADR 0014 同口径）**：`POST /playback?token=` JSON `{fileId, positionSec, durationSec, finished}`；
+    约每 5s（位置变化 ≥2s 才发）、暂停、seek 后 400ms 去抖、播完、离开详情、`onStop` 时保存；失败/超时/404 静默；
+    已看 = 显式 `finished=true` 或 ≥95%；续播 `5s ≤ pos < duration-10s`；从头重播已看文件在可播放后立刻写
+    `position=0, finished=false`；未 READY 不写 0/不写虚假进度。
+  - **诊断与测试计时**：播放信息面板显示实际路径、`libVLC <version>`、源/输出编码、服务端编码器（只认会话实际返回）、
+    客户端视频轨（libVLC `getCurrentVideoTrack()` 的 codec+分辨率）、解码策略（诚实说明 MediaCodec 优先/软件回退、
+    实际解码器 libVLC 不公开）、网络缓存 15 秒、缓冲（未知）、掉帧（`getStats().lostPictures`，无统计显示未知）、
+    重缓冲次数、服务端转码速度；不显示 URL/token/本地路径，不伪造 ExoPlayer 字段。
+    `KuraPerf`（`BuildConfig.DEBUG` 才启用，release 永远关闭）向 logcat 打 `VLC_INIT/PLAY_FILE/ATTEMPT_START/
+    STATE/PLAYING/PAUSED/STOPPED/ENDED/BUFFERING/FIRST_TIME/FIRST_VOUT/LENGTH/SEEKABLE/SEEK_REQUEST/SEEK_APPLY/
+    ERROR/FALLBACK` 计时事件（路径枚举/绝对秒/毫秒/策略），不记录 token、URL、文件路径或媒体元数据。
+  - **音频焦点与生命周期**：libVLC 不自带 Android 音频焦点处理，控制器播放时申请 `AUDIOFOCUS_GAIN`
+    （`USAGE_MEDIA`/`CONTENT_TYPE_MOVIE`），暂停/结束/释放/最终错误时放弃，`LOSS_TRANSIENT` 暂停并在 `GAIN` 恢复；
+    `onStop`/销毁保存进度并释放 `MediaPlayer`/`Media`/`LibVLC` 与解绑 `VLCVideoLayout`，`onStart` 按原路径/原位置/
+    原播放意图重建；切文件/切源/重试复用同一 `MediaPlayer` 并释放旧 `Media`，避免泄漏。
+  - **原画直连文件**仍走 `<base>/video/<fileId>?token=...` 原文件 Range 流；「复制直链」「外部打开」永远给 `/video/:id` 原文件；
+    UA `KuraAndroid`。
+- 自绘控制层（`VLCVideoLayout` 仅渲染画面，控件全部 Compose 自绘）：
   - 顶部胶囊：状态（正在播放 / 已暂停 / 缓冲中）+ 绿点 + 右侧播放源胶囊（显示实际路径，可点开手动质量选择）；
     缓冲中居中提示；
     播放出错显示基于实际原因的错误（解码不支持/容器/profile/分辨率、HLS 404 与 503 区分、网络错误、双失败合并），
     并提供「重试」「外部打开」（`Intent.ACTION_VIEW` 交给 VLC/MX 等，直链始终是原文件 `/video/:id`）。
-  - 底部：时间轴（已播主色 + 已缓冲浅色 + knob，点击/拖动定位）、播放/暂停、后退 10 秒、前进 10 秒、
+  - 底部：时间轴（已播主色 + knob，点击/拖动定位；libVLC 不提供前方缓冲秒数，不画伪造缓冲条）、播放/暂停、后退 10 秒、前进 10 秒、
     `当前 / 总时长`（≥1h 为 `h:mm:ss`）、倍速循环 `1×→1.25×→1.5×→2×`、全屏/横屏按钮；按钮与触控目标 44dp+。
   - 手势：单击显示/隐藏控制层（播放中 3 秒自动淡出，暂停/缓冲/错误/操作时保持显示）；
     双击暂停/继续；画面内横向拖动 scrub（竖向滑动忽略；横移 >10dp 且横向主导；
@@ -208,7 +216,7 @@ Manifest 声明 `INTERNET` 与 `usesCleartextTraffic="true"`（局域网 HTTP）
     失败/超时/404 一律静默，不影响播放。
   - 已看：显式 `finished=true` 或位置 ≥95%；续播窗口：未看完且 `5s ≤ position < duration - 10s`。
     从头重播已看文件时在可播放后立刻保存 `position=0, finished=false` 清除「已看」。
-  - `onStop`/销毁时保存进度并 `release()` ExoPlayer；`onStart` 在刚释放过时按原位置重建。
+  - `onStop`/销毁时保存进度并释放 `MediaPlayer`/`Media`/`LibVLC`；`onStart` 在刚释放过时按原位置重建。
 - 详情内容（视频下方竖向滚动）：破解胶囊 + 类型/年份/时长 eyebrow、标题、编号 · 片商、简介；
   主按钮「继续播放 mm:ss / 从头播放 / 重新播放」+ 次按钮「从头播放」+「复制直链给 VLC / MX」；
   元信息 2 列（片商/厂牌/系列/导演/演员/标签/发行日期/时长/原名，有值才显示）；
@@ -236,33 +244,33 @@ apps/android/
     │   ├── logic/Filters.kt                          # 筛选状态 / query 构建 / 类型可见性
     │   ├── logic/Format.kt                           # 时间/大小/编号/进度文案格式化
     │   ├── logic/PlaybackLogic.kt                    # 进度阈值/续播聚合/scrub 目标/拖动判定
-    │   ├── logic/PlaybackSource.kt                   # 设备能力模型/选源/回退/质量选项/失败文案 (纯函数)
-    │   ├── logic/ProgressivePlayback.kt              # 流式转码 URL/offset 映射/seek 重建决策/进度口径 (纯函数)
-    │   ├── logic/PlaybackBufferPolicy.kt             # ExoPlayer 缓冲/回看参数与不变量 (纯 Kotlin, JVM 单测)
+    │   ├── logic/PlaybackSource.kt                   # 选源/有界回退/HLS 可用性/质量选项/失败文案 (纯函数)
+    │   ├── logic/VlcPlaybackPolicy.kt                # libVLC 缓存/快 seek/硬解策略/seek 毫秒钳制 (纯 Kotlin, JVM 单测)
     │   ├── logic/UpdateLogic.kt                      # 版本比较/APK 资产选择/镜像 URL 白名单/纯文本更新说明
     │   ├── data/UpdateChecker.kt                     # GitHub Releases 只读检查 + 公益节点兜底 + 可注入 HTTP 客户端
     │   ├── state/LibraryState.kt                     # 媒体库分页/筛选/facets/错误状态
     │   ├── state/DetailState.kt                      # 详情数据 + 乐观进度更新 + /playback
     │   ├── state/UpdateState.kt                      # 更新检查 UI 状态机（单飞/取消恢复/防迟到污染）
-    │   ├── player/PlayerController.kt                # ExoPlayer、选源/回退/会话 token、流式转码重建、手势、进度节流、全屏、生命周期
+    │   ├── player/PlayerController.kt                # libVLC(LibVLC/MediaPlayer/VLCVideoLayout)、选源/回退/会话 token、手势、进度节流、音频焦点、全屏、生命周期
     │   ├── player/KuraPerf.kt                        # 仅 DEBUG 的 KuraPerf logcat 计时（release 关闭，不记敏感信息）
-    │   ├── player/AndroidDecodeCapabilities.kt       # MediaCodecList 后台探测 + 缓存 (不阻塞主线程)
     │   └── ui/                                       # Theme / Icons / Components / Settings / UpdateSection / Library / FilterSheet / Detail / PlayerStage
+    ├── THIRD-PARTY-NOTICES.md                        # libVLC LGPL-2.1 与第三方许可说明 (不改变 Kura MIT)
     └── test/java/com/kura/remote/                    # JVM 单元测试（logic/data/state）
 ```
 
 ## 限制 / 未做范围
 
-- **自动模式按设备能力选原画直连、流式转码或 HLS 回退（ADR 0024）**：
-  - 设备能解码原文件（容器/视频/profile/位深/尺寸/音频都支持）优先 `/video/:id` 原画；
-    需要转码时优先 `/transcode/:id?start=` 的 progressive fMP4 连续流（0.6.72+ 只需 ffmpeg），
-    不可用/旧端失败回退 2s HLS（`/hls/:id/...`），再失败回原画；每条路径每会话最多一次。
-  - 电脑端没装 ffmpeg 时 `/api/item` 的 `hls=false`/流式不可用并带原因，App 仍尝试原文件（能不能播看设备解码器）。
-  - 流式转码无原生 seek：每次拖动/±10/续播都重建 `/transcode?start=target`，不走网页 MSE 的缓冲内瞬时跳转；
-    纯重封装 copy、仅音频转码、自适应码率/字幕烧录/转码集群仍不做。
-- **不引入 WebView/MSE，不接入 `mode=copy`**：安卓用原生 `ProgressiveMediaSource` + `FragmentedMp4Extractor`
-  播 `/transcode` 的 progressive fMP4（ADR 0024），不引入 MSE/`MediaSource`；`copy` 重封装仍只服务网页，
-  安卓 H.264 直连继续 `/video/:id` 原生 Range/硬解；HLS 2s 保留为回退与旧端兼容路径，不删除 `/hls`。
+- **播放内核/选源（ADR 0026）**：
+  - 自动模式**原画直连优先**（`/video/:id`，libVLC 解复用/解码 HEVC Main10/MKV 等，硬件优先、失败自动回退软件）；
+    原画解码/解析/HTTP 失败时**有界回退** HLS 2s 分段（`/hls/:id/...`），每条路径每会话最多一次；
+    手动可选原画直连/兼容转码（HLS）；旧端/无 ffmpeg 仍可尝试原文件。
+  - **libVLC 依赖与体积**：`org.videolan.android:libvlc-all:3.7.0`（LGPL-2.1，动态链接，见
+    [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)）；ABI 仅 `arm64-v8a` + `armeabi-v7a`（排除 x86/x86_64），
+    原生库压缩打包，debug APK 约 55MB（此前无 libVLC 的包体小得多；如需更小可只保留 arm64-v8a 或按 ABI 拆包）。
+  - **不引入 WebView/MSE，不使用 `/transcode` progressive fMP4 / Media3**：网页 `/transcode`/MSE/copy 仍只服务网页；
+    Android 侧不再有 progressive 重建流逻辑，`/hls` 2s 保留为兼容转码/自动回退/旧端兼容；不做自适应码率/字幕烧录/转码集群。
+  - **已知信息边界**：libVLC Java API 不公开实际解码器（硬解/软解）与前方缓冲秒数，诊断面板如实显示未知/策略；
+    快速/关键帧 seek 落点受 GOP 与 HLS 2s 分段限制；未在 x86 模拟器验证。
 - **无自动更新/应用内安装**：版本更新只在设置页手动触发检查；APK 由系统浏览器/下载器下载并由系统安装器安装，
   不申请安装未知应用权限；不保证 GitHub API 匿名限流或第三方公益节点（gh-proxy.com / ghfast.top）可用性，
   失败时可打开 GitHub Releases 页面兜底。
@@ -278,14 +286,14 @@ apps/android/
 ## 已知未实机验证项
 
 构建环境无连接设备/模拟器（`adb devices` 为空），以下需真机验证：
-- `MediaCodecList` 在目标机型上的实际 profile/位深/尺寸声明是否准确（HEVC Main10 等）与选源是否吻合；
 - 原画与 HLS 自动切换后的绝对进度/暂停态/倍速/全屏保持（含续播未 READY 即失败、双失败、前后台切换）；
 - 顶部质量面板在竖屏/横屏的触控手感与不可用原因展示；
-- 实际 ExoPlayer 硬解 HEVC Main10 / MKV / MP4 与 HTTP Range 播放表现；
-- 流式转码 `/transcode`（progressive fMP4 + `FragmentedMp4Extractor`）真机起播/首帧/重缓冲、HEVC 10-bit 源、
-  拖动/±10 重建会话手感、重建/切源/退出时服务端 ffmpeg 立即被杀与 3 路并发不泄漏、暂停/恢复/倍速/横竖屏与进度落库；
-- HLS 2s 回退路径：起播时延、长 GOP 回退全转码的弱机耗时、并发拉段、拖动/续播 seek；
-- 120 秒 `DefaultLoadControl` + 2s/4s 门槛 + 30s 回看缓冲下的内存占用、弱网重缓冲、旧 4s 分段服务端兼容与后退手感；
+- libVLC 原画直连真机表现：HEVC Main10 / MKV / MP4 起播、硬解是否生效或回退软件、快速/关键帧 seek 手感与落点精度、
+  15s 网络缓存下的内存/弱网重缓冲、长时间播放稳定性；
+- `VLCVideoLayout` 在 Compose 全屏/横竖屏切换/详情返回时的挂接与解绑（黑屏/双 surface/内存泄漏）；
+- libVLC HLS 2s 回退路径：起播时延、长 GOP 回退全转码的弱机耗时、拖动/续播 seek、旧端/旧 4s 分段服务端兼容；
+- 音频焦点（来电/其它 App 播放）、`onStop`/`onStart` 释放重建、`POST /playback` 绝对进度落库；
+- 失败后 HTTP 探测分类（404/503/400/解码/网络）与双失败合并文案；
 - 电脑端缺 ffmpeg / 文件被移动时 HLS 404/503 的 App 内错误提示与重试；
 - 横屏锁定 + 沉浸式系统栏进出、`onStop`/`onStart` 后按原位置恢复；
 - 真机手势（横拖 HUD、双击、自动隐藏 3s）与触控手感；
@@ -294,5 +302,6 @@ apps/android/
 - 版本更新：真实 GitHub Releases API 响应、国内公益节点（gh-proxy.com / ghfast.top）连通性与限速表现、
   真实 Release 上传符合命名约定的 APK 资产后的选择结果、系统浏览器/下载器 + 系统安装器覆盖安装流程、
   设置页更新区在真机横竖屏/大字体下的显示与触控（本次未联网、未实机验证）。
-- 流式转码的本地实测只是临时库 + 合成 1080p + headless Chrome 的网页 `/transcode` 基准（见 ADR 0024 实测表；
-  Linux Chrome 不原生播放 HLS，HLS 只测服务端 playlist/整段 HTTP 耗时），不含真机/Wi-Fi/真实 HEVC 素材数据。
+- 本仓库没有真机/模拟器：libVLC 运行时行为（解码/seek/硬解/音频焦点/视图挂接/生命周期）只通过编译、
+  JVM 纯逻辑单测与测试 APK 准备验证，未实机播放；VidHub 公开资料只用于方向判断，未做对等基准；
+  ADR 0024 的本地网页 `/transcode` 基准仍只服务网页端，不代表安卓 libVLC 性能。

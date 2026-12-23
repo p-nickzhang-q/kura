@@ -137,8 +137,9 @@ object PlaybackLogic {
     }
 
     /**
-     * ExoPlayer 只有 bufferedPosition 前沿, 历史缓冲区间未知:
+     * 播放器只暴露缓冲前沿（历史缓冲区间未知）:
      * 只把 [current - tol, bufferedPosition - tol] 视为可立即跳, 往回跳一律不假定已缓存。
+     * 注: libVLC 不暴露前方缓冲前沿, PlayerController 一律按缓冲外合并 seek。
      */
     fun isForwardTargetBuffered(
         current: Double,
@@ -282,21 +283,4 @@ object PlaybackLogic {
         return if (watched) "重新播放" else "从头播放"
     }
 
-    /**
-     * 是否走服务端 HLS 按需转码 (ADR 0016)。
-     * 与服务端 /api/item 字段语义对齐: `!directPlay && transcode` (转码不可用时退回直连 /video/:id)。
-     * directPlay=true 仍直连原文件; directPlay=false && transcode=false (无 ffmpeg/不支持) 仍尝试直连。
-     */
-    fun preferHls(directPlay: Boolean, transcode: Boolean): Boolean = !directPlay && transcode
-
-    fun preferHls(file: MediaFile): Boolean = preferHls(file.directPlay, file.transcode)
-
-    /** 播放源路径: HLS 走 `/hls/:id/index.m3u8`, 否则原文件 `/video/:id` (外部播放器仍用 /video/:id)。 */
-    fun playbackPath(fileId: Int, directPlay: Boolean, transcode: Boolean): String =
-        if (preferHls(directPlay, transcode)) "/hls/$fileId/index.m3u8" else "/video/$fileId"
-
-    fun playbackPath(file: MediaFile): String = playbackPath(file.id, file.directPlay, file.transcode)
-
-    /** 播放器顶部胶囊文案: HLS 转码显示「自动转码」, 直连显示「原文件直连」。 */
-    fun qualityLabel(usesHls: Boolean): String = if (usesHls) "自动转码" else "原文件直连"
 }
