@@ -4,7 +4,7 @@
 
 ## 项目
 
-Kura —— 番号制本地影片库管理器。Electron 桌面应用 + 面向 agent 的 CLI,共享一份 TypeScript core 和一个 SQLite 文件。**没有服务端,没有守护进程。**
+Kura —— 番号制本地影片库管理器。Electron 桌面应用 + 面向 agent 的 CLI + **可选的自托管服务端（Docker）/ 网页版**（[ADR 0017](docs/ADR/0017-服务端与网页版.md)），共享一份 TypeScript core 和一个 SQLite 文件。**默认无守护进程；服务端是可选宿主，仅局域网、单用户、访问 token 门槛。**
 
 三个动作:`scan`(只读磁盘) → `scrape`(只读网络) → `organize`(默认 dry-run,`--apply` 才动磁盘)。**互不触发。**
 
@@ -14,6 +14,7 @@ Kura —— 番号制本地影片库管理器。Electron 桌面应用 + 面向 a
 |---|---|
 | 改词、加概念、写用户文案 | [CONTEXT.md](CONTEXT.md) |
 | 加一个数据来源 / 改解析 | [docs/dev/sources.md](docs/dev/sources.md) |
+| 做服务端 / Docker / 网页版 / 改 `KuraApi` 双传输 | [docs/ADR/0017](docs/ADR/0017-服务端与网页版.md) |
 | 改 core / 加任务 | [docs/dev/architecture.md](docs/dev/architecture.md) |
 | 改 CLI 参数或输出 | [docs/dev/cli-contract.md](docs/dev/cli-contract.md) |
 | 产品边界 / 为什么不做某功能 | [docs/ADR/0002](docs/ADR/0002-产品边界.md) |
