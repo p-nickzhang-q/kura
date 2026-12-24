@@ -1,4 +1,4 @@
-# Kura Android（原生 App；当前发布基线 v0.6.82）
+# Kura Android（原生 App；当前发布基线 v0.6.83）
 
 面向局域网播放的 Kura 原生安卓客户端：**Kotlin + Jetpack Compose + libVLC（VLC/FFmpeg）原生播放内核**，
 UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色设计，不是 WebView 套壳。
@@ -41,13 +41,13 @@ cd apps/android
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-### 当前发布包（v0.6.82，ADR 0027）
+### 当前发布包（v0.6.83，ADR 0027）
 
-- 长期 release 签名（非 debuggable）正式包，`versionCode=682`、`versionName=0.6.82`；
+- 长期 release 签名（非 debuggable）正式包，`versionCode=683`、`versionName=0.6.83`；
   包名 `com.kura.remote`，`minSdk 26`、`targetSdk 35`，ABI `arm64-v8a` + `armeabi-v7a`，
   v2/v3 签名验证通过；证书 SHA-256 `12c2ec1088e17df5e0183a215534f613a35c31a797f9ea52506063e22ff4e6a8`
   （与长期 release 证书一致），APK 约 54MB。
-- 发布资产名 `Kura-0.6.82-android.apk`，可覆盖 0.6.80/0.6.81 安装。
+- 发布资产名 `Kura-0.6.83-android.apk`，可覆盖 0.6.80/0.6.81/0.6.82 安装。
 
 ## Release 签名
 
@@ -77,7 +77,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
   $ANDROID_HOME/build-tools/35.0.0/zipalign -c -v 4 app/build/outputs/apk/release/app-release.apk
   ```
 
-- `versionCode` 随版本递增（当前 `682`，对应 `versionName 0.6.82`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
+- `versionCode` 随版本递增（当前 `683`，对应 `versionName 0.6.83`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
 
 APK 信息：包名 `com.kura.remote`，应用名 `Kura`，`minSdk 26`，`compileSdk/targetSdk 35`，
 启动 Activity `com.kura.remote.MainActivity`，无 ActionBar、深色主题、edge-to-edge，

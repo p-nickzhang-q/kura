@@ -41,7 +41,7 @@ RUN pnpm --filter @kura/server build \
 # ---------- runtime: Node 22 + ffmpeg/ffprobe + setpriv (util-linux) ----------
 FROM node:22-bookworm-slim AS runtime
 # 版本与 schema 版本 (镜像元数据; 与 packages/server/src/version.ts、db/schema.ts 同步)
-ARG KURA_VERSION=0.6.82
+ARG KURA_VERSION=0.6.83
 ARG KURA_SCHEMA_VERSION=21
 LABEL org.opencontainers.image.title="Kura Server" \
       org.opencontainers.image.description="Kura 自托管服务端 (仅局域网、单用户、访问 token 门槛)" \

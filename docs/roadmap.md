@@ -21,7 +21,7 @@
 core 新增传输无关 service 层，Electron IPC 与 server 共用；`apps/desktop/src` 的 Vue 界面抽 `KuraApi` 双传输（ipc / http），只有一份 UI。
 **范围**：完整管理面（建库、扫描、刮削、NFO 同步、翻译、整理预览+apply、设置、库管理）+ 播放与进度；
 **单用户、仅局域网、访问 token 门槛（不做账号/会话）**;桌面版与内嵌 LAN 页保持不变、两版本并存。
-**尚未开始**（见 ADR 0028「分期与验证」P0–P4）。
+**已实现**（P0–P4 已落地，见 ADR 0028「分期与验证」与 [deploy-nas.md](dev/deploy-nas.md)）。
 
 ## 一、大概率先做的
 

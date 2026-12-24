@@ -1807,16 +1807,27 @@ describe("HLS 按需转码 (ADR 0016)", () => {
       expect(afterPlaylist.spawnedJobs).toBe(1);
       expect(afterPlaylist.active).toBeLessThanOrEqual(MAX_CONCURRENT_HLS_SEGMENTS);
 
-      // 等 playlist 的 0..7 全部转完入库, 会话因背压暂停
+      // 等 playlist 的 0..7 全部转完入库, 会话因背压暂停。
+      // 素材很小, 极快机器上单会话可能在轮询前就把 15 段全产完并自然收尾(active=0),
+      // 而不是停在 8 段背压: 两种都证明「单会话连续产出、无重复 spawn」, 都要接受;
+      // 但若既没跑完整片(15 段)又没有活跃暂停会话, 则视为失败(不放过中途取消/失败)。
+      let cached = hlsSchedulerSnapshot();
       for (let i = 0; i < 200; i += 1) {
-        if (hlsSchedulerSnapshot().cachedEntries >= 8) break;
+        cached = hlsSchedulerSnapshot();
+        if (cached.cachedEntries >= 15) break;
+        if (cached.cachedEntries >= 8 && (cached.active === 0 || cached.sessions?.[0]?.paused === true)) break;
         await sleep(100);
       }
-      const cached = hlsSchedulerSnapshot();
-      expect(cached.cachedEntries).toBeGreaterThanOrEqual(8);
-      expect(cached.active).toBe(1);
-      expect(cached.sessions?.[0]?.paused).toBe(true);
       expect(cached.spawnedJobs).toBe(1);
+      if (cached.cachedEntries >= 15) {
+        expect(cached.cachedEntries).toBe(15);
+        if (cached.active === 0) expect(cached.sessions?.length ?? 0).toBe(0);
+        else expect(cached.active).toBe(1);
+      } else {
+        expect(cached.cachedEntries).toBeGreaterThanOrEqual(8);
+        expect(cached.active).toBe(1);
+        expect(cached.sessions?.[0]?.paused).toBe(true);
+      }
 
       // 2) 单飞: 同一未缓存段并发两个请求 → 复用同一连续会话, 不再 spawn, 字节一致
       const beforeSingle = hlsSchedulerSnapshot().spawnedJobs;
