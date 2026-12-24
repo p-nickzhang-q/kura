@@ -5,7 +5,7 @@ import { SERVER_VERSION } from "./version";
 import { redactSecrets } from "./redact";
 
 /**
- * packages/server 的独立入口 (ADR 0017 P0)。
+ * packages/server 的独立入口 (ADR 0028 P0)。
  *
  * 默认监听 0.0.0.0:8080 (容器内约定; compose 样例映射宿主 48620:8080)。
  * 环境变量:

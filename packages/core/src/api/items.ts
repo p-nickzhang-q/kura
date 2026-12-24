@@ -1,5 +1,5 @@
 /**
- * 条目列表 / 详情的只读 service (ADR 0017 service 层起步)。
+ * 条目列表 / 详情的只读 service (ADR 0028 service 层起步)。
  *
  * 输入是普通值 (筛选结构 / 分页), 返回可直接 JSON 序列化的形状; 传输层只做参数解析与
  * 错误到状态码的映射。桌面内嵌 LAN 与 packages/server 必须调用同一份函数。

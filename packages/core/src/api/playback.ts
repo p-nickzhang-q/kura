@@ -1,5 +1,5 @@
 /**
- * 播放进度写入口的 service (ADR 0014 / 0017)。
+ * 播放进度写入口的 service (ADR 0014 / 0028)。
  * 唯一写库动作仍是 recordPlayback; 这里只负责输入校验与 HTTP 响应体形状 {ok, progress}。
  */
 import type { Runtime } from "../runtime";

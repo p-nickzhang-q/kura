@@ -1,5 +1,5 @@
 /**
- * 设置与元信息 / 网络自检的传输无关 service (ADR 0017 P2)。
+ * 设置与元信息 / 网络自检的传输无关 service (ADR 0028 P2)。
  *
  * 安全口径:
  *  - `config:get` / `config:set` 只回显 `maskSettings` 脱敏值; 密钥永不进日志或错误体;

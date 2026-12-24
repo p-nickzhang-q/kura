@@ -49,7 +49,7 @@ async function main(): Promise<number> {
 
     const lockLabel = activeCommand.lock?.(parsed) ?? null;
     const execute = () => activeCommand.run({ rt: runtime, out }, parsed);
-    // 长任务走与桌面/服务端同一把跨进程租约锁: 抢不到按 RETRYABLE(3) 退出 (ADR 0017 决策 4)。
+    // 长任务走与桌面/服务端同一把跨进程租约锁: 抢不到按 RETRYABLE(3) 退出 (ADR 0028 决策 4)。
     const data = lockLabel && runtime ? await withLongTaskLock(runtime, lockLabel, execute) : await execute();
     out.result(activeCommand.name, data, activeCommand.render);
     return EXIT.OK;

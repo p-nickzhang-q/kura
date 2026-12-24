@@ -5,7 +5,7 @@ import { extname, isAbsolute, join, relative, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 
 /**
- * 服务端静态托管 Vue 构建产物 (ADR 0017 P3 决策 5/6)。
+ * 服务端静态托管 Vue 构建产物 (ADR 0028 P3 决策 5/6)。
  *
  * 同一份 `apps/desktop/dist` 既给桌面 Electron `loadFile`, 也给服务端 `/` + `/assets/*`。
  * 公开范围只有 **应用外壳**: `/`、`/index.html` 与 Vite 产出的 `/assets/*` (只读、

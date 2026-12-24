@@ -1,11 +1,11 @@
 # 服务端 (`packages/server`) — P0 只读播放 + P1 任务/SSE/租约 + P2 完整管理面 + P3 Vue 双传输
 
-> ADR 0017 的分期落地进度：**P0**（服务端骨头 + 只读浏览/播放 + token 门槛）、
+> ADR 0028 的分期落地进度：**P0**（服务端骨头 + 只读浏览/播放 + token 门槛）、
 > **P1**（任务型写操作 + `/api/tasks` + SSE `/api/events` + 跨进程长任务锁 schema v21）、
 > **P2**（完整管理面：库管理、设置、影视域绑定、条目/待办、目录浏览、路径映射表、能力位、
 > CLI 长任务锁）、**P3**（Vue 双传输 `KuraApi`：一份构建产物同时给 Electron 与服务端；
 > 浏览器完整管理面走 `fetch` + SSE；服务端 `/` 托管 Vue 构建产物，内联 LAN 播放页迁到 `/lan`）。
-> 为什么这样做见 [ADR 0017](../ADR/0017-服务端与网页版.md)；面向普通 NAS 用户的部署/升级步骤见
+> 为什么这样做见 [ADR 0028](../ADR/0028-服务端与网页版.md)；面向普通 NAS 用户的部署/升级步骤见
 > [`deploy-nas.md`](deploy-nas.md)。
 
 ## 它是什么
@@ -340,7 +340,7 @@ JS/CSS 是公开代码，不含 DB/token/密钥。Vue 构建用相对 `base: "./
   `organize --apply` / `cleanup --apply` 同一把锁；抢不到按退出码 `3` (`RETRYABLE`) 失败并给出可读信息；
   干跑预览（`organize` 不带 `--apply`、`nfo sync` 不带 `--apply`）不占锁。
 
-## 路径映射（`pathMappings`，ADR 0017 决策 5）
+## 路径映射（`pathMappings`，ADR 0028 决策 5）
 
 库里 (`libraries.root` / `media_files.path`) 永远存**逻辑路径**（NAS 上看到的绝对路径）；容器/服务端里
 实际可读的路径由 `config.json` 的 `pathMappings` 前缀换算，**不改 DB 里的绝对路径**。

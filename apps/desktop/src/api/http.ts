@@ -2,7 +2,7 @@ import { normalizeToken } from "./token";
 import type { KuraApi, KuraCapabilities, KuraFsList } from "./types";
 
 /**
- * 浏览器传输 (ADR 0017 P3): fetch (Bearer) + SSE (/api/events) 实现同一份 KuraApi。
+ * 浏览器传输 (ADR 0028 P3): fetch (Bearer) + SSE (/api/events) 实现同一份 KuraApi。
  *
  * 口径:
  *  - API 请求把 token 放 `Authorization: Bearer`, 不放 URL (不进入浏览器历史/日志);

@@ -1,7 +1,7 @@
 # NAS 部署与升级（Kura 服务端）
 
 > 面向普通 NAS 用户的分步说明：群晖 Container Manager（DSM）、FnOS、或任意装了 Docker / Compose 的 Linux。
-> 服务端定位见 [ADR 0017](../ADR/0017-服务端与网页版.md) 与 [`server.md`](server.md)：
+> 服务端定位见 [ADR 0028](../ADR/0028-服务端与网页版.md) 与 [`server.md`](server.md)：
 > **单用户、仅局域网、访问 token 等同密码；不提供账号体系，不直接暴露公网。**
 > 远程访问请走 VPN（WireGuard / Tailscale 等）或只在局域网内用。
 

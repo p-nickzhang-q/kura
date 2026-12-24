@@ -15,7 +15,7 @@ import { EventHub } from "../src/events";
 import { startKuraServer } from "../src/server";
 
 /**
- * 服务端 P1 HTTP 层 (ADR 0017): 任务型写操作 + `/api/tasks` + SSE。
+ * 服务端 P1 HTTP 层 (ADR 0028): 任务型写操作 + `/api/tasks` + SSE。
  * 真 listener + fetch, 不需要 Docker, 不依赖网络 (刮削/翻译都走"无事可做/缺凭据"的路)。
  */
 const TOKEN = generateLanToken();

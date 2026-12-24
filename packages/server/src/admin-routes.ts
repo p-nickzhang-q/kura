@@ -70,7 +70,7 @@ import { hubEventSink } from "./events";
 import { redactValue } from "./redact";
 
 /**
- * P2 完整管理面路由 (ADR 0017 决策 2/4)。
+ * P2 完整管理面路由 (ADR 0028 决策 2/4)。
  *
  * 全部服务端专属; 与 P1 任务路由同口径: 先鉴权再路由, 无/错 token 404; GET 不改库;
  * 危险动作必须显式 `confirm:true` (HTTP 不弹窗, 对应桌面确认弹窗)。

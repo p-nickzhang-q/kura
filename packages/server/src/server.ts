@@ -6,7 +6,7 @@ import { classifyAdminRoute, handleAdminRoute } from "./admin-routes";
 import { resolveWebDir, serveWebRequest } from "./web";
 
 /**
- * packages/server 的 HTTP 宿主 (ADR 0017 P0–P3)。
+ * packages/server 的 HTTP 宿主 (ADR 0028 P0–P3)。
  *
  * 路由能力全部来自 core 的传输无关 service + 共享 HTTP 处理器 (handleKuraRequest);
  * 这里只负责: 不鉴权的 /healthz、Vue 应用外壳静态托管 (`/`、`/assets/*`)、监听,
@@ -90,15 +90,15 @@ export function createKuraServer(rt: Runtime, options: KuraServerOptions): Serve
         sendHealthz(rt, options.version, head, res);
         return;
       }
-      // ADR 0017 P3: Vue 构建产物托管在 `/` 与 `/assets/*` (应用外壳公开, 数据仍鉴权)。
+      // ADR 0028 P3: Vue 构建产物托管在 `/` 与 `/assets/*` (应用外壳公开, 数据仍鉴权)。
       if (await serveWebRequest(webDir, req, res, url)) return;
-      // ADR 0017 P1: 任务型写操作 + SSE (服务端专属, 桌面内嵌 LAN 不新增这些路由)。
+      // ADR 0028 P1: 任务型写操作 + SSE (服务端专属, 桌面内嵌 LAN 不新增这些路由)。
       const taskRoute = classifyTaskRoute(url.pathname);
       if (taskRoute) {
         await handleTaskRoute({ rt, token: options.token, hub, deps: options.taskDeps }, req, res, url, taskRoute);
         return;
       }
-      // ADR 0017 P2: 完整管理面 (库/设置/影视绑定/条目/待办/目录浏览)。
+      // ADR 0028 P2: 完整管理面 (库/设置/影视绑定/条目/待办/目录浏览)。
       const adminRoute = classifyAdminRoute(url.pathname);
       if (adminRoute) {
         await handleAdminRoute(

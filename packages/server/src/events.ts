@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { ApiEvent, ApiEventSink } from "@kura/core";
 
 /**
- * SSE 事件总线 (ADR 0017 决策 3)。
+ * SSE 事件总线 (ADR 0028 决策 3)。
  *
  * 一个 `GET /api/events` 流, 事件体 `{channel, payload}`, channel 沿用桌面现有的 7 个
  * 业务推送通道 (`window:state` 是窗口状态, 桌面专属, 不进 SSE)。

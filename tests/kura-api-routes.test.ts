@@ -8,7 +8,7 @@ import { classifyAdminRoute } from "../packages/server/src/admin-routes";
 import { classifyTaskRoute } from "../packages/server/src/routes";
 
 /**
- * 「HTTP 路由 ↔ KuraApi 方法」覆盖清单 (ADR 0017 P3 验收项)。
+ * 「HTTP 路由 ↔ KuraApi 方法」覆盖清单 (ADR 0028 P3 验收项)。
  *  - preload 暴露的每个方法: 要么在路由表里, 要么是桌面专属/本地 no-op;
  *  - 路由表里的每条路由都真的被 packages/server 的路由分类器识别 (防手滑写错路径);
  *  - 每条方法在 createHttpApi 的实现里都是函数。

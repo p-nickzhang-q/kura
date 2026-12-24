@@ -16,7 +16,7 @@ afterEach(async () => {
   for (const dir of cleanups.splice(0)) await rm(dir, { recursive: true, force: true });
 });
 
-describe("服务端访问 token 来源 (ADR 0017 决策 3)", () => {
+describe("服务端访问 token 来源 (ADR 0028 决策 3)", () => {
   test("KURA_TOKEN 环境变量优先于 config.json, 且不覆盖配置文件", async () => {
     const paths = await tempPaths();
     saveSettings(paths, { serverToken: "from-config" });

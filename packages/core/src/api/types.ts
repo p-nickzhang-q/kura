@@ -1,5 +1,5 @@
 /**
- * 传输无关 service 层的最小契约 (ADR 0017 决策 1)。
+ * 传输无关 service 层的最小契约 (ADR 0028 决策 1)。
  *
  * service 只接收普通值、只返回可 JSON 序列化的值、只抛 AppError;
  * HTTP / IPC 都是它的翻译层, 不在这里出现 req/res。
@@ -24,7 +24,7 @@ export interface KuraRequestOptions {
   /** 是否额外开放 `GET /api/resource?name=` (服务端; 桌面内嵌 LAN 路由保持原样)。 */
   resourceRoute?: boolean;
   /**
-   * 播放页路径 (ADR 0017 P3): 桌面内嵌 LAN 仍在 `/`, 服务端把 LAN 页挂到 `/lan`
+   * 播放页路径 (ADR 0028 P3): 桌面内嵌 LAN 仍在 `/`, 服务端把 LAN 页挂到 `/lan`
    * 以让出 `/` 给 Vue 构建产物; manifest 的 start_url 随之使用同一路径。
    */
   lanPagePath?: string;

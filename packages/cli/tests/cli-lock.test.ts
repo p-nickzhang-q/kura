@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { createLibrary, openRuntime } from "@kura/core";
 
 /**
- * CLI 长任务也过一次跨进程租约锁 (ADR 0017 决策 4):
+ * CLI 长任务也过一次跨进程租约锁 (ADR 0028 决策 4):
  * 另一个进程持有 long-task 时, CLI 的 scan / scrape / nfo sync --apply /
  * translate / organize --apply 立刻 RETRYABLE(3) 退出; dry-run 预览不占锁。
  */

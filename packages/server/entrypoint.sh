@@ -1,5 +1,5 @@
 #!/bin/sh
-# Kura 服务端容器入口 (ADR 0017 P4)。
+# Kura 服务端容器入口 (ADR 0028 P4)。
 #
 # PUID/PGID (默认 1000:1000):
 #  - 以 root 启动容器时: 只 chown /data (db/resources/translations/config/logs) 到 PUID:PGID，

@@ -1,5 +1,5 @@
 #
-# Kura 服务端镜像 (ADR 0017 P0–P4)。
+# Kura 服务端镜像 (ADR 0028 P0–P4)。
 # 构建上下文必须是仓库根:  docker build -f packages/server/Dockerfile -t kura-server .
 # 版本号注入:  --build-arg KURA_VERSION=$(node -p "require('./package.json').version")
 #

@@ -335,7 +335,7 @@ export interface ApplyPlanOptions {
   onProgress?: (progress: { index: number; total: number; action: PlanEntry["action"]; path: string }) => void;
   /** 每个条目结束后的结果(成功/失败/本来就不用动)。任务日志靠它记失败原因。 */
   onResult?: (result: ApplyResult, progress: { index: number; total: number }) => void;
-  /** 逻辑路径 → 真实路径 (ADR 0017 路径映射); 不传按同路径。plan/results 保留逻辑路径。 */
+  /** 逻辑路径 → 真实路径 (ADR 0028 路径映射); 不传按同路径。plan/results 保留逻辑路径。 */
   resolvePath?: (path: string) => string;
 }
 

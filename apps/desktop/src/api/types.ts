@@ -1,5 +1,5 @@
 /**
- * 渲染层的传输无关接口 (ADR 0017 P3 决策 6)。
+ * 渲染层的传输无关接口 (ADR 0028 P3 决策 6)。
  *
  * 一份 UI 同时跑在 Electron (preload 的 kura 桥 → ipc) 与浏览器 (fetch + SSE → http)。
  * 接口覆盖全部 preload 暴露的方法与 8 个事件订阅; 额外加能力位、图片 URL 收敛与目录浏览。
@@ -10,7 +10,7 @@ export interface KuraCapabilities {
   ffmpeg?: boolean;
   ffprobe?: boolean;
   transcode?: boolean;
-  /** 桌面能弹系统资源管理器; 服务端没有本地文件夹概念 (ADR 0017 决策 4)。 */
+  /** 桌面能弹系统资源管理器; 服务端没有本地文件夹概念 (ADR 0028 决策 4)。 */
   revealInFolder: boolean;
   /** 至少一个库可整理 (卷可写、未被设为只索引)。 */
   organizeAvailable: boolean;

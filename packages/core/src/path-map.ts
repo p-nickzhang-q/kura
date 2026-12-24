@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import type { Settings } from "./config";
 
 /**
- * 路径映射 (ADR 0017 决策 5)。
+ * 路径映射 (ADR 0028 决策 5)。
  *
  * 库里 (`libraries.root` / `media_files.path`) 存的永远是**逻辑路径** (用户在桌面/NAS 上
  * 看到的绝对路径); 容器/服务端里实际可读的目录由 `config.json` 的 `pathMappings` 前缀换算。

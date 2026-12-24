@@ -64,7 +64,7 @@ kura schema --json
 
 `scan` / `scrape` / `nfo sync --apply`（含 `nfo recover --apply`）/ `translate` /
 `organize --apply` / `cleanup --apply` 与桌面版、服务端共用同一把 `long-task` 租约锁
-（ADR 0017 决策 4）。另一个宿主正在跑长任务时，CLI 立刻以退出码 **3 (`RETRYABLE`)** 失败，
+（ADR 0028 决策 4）。另一个宿主正在跑长任务时，CLI 立刻以退出码 **3 (`RETRYABLE`)** 失败，
 `error.message` 说明「已有任务在进行」；不会排队、不阻塞。干跑预览（如 `organize` 不带
 `--apply`、`nfo sync` 不带 `--apply`）不占锁。
 

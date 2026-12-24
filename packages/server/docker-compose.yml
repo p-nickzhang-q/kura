@@ -1,4 +1,4 @@
-# Kura 服务端 compose 样例 (ADR 0017 P0–P4)。
+# Kura 服务端 compose 样例 (ADR 0028 P0–P4)。
 # 用法 (在仓库根或本目录):
 #   docker compose -f packages/server/docker-compose.yml up -d --build
 #   curl http://127.0.0.1:48620/healthz

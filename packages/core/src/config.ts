@@ -75,13 +75,13 @@ export interface Settings {
    */
   lanToken: string;
   /**
-   * 服务端 (packages/server, ADR 0017) 的访问 token。
+   * 服务端 (packages/server, ADR 0028) 的访问 token。
    * 与桌面 lanToken 不通用 (各是各的凭据), 但同一套生成/常时间校验算法;
    * 优先用环境变量 KURA_TOKEN, 没有时用这里 (首次启动自动生成并写入 0600)。
    * 同样等同密码: 不写日志、不回显明文。
    */
   serverToken: string;
-  /** 路径映射表 (ADR 0017): 逻辑路径前缀 → 容器/服务端真实路径前缀。同路径挂载时为空。 */
+  /** 路径映射表 (ADR 0028): 逻辑路径前缀 → 容器/服务端真实路径前缀。同路径挂载时为空。 */
   pathMappings: PathMapping[];
 }
 

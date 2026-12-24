@@ -12,7 +12,7 @@ export interface KuraEventHandlers {
 }
 
 /**
- * 8 个推送通道统一走 KuraApi 订阅 (ADR 0017 P3):
+ * 8 个推送通道统一走 KuraApi 订阅 (ADR 0028 P3):
  * 桌面仍是 preload 的 ipcRenderer.on 原通道; 浏览器走 /api/events SSE。
  * 返回一个总退订函数, 组件卸载时一次清完。
  */

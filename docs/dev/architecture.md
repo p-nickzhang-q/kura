@@ -197,7 +197,7 @@ GUI / CLI / 服务端 (`packages/server`) 是独立进程,共享一个库文件:
 
 ## 传输无关的 service 层 (`packages/core/src/api/`)
 
-宿主只有三种:桌面 Electron 主进程、CLI、`packages/server`(ADR 0017)。业务只写一份:
+宿主只有三种:桌面 Electron 主进程、CLI、`packages/server`(ADR 0028)。业务只写一份:
 
 | 文件 | 内容 |
 |---|---|

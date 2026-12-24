@@ -6,7 +6,7 @@ import { generateLanToken, openRuntime, type Runtime } from "@kura/core";
 import { startKuraServer } from "../src/server";
 
 /**
- * ADR 0017 P3: 服务端静态托管 Vue 构建产物 + token 门槛。
+ * ADR 0028 P3: 服务端静态托管 Vue 构建产物 + token 门槛。
  *
  * 规则:
  *  - `/` / `/index.html` / `/assets/*` 是公开的应用外壳 (不含库数据, 让浏览器能显示

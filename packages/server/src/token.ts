@@ -6,7 +6,7 @@ import {
 } from "@kura/core";
 
 /**
- * 服务端访问 token 的来源 (ADR 0017 决策 3)。
+ * 服务端访问 token 的来源 (ADR 0028 决策 3)。
  *
  * 优先级: 环境变量 KURA_TOKEN > config.json 的 serverToken > 首次启动生成并写入 config.json (0600)。
  * 与桌面内嵌 LAN 的 lanToken 不通用 (各是各的凭据), 但同一套算法 (generateLanToken / isValidLanToken)。

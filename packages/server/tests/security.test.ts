@@ -7,7 +7,7 @@ import { redactSecrets, redactValue } from "../src/redact";
 import { startKuraServer } from "../src/server";
 
 /**
- * ADR 0017 P4 安全收尾:
+ * ADR 0028 P4 安全收尾:
  *  - 所有响应 (HTML/API/图片/视频/SSE/错误/静态资产/healthz) 统一带 Referrer-Policy: no-referrer
  *    与 X-Content-Type-Options: nosniff;
  *  - 请求日志 / 错误体 / healthz 不含 token 或库信息;

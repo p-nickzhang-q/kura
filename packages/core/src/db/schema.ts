@@ -266,7 +266,7 @@ const MIGRATIONS: string[] = [
   create index if not exists idx_playback_progress_number on playback_progress(number);
   `,
 
-  // v21 — 跨进程长任务锁 (ADR 0017 决策 4): 桌面 / 服务端 / CLI 可以同时开同一个库,
+  // v21 — 跨进程长任务锁 (ADR 0028 决策 4): 桌面 / 服务端 / CLI 可以同时开同一个库,
   // 而 organize 是唯一不可逆的动作 —— 进程内的 exclusive() 变量拦不住另一个进程。
   //
   // 一张租约表, 一把全局锁 (name 只有 'long-task'):

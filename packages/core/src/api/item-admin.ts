@@ -1,5 +1,5 @@
 /**
- * 条目 / 待办 / NFO 恢复的传输无关 service (ADR 0017 P2)。
+ * 条目 / 待办 / NFO 恢复的传输无关 service (ADR 0028 P2)。
  *
  * `item:list` / `item:get` 保留桌面返回形状 (含 coverUrl / panoramaUrl); 图片 URL 的具体
  * 方案由宿主注入 `deps.imageUrl` (桌面 = kura-res:// / kura-file://, 服务端默认 = /api/image)。

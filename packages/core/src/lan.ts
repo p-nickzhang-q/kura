@@ -1781,7 +1781,7 @@ function bearerTokenFromHeader(value: string | string[] | undefined): string | n
 }
 
 /**
- * 共享的 HTTP 请求处理器 (ADR 0012 内嵌 LAN / ADR 0017 服务端同一份路由与播放实现)。
+ * 共享的 HTTP 请求处理器 (ADR 0012 内嵌 LAN / ADR 0028 服务端同一份路由与播放实现)。
  *
  * 桌面 `startLanServer` 传 `{token, host:"desktop"}` (只认 ?token=, 行为与以前逐字节一致);
  * `packages/server` 传 `{token, host:"server", allowBearer:true, resourceRoute:true}`。
@@ -1796,7 +1796,7 @@ export async function handleKuraRequest(
   const token = options.token;
   const method = (req.method ?? "GET").toUpperCase();
   const head = method === "HEAD";
-  // token 在 URL 里: 服务端响应一律禁止 Referer 外带 + nosniff (ADR 0017 P4); 桌面内嵌 LAN 保持原响应头不变。
+  // token 在 URL 里: 服务端响应一律禁止 Referer 外带 + nosniff (ADR 0028 P4); 桌面内嵌 LAN 保持原响应头不变。
   if (options.host === "server") {
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -1849,7 +1849,7 @@ export async function handleKuraRequest(
     return;
   }
 
-  // 服务端额外开放图片缓存资源的只读路由 (ADR 0017 决策 5), 桌面内嵌 LAN 不新增路由。
+  // 服务端额外开放图片缓存资源的只读路由 (ADR 0028 决策 5), 桌面内嵌 LAN 不新增路由。
   if (options.resourceRoute === true && url.pathname === "/api/resource") {
     const found = await resolveResourceFile(rt, (url.searchParams.get("name") ?? "").trim());
     if (!found) {
@@ -1872,7 +1872,7 @@ export async function handleKuraRequest(
     return;
   }
 
-  // 服务端同时认 /api/image 别名 (ADR 0017 决策 5 的 HTTP 版图片路径); 桌面内嵌保持只认 /image。
+  // 服务端同时认 /api/image 别名 (ADR 0028 决策 5 的 HTTP 版图片路径); 桌面内嵌保持只认 /image。
   const routePath = options.host === "server" && url.pathname === "/api/image" ? "/image" : url.pathname;
   const route = classifyLanRoute(routePath);
   const lanPagePath = (options.lanPagePath ?? "/").replace(/\/+$/, "") || "/";

@@ -52,7 +52,7 @@ export async function openRuntime(opts: RuntimeOptions = {}): Promise<Runtime> {
     // 上次被强杀的任务会停在 running, 这里改成 interrupted, 否则界面上永远显示"还在跑"。
     recoverInterrupted(runtime);
     // 强杀的宿主也可能留下一条没人续心跳的长任务租约 (旧租约过期或 owner_pid 已不在), 一并清掉,
-    // 不然重启后第一次 scan/organize 会莫名其妙拿到 RETRYABLE (ADR 0017 决策 4)。
+    // 不然重启后第一次 scan/organize 会莫名其妙拿到 RETRYABLE (ADR 0028 决策 4)。
     releaseStaleLocks(runtime);
     return runtime;
   } catch (err) {

@@ -862,7 +862,7 @@ function mustLibrary(id: number): Library {
 }
 
 /**
- * 服务层的事件出口 (ADR 0017 决策 1): core 里的任务只把 `{channel, payload}` 交给 sink,
+ * 服务层的事件出口 (ADR 0028 决策 1): core 里的任务只把 `{channel, payload}` 交给 sink,
  * 桌面这一侧把它发回渲染进程。每个通道名都在这里字面出现 ——
  * tests/ipc-channels.test.ts 用它守 preload 与主进程的推送契约。
  */
@@ -908,7 +908,7 @@ const desktopItemDeps = (): ItemAdminDeps => ({ ...desktopTaskDeps(), imageUrl: 
  * 同一时刻只允许一个长任务: 扫描与整理并发只会互相拖慢, 进度条也没法用。
  *
  * 进程内那一半在这里 (错误文案与旧 exclusive() 逐字一致), 跨进程那一半在 core 的
- * locks 租约表里 (ADR 0017 决策 4) —— 桌面与服务端同时开同一个库也只能跑一个。
+ * locks 租约表里 (ADR 0028 决策 4) —— 桌面与服务端同时开同一个库也只能跑一个。
  */
 async function exclusive<T>(label: string, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
   return withLongTaskLock(mustRuntime(), label, fn);

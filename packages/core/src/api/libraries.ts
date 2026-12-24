@@ -1,10 +1,10 @@
 /**
- * 媒体库管理的传输无关 service (ADR 0017 P2)。
+ * 媒体库管理的传输无关 service (ADR 0028 P2)。
  *
  * 桌面 IPC / 服务端 HTTP 共用: 建库 (HTTP 用请求体路径, 不弹 dialog)、改名、删索引、
  * 换库根、模板/整理开关、排序、修陈旧索引路径、清空壳目录。
  * 危险动作 (remove/relocate apply/repair-paths apply/cleanup apply) 必须显式 `confirm:true` ——
- * HTTP 不弹窗, 与桌面确认弹窗等价 (ADR 0017 决策 4)。
+ * HTTP 不弹窗, 与桌面确认弹窗等价 (ADR 0028 决策 4)。
  */
 import { basename } from "node:path";
 import type { Runtime } from "../runtime";

@@ -1,5 +1,5 @@
 /**
- * 任务型写操作的传输无关 service (ADR 0017 P1)。
+ * 任务型写操作的传输无关 service (ADR 0028 P1)。
  *
  * 覆盖: scan 启动 / scrape pending + cancel / nfo sync / translate pending + cancel /
  * organize preview + apply / tasks 列表·详情·取消·重跑。
@@ -34,7 +34,7 @@ import { httpFor, type ApiDeps } from "./deps";
  *
  * - `sources` / `translator`: 桌面版必须传 —— 它走 Chromium 的 net.fetch + cookie 仓
  *   (JavDB 302 会丢手工 Cookie 头, 只有 Chromium 的仓认得); 服务端不传, 用 core 默认的
- *   Node HttpClient (ADR 0017 决策 4)。
+ *   Node HttpClient (ADR 0028 决策 4)。
  * - `sink`: 事件出口 —— 桌面接 `webContents.send`, 服务端接 SSE。
  */
 export interface TaskServiceDeps extends ApiDeps {}

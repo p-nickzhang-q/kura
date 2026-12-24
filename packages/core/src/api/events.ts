@@ -1,5 +1,5 @@
 /**
- * 业务事件通道 (ADR 0017 决策 1/3): service 层只把事件交给宿主注入的 sink,
+ * 业务事件通道 (ADR 0028 决策 1/3): service 层只把事件交给宿主注入的 sink,
  * 不关心它是 Electron 的 `webContents.send` 还是服务端的 SSE。
  *
  * channel 沿用桌面现有的 7 个推送通道 —— `window:state` 是窗口状态, 桌面专属, 不进 SSE。

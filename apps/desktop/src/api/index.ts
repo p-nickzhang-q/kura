@@ -9,7 +9,7 @@ export type { ConfirmPrompt, KuraEventSourceFactory, KuraEventSourceLike } from 
 export { KuraHttpError } from "./http";
 
 /**
- * 运行时探测 (ADR 0017 决策 6): `preload 的 kura 桥` 存在 → ipc; 否则 → http。
+ * 运行时探测 (ADR 0028 决策 6): `preload 的 kura 桥` 存在 → ipc; 否则 → http。
  * 一份构建产物同时给 Electron 与浏览器, 不需要两份前端。
  */
 export function createKuraApi(options: Partial<HttpClientOptions> = {}): KuraApi {

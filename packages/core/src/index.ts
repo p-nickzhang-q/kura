@@ -247,7 +247,7 @@ export { cleanupEmptyDirs, episodeBaseName, folderName, hasCleanupWork, hasOrgan
 export type { CleanupReport, VideoOrganizeReport } from "./tasks/organize-video";
 export type { OrganizeOptions, OrganizeReport } from "./tasks/organize";
 
-// ---- 传输无关 service 层 (ADR 0017) ----
+// ---- 传输无关 service 层 (ADR 0028) ----
 export {
   LAN_FACETS_DEFAULT_LIMIT,
   LAN_FACETS_MAX_LIMIT,

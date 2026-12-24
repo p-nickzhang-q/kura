@@ -3,7 +3,7 @@
  *
  * 桌面内嵌 LAN 保持原样只回 {ffmpeg, ffprobe, transcode} (ADR 0012 已有客户端依赖);
  * 服务端没有 Electron, 额外声明:
- *  - revealInFolder:false (ADR 0017 决策 4: 无本地文件夹概念);
+ *  - revealInFolder:false (ADR 0028 决策 4: 无本地文件夹概念);
  *  - organizeAvailable + organizeReason: 探测媒体卷是否可写。只读卷 (Docker `:ro`)
  *    或所有库都设为「只索引」时明确置 false 并给原因, 而不是等点了应用到才失败。
  *    只读卷 + organizeEnabled:false 是合法组合, 扫描/刮削/播放照常可用。

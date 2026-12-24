@@ -1,5 +1,5 @@
 /**
- * 影视域绑定 / 条目操作 / 刮削抽选的传输无关 service (ADR 0017 P2)。
+ * 影视域绑定 / 条目操作 / 刮削抽选的传输无关 service (ADR 0028 P2)。
  * 桌面 IPC handler 与服务端 HTTP 路由都是薄壳; 返回形状与桌面同名通道一致。
  */
 import { dirname } from "node:path";

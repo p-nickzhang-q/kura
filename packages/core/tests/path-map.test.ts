@@ -29,7 +29,7 @@ afterEach(async () => {
   root = null;
 });
 
-describe("路径映射 (ADR 0017 决策 5)", () => {
+describe("路径映射 (ADR 0028 决策 5)", () => {
   test("最长前缀匹配 + 路径分隔符边界, 不改其余部分", () => {
     const mappings = [
       { from: "/volume1/video", to: "/media/video" },

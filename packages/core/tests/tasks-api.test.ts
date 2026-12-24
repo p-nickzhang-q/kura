@@ -39,7 +39,7 @@ import {
 import { hostname as osHostname } from "node:os";
 
 /**
- * 任务型写操作 service + 跨进程长任务锁的离线单测 (ADR 0017 P1)。
+ * 任务型写操作 service + 跨进程长任务锁的离线单测 (ADR 0028 P1)。
  * HTTP 层 (真 server + fetch) 的行为在 packages/server/tests/tasks-http.test.ts。
  */
 

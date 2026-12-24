@@ -5,7 +5,7 @@ import type { KuraFsEntry } from "../api/types";
 import { isSamePath, parentPath, pathBreadcrumbs } from "./pathPicker";
 
 /**
- * 浏览器端的目录选择器 (ADR 0017 决策 4): 走服务端 GET /api/fs/list,
+ * 浏览器端的目录选择器 (ADR 0028 决策 4): 走服务端 GET /api/fs/list,
  * 限制在 KURA_BROWSE_ROOTS / 已配置库根内。
  *
  * 以文件夹浏览为主: 允许根快捷入口 + 可点面包屑 + 目录列表; 手输路径默认折叠,

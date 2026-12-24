@@ -1,7 +1,7 @@
 import type { KuraApi, KuraCapabilities } from "./types";
 
 /**
- * Electron 传输 (ADR 0017 P3): 包现有 `window.kura` (preload), 行为与改动前逐字一致 ——
+ * Electron 传输 (ADR 0028 P3): 包现有 `window.kura` (preload), 行为与改动前逐字一致 ——
  * 不改通道名、入参、返回值形状, 桌面交互 (目录对话框 / 确认弹窗 / 打开文件) 全由主进程做。
  *
  * 这是渲染层里唯一允许直接摸 `window.kura` 的文件 (grep 守卫测试)。

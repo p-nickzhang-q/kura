@@ -15,7 +15,7 @@ import {
 import { createKuraServer, startKuraServer } from "../src/server";
 
 /**
- * packages/server 的 HTTP 层测试 (ADR 0017 P0):
+ * packages/server 的 HTTP 层测试 (ADR 0028 P0):
  * 真 listener + fetch, 不需要 Docker。同时与桌面内嵌 startLanServer 做 JSON 同形对比。
  */
 const TOKEN = generateLanToken();

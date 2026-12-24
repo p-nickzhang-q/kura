@@ -1,5 +1,5 @@
 /**
- * 「KuraApi 方法 ↔ 服务端 HTTP 路由」覆盖清单 (ADR 0017 P3 验收项)。
+ * 「KuraApi 方法 ↔ 服务端 HTTP 路由」覆盖清单 (ADR 0028 P3 验收项)。
  *
  * 这份表是契约测试用的清单: tests/kura-api-routes.test.ts 用它守
  *  (a) preload 暴露的每个方法都被覆盖 (要么发请求, 要么是桌面专属/本地 no-op);

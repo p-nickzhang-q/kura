@@ -5,7 +5,7 @@ import { SCHEMA_VERSION } from "@kura/core";
 import { SERVER_VERSION } from "../src/version";
 
 /**
- * ADR 0017 P4: 镜像元数据/入口脚本与版本号、schema 版本绑定。
+ * ADR 0028 P4: 镜像元数据/入口脚本与版本号、schema 版本绑定。
  * 改版本 (bump-version) 或加迁移 (schema.ts) 而忘了同步 Dockerfile 时, 这里会挡住。
  */
 const serverDir = join(import.meta.dir, "..");

@@ -27,7 +27,7 @@ import { hubEventSink } from "./events";
 import { redactValue } from "./redact";
 
 /**
- * 服务端的任务型写操作路由 + SSE (ADR 0017 P1)。
+ * 服务端的任务型写操作路由 + SSE (ADR 0028 P1)。
  *
  * 全部是 `handleKuraRequest` (core 的只读/播放共享处理器) 之外的**服务端专属**路由:
  * 桌面内嵌 LAN 仍然只有只读 + `POST /playback`, 行为一个字节都不变。

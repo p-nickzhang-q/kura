@@ -27,7 +27,7 @@ import {
 } from "../src/index";
 
 /**
- * 传输无关 service 层的离线单测 (ADR 0017 P0)。
+ * 传输无关 service 层的离线单测 (ADR 0028 P0)。
  * HTTP 层的行为测试在 packages/server/tests/http.test.ts; 这里只验证 service 自己的契约。
  */
 describe("api service 层: 条目 / facets / capabilities", () => {

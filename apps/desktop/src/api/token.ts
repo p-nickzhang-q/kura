@@ -1,5 +1,5 @@
 /**
- * 浏览器访问 token 的落地 (ADR 0017 P3)。
+ * 浏览器访问 token 的落地 (ADR 0028 P3)。
  *
  * 用户用 `http://<nas>:<port>/?token=<token>` 首次打开: 把 token 存进 sessionStorage
  * (刷新/同标签页继续可用), 然后把 query 里的 token 从地址栏抹掉 —— 浏览器历史与

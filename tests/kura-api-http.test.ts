@@ -55,7 +55,7 @@ class FakeEventSource implements KuraEventSourceLike {
   }
 }
 
-describe("KuraApi http 实现 (ADR 0017 P3)", () => {
+describe("KuraApi http 实现 (ADR 0028 P3)", () => {
   test("API 请求用 Bearer 头且 URL 不带 token; 错误信息不泄漏 token", async () => {
     const secret = "super-secret-token-value";
     const { fetchImpl, calls } = recordingFetch(() => jsonResponse([], 200));

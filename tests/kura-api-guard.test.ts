@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 
 /**
- * ADR 0017 P3 守卫: 渲染层只有 `src/api/ipc.ts` 能直接摸 `window.kura`。
+ * ADR 0028 P3 守卫: 渲染层只有 `src/api/ipc.ts` 能直接摸 `window.kura`。
  * 其余文件 (App.vue / 组件 / 组合函数 / 其它 api 实现) 一律走注入的 KuraApi。
  */
 const root = join(import.meta.dir, "..");

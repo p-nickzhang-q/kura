@@ -6,7 +6,7 @@ import { generateLanToken, openRuntime, type Runtime } from "@kura/core";
 import { startKuraServer } from "../src/server";
 
 /**
- * 服务端 P2 完整管理面 HTTP 测试 (ADR 0017):
+ * 服务端 P2 完整管理面 HTTP 测试 (ADR 0028):
  * 真 listener + fetch, 离线; 覆盖库/设置/影视绑定/条目/待办/目录浏览/确认两步/路径映射/只读卷。
  */
 const TOKEN = generateLanToken();
