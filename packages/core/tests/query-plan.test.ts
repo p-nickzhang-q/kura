@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLibrary } from "../src/db/rows";
 import { openRuntime, type Runtime } from "../src/runtime";
-import { MISSING_POSTER_WHERE, countExhausted, countMissingPoster, countPending } from "../src/tasks/scrape";
+import { MISSING_POSTER_WHERE, countExhausted, countMissingPoster, countPending, itemOrderBy } from "../src/tasks/scrape";
 
 /**
  * 守住"按库限定条目"那条查询的复杂度。
@@ -47,8 +47,8 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-function plan(sql: string): string[] {
-  return rt.db.all<{ detail: string }>(`explain query plan ${sql}`).map((row) => row.detail);
+function plan(sql: string, ...params: unknown[]): string[] {
+  return rt.db.all<{ detail: string }>(`explain query plan ${sql}`, params).map((row) => row.detail);
 }
 
 describe("按库限定条目的查询不许退化成全表扫", () => {
@@ -79,6 +79,26 @@ describe("按库限定条目的查询不许退化成全表扫", () => {
     const joined = lines.join("\n");
     expect(joined).toContain("LIST SUBQUERY");
     expect(joined).toContain("media_files_library_number");
+  });
+
+  test("默认排序按最新文件 seen_at 倒序时走 media_files 索引, 不扫全表", () => {
+    const all = itemOrderBy(undefined);
+    const allJoined = plan(
+      `select items.number from items ${all.sql} limit 50 offset 0`,
+      ...all.params,
+    ).join("\n");
+    expect(allJoined).toContain("media_files_number");
+    expect(allJoined).not.toContain("SCAN m");
+    expect(allJoined).not.toContain("SCAN media_files");
+
+    const scoped = itemOrderBy(undefined, libraryId);
+    const scopedJoined = plan(
+      `select items.number from items where items.number in (select number from media_files where library_id = ${libraryId} and number is not null) ${scoped.sql} limit 50 offset 0`,
+      ...scoped.params,
+    ).join("\n");
+    expect(scopedJoined).toContain("media_files_library_number");
+    expect(scopedJoined).not.toContain("SCAN m");
+    expect(scopedJoined).not.toContain("SCAN media_files");
   });
 
   test("缺封面筛选靠 resources 主键做点查, 不扫 resources 表", () => {

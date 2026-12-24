@@ -679,7 +679,10 @@ export interface ListItemOptions {
    * 所以这里只是一条 in 子查询, 不去翻文件名(整理改名后就翻不到了)。
    */
   cracked?: boolean;
-  /** 排序。不给就按更新时间倒序 (最近刮到的在最前)。 */
+  /**
+   * 排序。不给就按**文件加入顺序倒序**: 条目最新文件的 seen_at 最大值越大越前
+   * (刚入库/刚变更的文件排最前); 没有文件的条目排最后。
+   */
   sort?: ItemSort;
 }
 
@@ -713,13 +716,43 @@ export function isItemSortField(value: string): value is ItemSortField {
   return value in SORT_COLUMNS;
 }
 
-function itemOrderBy(sort: ItemSort | undefined): string {
-  if (!sort) return "order by items.updated_at desc";
+interface ItemOrderBy {
+  sql: string;
+  params: unknown[];
+}
+
+/**
+ * 默认排序 = 文件加入顺序倒序。
+ *
+ * `media_files.seen_at` 在扫描时只在文件新增/变更后写 `unixepoch()`, 没变的文件保留
+ * 原值 —— 正好是"加入/变更顺序"。一个条目可能挂多个文件(分集/多个版本), 取最大值。
+ * 只有 `items.updated_at` 是不够的: 同步 NFO / 翻译 / 改字段都会把它推到前面, 列表
+ * 会莫名其妙跳序。
+ *
+ * 走 `media_files_number` 相关子查询 (按库过滤时用 `media_files_library_number`),
+ * 每个条目一次索引查找, 不扫全表。没有文件的条目 `coalesce(..., 0)` 沉底; 同一秒入库
+ * 时再用 `items.updated_at` / `items.number` 兜底, 保证翻页顺序稳定。
+ *
+ * `libraryId` 给定时只取**该库内**文件的最新加入时间 —— 同一个条目在别的库也有文件时,
+ * 按库看列表的口径与库内文件一致。
+ */
+export function itemOrderBy(sort: ItemSort | undefined, libraryId?: number): ItemOrderBy {
+  if (!sort) {
+    const scoped = libraryId !== undefined;
+    const sql = `order by coalesce((
+      select max(m.seen_at) from media_files m
+      where m.number = items.number${scoped ? " and m.library_id = ?" : ""}
+    ), 0) desc, items.updated_at desc, items.number asc`;
+    return { sql, params: scoped ? [libraryId] : [] };
+  }
   const column = SORT_COLUMNS[sort.field];
   const direction = sort.desc ? "desc" : "asc";
-  if (!SORT_TEXT_FIELDS.has(sort.field)) return `order by ${column} ${direction}`;
+  if (!SORT_TEXT_FIELDS.has(sort.field)) return { sql: `order by ${column} ${direction}`, params: [] };
   // 空值固定排最后, 与方向无关
-  return `order by (${column} is null or ${column} = '') asc, ${column} collate nocase ${direction}`;
+  return {
+    sql: `order by (${column} is null or ${column} = '') asc, ${column} collate nocase ${direction}`,
+    params: [],
+  };
 }
 
 /**
@@ -844,8 +877,9 @@ function itemFilters(options: Omit<ListItemOptions, "limit" | "offset">): { wher
 
 export function listItems(rt: Runtime, options: ListItemOptions = {}): ItemView[] {
   const { where, params } = itemFilters(options);
-  const sql = `select items.* from items${where.length > 0 ? ` where ${where.join(" and ")}` : ""} ${itemOrderBy(options.sort)} limit ? offset ?`;
-  const rows = rt.db.all<ItemRow>(sql, [...params, options.limit ?? 50, options.offset ?? 0]);
+  const order = itemOrderBy(options.sort, options.libraryId);
+  const sql = `select items.* from items${where.length > 0 ? ` where ${where.join(" and ")}` : ""} ${order.sql} limit ? offset ?`;
+  const rows = rt.db.all<ItemRow>(sql, [...params, ...order.params, options.limit ?? 50, options.offset ?? 0]);
   // 破解标记一页查一次, 不是逐条 correlated exists —— 列表 100 条就是 100 次点查。
   const cracked = crackedKeys(rt, rows.map((row) => row.number));
   return rows.map((row) => ({
@@ -874,8 +908,9 @@ function crackedKeys(rt: Runtime, keys: string[]): Set<string> {
  */
 export function listItemKeys(rt: Runtime, options: Omit<ListItemOptions, "limit" | "offset"> = {}): string[] {
   const { where, params } = itemFilters(options);
-  const sql = `select items.number from items${where.length > 0 ? ` where ${where.join(" and ")}` : ""} ${itemOrderBy(options.sort)}`;
-  return rt.db.all<{ number: string }>(sql, params).map((row) => row.number);
+  const order = itemOrderBy(options.sort, options.libraryId);
+  const sql = `select items.number from items${where.length > 0 ? ` where ${where.join(" and ")}` : ""} ${order.sql}`;
+  return rt.db.all<{ number: string }>(sql, [...params, ...order.params]).map((row) => row.number);
 }
 
 /**

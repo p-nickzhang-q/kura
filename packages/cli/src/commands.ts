@@ -1233,7 +1233,7 @@ export const COMMANDS: Command[] = [
       { name: "missing", type: "string", description: "list: poster = 只看缓存里还没下到海报的 (整理前要补图的那批)" },
       { name: "cracked", type: "boolean", description: "list: 只看破解版 (原始文件名带 无码/破解/U/UC/LTX… 关键字的)", default: false },
       { name: "off", type: "boolean", description: "favorite: 取消收藏 (默认是收藏)", default: false },
-      { name: "sort", type: "string", description: "list: number | title | release | studio | duration | favorited | updated (默认 updated)" },
+      { name: "sort", type: "string", description: "list: number | title | release | studio | duration | favorited | updated (默认按文件加入顺序倒序)" },
       { name: "desc", type: "boolean", description: "list: 排序方向改为倒序", default: false },
       { name: "detect", type: "boolean", description: "retype: 按当前解析器找出所有可能判错的条目", default: false },
       { name: "apply", type: "boolean", description: "retype --detect: 真的改 (默认只列清单)", default: false },

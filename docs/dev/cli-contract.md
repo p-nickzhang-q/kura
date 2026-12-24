@@ -146,7 +146,11 @@ kura doctor --json
 所以整理改名之后仍然认得出来; 改词表后重扫一次就重判。`config set --cracked-keywords "a,b,c"` 覆盖, `--cracked-keywords=` (空串) = 关掉)、
 `--missing poster`(只看**缓存里还没下到海报**的条目 —— 判据是 `resources` 表里有没有这张图,
 不碰文件系统; 只支持 `poster`: 缩略图与背景都是海报的副产品, 不存在单独缺一个的情况)、
-`--sort number|title|release|studio|duration|favorited|updated`(默认 updated)+ `--desc`。
+`--sort number|title|release|studio|duration|favorited|updated` + `--desc`。
+不传 `--sort` 时按**文件加入顺序倒序**: 条目最新文件的 `media_files.seen_at` 最大值越大越前
+(刚扫描入库/变更的文件排最前), 没有文件的条目排在后面, 同秒写入时再按 `items.updated_at` 与
+`items.number` 稳定排序; 按库筛选 (`--library`) 时取该库内文件的最新加入时间。显式 `--sort updated`
+仍是按 `items.updated_at`。
 `item list` 的结果信封里除 `total` / `pending` / `exhausted` / `favorites` 外还有 `missingPoster`,
 与 `--missing poster` 同口径 —— 界面上的「缺封面 N」点进去必须正好 N 条。
 排序字段走**白名单**, 未知字段是退出码 2; 文本列的空值永远排最后。

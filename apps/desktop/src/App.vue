@@ -316,7 +316,7 @@ const FACET_GROUPS = [
   { key: "directors", label: "导演", filter: "director" },
 ] as const;
 /**
- * 列表排序。点表头切换: 第一次升序, 再点倒序, 第三次回到默认(按更新时间)。
+ * 列表排序。点表头切换: 第一次升序, 再点倒序, 第三次回到默认(按文件加入顺序倒序)。
  * 空值永远排最后 (core 里处理), 所以"未刮削"不会占满第一页。
  */
 type SortField = "number" | "title" | "studio" | "release" | "duration" | "updated";
