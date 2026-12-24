@@ -1,9 +1,10 @@
-# 服务端 (`packages/server`) — P0 只读播放 + P1 任务 / SSE / 租约 + P2 完整管理面
+# 服务端 (`packages/server`) — P0 只读播放 + P1 任务/SSE/租约 + P2 完整管理面 + P3 Vue 双传输
 
 > ADR 0017 的分期落地进度：**P0**（服务端骨头 + 只读浏览/播放 + token 门槛）、
 > **P1**（任务型写操作 + `/api/tasks` + SSE `/api/events` + 跨进程长任务锁 schema v21）、
 > **P2**（完整管理面：库管理、设置、影视域绑定、条目/待办、目录浏览、路径映射表、能力位、
-> CLI 长任务锁）。**P3（Vue 双传输 / 一份 UI）还没做**；网页目前仍只有内联 LAN 播放页。
+> CLI 长任务锁）、**P3**（Vue 双传输 `KuraApi`：一份构建产物同时给 Electron 与服务端；
+> 浏览器完整管理面走 `fetch` + SSE；服务端 `/` 托管 Vue 构建产物，内联 LAN 播放页迁到 `/lan`）。
 > 为什么这样做见 [ADR 0017](../ADR/0017-服务端与网页版.md)。
 
 ## 它是什么
@@ -19,8 +20,13 @@
 - 事件通过宿主注入的 sink 走（桌面 `webContents.send`、服务端 SSE）；长任务互斥走
   `api/locks.ts` 的跨进程租约，**桌面 / 服务端 / CLI** 共用同一把 `long-task` 锁。
 - **路径映射**：`config.json` 的 `pathMappings: [{from, to}]` + `resolveRealPath()`；DB 永远存逻辑路径。
-- 网页就是现有的内联 LAN 播放页（`LAN_PLAYER_PAGE`），含 PWA manifest / sw.js / 图标路由。
-- **Android App 零改动**：填 `http://<NAS>:48620` + token 即可（App 只认 baseUrl + token）。
+- **网页版**：服务端在 `/` 托管 `apps/desktop/dist`（同一份 Vite 构建产物，Electron 用 `loadFile` 加载它，
+  服务端用 `GET /` + `GET /assets/*` 提供它）。渲染层 `KuraApi` 运行时探测 `preload 的 kura 桥`：
+  存在走 ipc（桌面行为不变），否则走 `fetch`（Bearer） + SSE；浏览器里是完整管理面。
+- **LAN 播放页**：既有内联 `LAN_PLAYER_PAGE` 保留在 **`/lan?token=<token>`**（桌面内嵌 LAN 仍在 `/`，行为不变），
+  manifest 的 `start_url` 在服务端随之指向 `/lan?token=...`；PWA 图标 / `sw.js` 仍公开。
+- **Android App 零改动**：填 `http://<NAS>:48620` + token 即可（App 只认 baseUrl + token；`/api/*`、`/image`、
+  `/video`、`/transcode`、`/hls`、`/playback` 旧路由全部不变）。
 
 ## 运行
 
@@ -41,6 +47,7 @@ KURA_DATA_DIR=/tmp/kura-data KURA_PORT=8080 node packages/server/dist/index.js
 | `KURA_TOKEN` | — | 访问 token；**优先于** `config.json` 的 `serverToken` |
 | `KURA_FFMPEG` | — | 指定 ffmpeg 绝对路径（ffprobe 同目录优先；未装时 `capabilities.transcode=false`） |
 | `KURA_BROWSE_ROOTS` | 已配置库根 | 目录浏览与 `library:add` 的允许根（按平台路径分隔符 `:` / `;` 分隔）。配置了 `pathMappings` 时可填**逻辑路径**，列表时按映射换算；留空 = 用已配置的库根（逻辑路径） |
+| `KURA_WEB_DIR` | 仓库 `apps/desktop/dist` / 运行目录 `web` | Vue 构建产物目录（Docker 镜像里为 `/app/web`）；托管到 `/` 与 `/assets/*` |
 
 ### 访问 token（等同密码）
 
@@ -50,10 +57,18 @@ KURA_DATA_DIR=/tmp/kura-data KURA_PORT=8080 node packages/server/dist/index.js
 - 请求方式：`?token=<token>`（浏览器 / Android / 播放器）或 `Authorization: Bearer <token>`
   （脚本/agent；服务端额外支持，桌面内嵌 LAN 仍只认 query）。
 - **无 token / 错 token 一律 404**（先鉴权再路由，不泄露路由与资源是否存在）；
-  公开静态资产（`/icons/*`、`/apple-touch-icon.png`、`/sw.js`）按 `findLanPublicAsset` 在鉴权前分流。
+  公开的只有给浏览器加载外壳用的静态资产（Vue 构建产物 `/`、`/index.html`、`/assets/*`）与既有 PWA 资产
+  （`/icons/*` 白名单、`/apple-touch-icon.png`、`/sw.js`，按 `findLanPublicAsset` 在鉴权前分流）。
 - **不打印 token**：启动日志只说 token 来源，不打印明文或带 token 的 URL；`/healthz` 不含 token；
   `/data/config.json` 是用户自己查看 token 的唯一地方（`docker exec kura-server cat /data/config.json`）。
 - 轮换：改 `KURA_TOKEN` 或改 `config.json` 的 `serverToken` 后重启即可，旧链接/Android 配置立即失效。
+- **浏览器网页版 token 处理**：
+  - 打开 `http://<NAS>:48620/?token=<访问 token>`：页面把 token 存进 **sessionStorage**（键 `kura.token`，
+    刷新/同标签页继续可用），并立刻用 `history.replaceState` 把 query 里的 token 从地址栏抹掉；
+  - 之后的 API 用 `Authorization: Bearer <token>`（服务端已支持），图片 URL（`imageUrl()`）与 SSE `/api/events`
+    只能走查询参数 `?token=` 时由客户端自动拼接；全程日志/错误信息不打印 token；
+  - 无 token / 无效 token：`/` 仍是公开的 Vue 应用外壳，页面会向 `/api/capabilities` 探测并显示
+    「缺少访问 token / 访问 token 无效」提示页（可粘贴 token 重试）；**所有数据路由仍 404**（`/api/*`、`/lan`、`/manifest.webmanifest`）。
 - **公网明确不做**：仅局域网（含 Docker 网桥）；远程请套 VPN 或你自己的反代 + HTTPS。
   反代请配置 access log 不记 query（token 在 URL 里），页面响应已带 `Referrer-Policy: no-referrer`。
 
@@ -63,8 +78,10 @@ KURA_DATA_DIR=/tmp/kura-data KURA_PORT=8080 node packages/server/dist/index.js
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET/HEAD | `/`、`/index.html` | 内联 LAN 播放页（带 token 访问；内嵌 manifest 链接含当前 token） |
-| GET | `/manifest.webmanifest` | PWA manifest（`start_url` 带 token；需鉴权） |
+| GET/HEAD | `/`、`/index.html` | **Vue 构建产物入口**（公开的应用外壳，不含库数据；页面脚本读取/提示 token） |
+| GET/HEAD | `/assets/*` | **Vue 构建产物静态资源**（公开，只按精确路径读取；长缓存 immutable；拒绝 `..`/穿越） |
+| GET/HEAD | `/lan`、`/lan/` | 内联 LAN 播放页（需 token；manifest 链接含当前 token）；桌面内嵌 LAN 仍在 `/` |
+| GET | `/manifest.webmanifest` | PWA manifest（`start_url=/lan?token=...`；需鉴权） |
 | GET/HEAD | `/icons/icon-192.png`、`/icons/icon-512.png`、`/icons/icon-maskable-512.png`、`/apple-touch-icon.png`、`/sw.js` | 公开静态资产（不鉴权，仅固定路径） |
 | GET/HEAD | `/api/items` | 条目列表（筛选/分页/封面/播放聚合；与桌面 LAN 同形 JSON） |
 | GET/HEAD | `/api/item?key=` | 条目详情 + 文件列表 + 探测编码 + 进度 |
@@ -77,6 +94,41 @@ KURA_DATA_DIR=/tmp/kura-data KURA_PORT=8080 node packages/server/dist/index.js
 | POST | `/playback` | 写播放进度（唯一写入口，只写 `playback_progress`；GET/HEAD 405） |
 | GET/HEAD | `/api/resource?name=<sha1>.<ext>` | 图片缓存资源（仅服务端；白名单 `^[a-f0-9]{8,64}\.(jpg\|jpeg\|png\|webp\|gif)$`，限定在 `dataDir/resources` 内） |
 | GET/HEAD | `/healthz` | **不鉴权**，只回 `{ok, version, schemaVersion}`，不含库内容/密钥/token |
+
+### 静态资源放行规则（P3）
+
+公开（**不鉴权**）的只有「应用外壳」与既有 PWA 资产，浏览器拿不到任何库数据：
+- `GET /`、`GET /index.html` → `<webDir>/index.html`（`Cache-Control: no-store`，`Referrer-Policy: no-referrer`）；
+- `GET /assets/*` → `<webDir>/assets/` 下的精确文件（`Cache-Control: public, max-age=31536000, immutable`；
+  解码后拒绝空段、`.`、`..`、反斜杠、绝对路径，只允许 assets 目录内文件，不列目录不读 `webDir` 其它文件）；
+- 既有 `findLanPublicAsset` 白名单：`/icons/icon-192.png`、`/icons/icon-512.png`、`/icons/icon-maskable-512.png`、
+  `/apple-touch-icon.png`、`/sw.js`（固定精确路径，其它 `/icons/*` 仍 404）；
+- `GET /healthz` 不鉴权，只回 `{ok, version, schemaVersion}`。
+
+其余全部先鉴权再路由：`/api/*`（含只读列表/图片/能力位）、`/lan`、`/manifest.webmanifest`、`/image`、
+`/video/:id`、`/transcode/:id`、`/hls/...`、`/playback` —— 无/错 token 一律 **404**（不泄露路由存在性）。
+`/assets/*` 与 `/` 公开是 P3 的设计取舍：这样浏览器刷新/无 token 时仍能加载 Vue 外壳并显示明确提示；
+JS/CSS 是公开代码，不含 DB/token/密钥。Vue 构建用相对 `base: "./"`，同一份 `dist/index.html` 在 Electron
+`loadFile` 与服务端 HTTP 根下都能加载资源。
+
+### 浏览器里的网页版（P3）
+
+- 入口 `http://<NAS>:48620/?token=<访问 token>`（或已在 sessionStorage 里有 token 时直接打开 `/`）。
+- 完整管理面可用：条目列表/筛选/详情/收藏/锁定/改类型、扫描（含进度）、刮削、翻译（含进度）、NFO 同步/恢复、
+  整理 preview → 确认 apply、库管理（增/删/改名/排序/换库根/模板/整理开关/清空目录/修路径）、设置、
+  待办、影视域绑定/找建议/改绑/合并/解绑、任务列表/取消/重跑/失败项、目录浏览 `/api/fs/list`、图片/播放。
+- **浏览器不能用的桌面专属交互**（按 `capabilities` / 传输自动隐藏或禁用，接口存在但服务端回 501）：
+  - 打开文件/定位（`data:open`、`files:reveal` → `revealInFolder:false`，页面隐藏「定位/打开」按钮）；
+  - 系统目录选择框：建库与 `relocate` 改用 `/api/fs/list` 的路径浏览弹窗 + 手填路径，路径放进请求体；
+  - 窗口控制按钮（最小化/最大化/关闭/DevTools）与自绘标题栏拖拽（`window:*` 为 no-op，页面隐藏按钮）；
+  - 手机 LAN 播放开关（桌面内嵌 LAN 专属；服务端本身就是常驻 HTTP 服务，页面隐藏该设置项）；
+  - 自动更新提示（`checkUpdate` 路由仍在，页面在浏览器模式隐藏桌面更新提示/按钮）。
+- 写操作确认：`organize apply`、`library remove`、`library cleanup`、`library repair-paths`、`library relocate`、
+  `nfo recover` 都遵守「先 preview/干跑 → 浏览器确认对话框 → 第二次请求带 `confirm:true`」；
+  `organize apply` 页面本身也有二次确认态。
+- 只读卷：`/api/capabilities` 报 `organizeAvailable:false` + 原因，整理预览仍可用、确认应用被禁用。
+- 目录浏览只允许 `KURA_BROWSE_ROOTS`（默认已配置库根）之内；**全新库第一次建库**时若没有库根，
+  先配 `KURA_BROWSE_ROOTS`（或直接在弹窗输入路径），之后再浏览。
 
 ### 能力位（`GET /api/capabilities`）
 
@@ -393,7 +445,9 @@ curl http://127.0.0.1:48620/healthz
 docker run --rm -v kura-data:/data kura-server:local cat /data/config.json
 ```
 
-- 基础镜像 `node:22-bookworm-slim`；构建阶段用 bun 打包成单文件 `dist/index.js`，运行期只需要 Node + ffmpeg/ffprobe。
+- 基础镜像 `node:22-bookworm-slim`；构建阶段用 bun 打包服务端单文件 `dist/index.js` 并用 Vite 构建桌面渲染层
+  （`apps/desktop/dist`），运行期只需要 Node + ffmpeg/ffprobe + `/app/web` 静态产物 (`KURA_WEB_DIR=/app/web`)。
+  用的是**同一份 UI 构建产物**（同一份 `dist/index.html` 与 hash 后的 `/assets/*`），不是第二套页面。
 - 镜像内含 ffmpeg/ffprobe（apt `ffmpeg`）；缺 ffmpeg 时 `/api/capabilities` 报 `transcode:false`，直连不受影响。
 - 以非 root 用户 `node`（uid 1000）运行；`/data` 已 chown。媒体卷推荐按宿主 uid 对齐（compose 里 `user:` 或宿主 `chown`）。
 - 媒体卷可以只读挂载 `:ro`：只读时 `/api/capabilities` 报 `organizeAvailable:false` + 原因；扫描/刮削/播放照常，
@@ -401,7 +455,8 @@ docker run --rm -v kura-data:/data kura-server:local cat /data/config.json
 - 使用 `pathMappings` 时在 `/data/config.json` 里配置 `{from,to}`（不要在容器里 `library relocate` 改库）；
   `KURA_BROWSE_ROOTS` 可填逻辑路径，列表与建库都按映射换算。
 - compose 样例见 [`packages/server/docker-compose.yml`](../../packages/server/docker-compose.yml)：`/data` 卷 + 同路径媒体卷挂载；
-  宿主端口示例 `48620:8080`。
+  宿主端口示例 `48620:8080`。启动后：网页版 `http://<NAS>:48620/?token=<访问 token>`；
+  旧 LAN 播放页 / 手机 PWA `http://<NAS>:48620/lan?token=<访问 token>`；`/healthz` 不鉴权。
 - 数据目录 `/data` 里是 `kura.db`、`resources/`、`translations.db`、`config.json`(0600)、`logs/`。
 
 ## 安全边界（须知）
@@ -412,12 +467,15 @@ docker run --rm -v kura-data:/data kura-server:local cat /data/config.json
 - token 在 URL 里：浏览器历史/书签/反代日志/屏幕分享都可能泄露；脚本优先用 `Authorization: Bearer`，
   反代不记 query，响应已带 `Referrer-Policy: no-referrer`。
 - `dataDir/config.json` 仍是 0600；`config:get` / `config:set` 与任何日志只给脱敏值；密钥不写日志/错误体/SSE。
+- 网页版 `/` 与 `/assets/*` 公开（应用外壳，不含库数据）；数据/图片/视频/SSE 与 `/lan` 一律要求 token，
+  无/错 token 404。浏览器 token 存 sessionStorage 并从地址栏抹掉 query；仍建议脚本用 `Authorization: Bearer`。
 
 ## 验证
 
 ```bash
 bun test packages/core/tests/api.test.ts packages/core/tests/tasks-api.test.ts packages/core/tests/path-map.test.ts
 bun test packages/server/tests packages/cli/tests
-bun test                                    # 全量离线 (含迁移 v21 / 锁 / SSE / 路径映射 / 管理面)
+bun test tests/kura-api-guard.test.ts tests/kura-api-ipc.test.ts tests/kura-api-http.test.ts tests/kura-api-http-e2e.test.ts tests/kura-api-routes.test.ts
+bun test                                    # 全量离线 (含迁移 v21 / 锁 / SSE / 路径映射 / 管理面 / KuraApi 双传输与静态托管)
 pnpm typecheck                              # 含 packages/server/src
 ```
