@@ -237,6 +237,8 @@ const page = ref(0);
 /** 正在改名的库 id 与草稿 (Electron 的渲染进程没有 window.prompt, 只能自己做行内输入)。 */
 const renamingId = ref<number | null>(null);
 const renameDraft = ref("");
+/** 库里编辑表单里的「允许整理」草稿: 与名字一起在点 ✓ 时提交, 取消则丢弃。 */
+const renameOrganizeDraft = ref(true);
 /**
  * 改名输入框的引用。
  *
@@ -1063,10 +1065,7 @@ const todoRows = computed<TodoRow[]>(() => {
       action: "打开预览",
       disabled: false,
       next: false,
-      go: async () => {
-        await preview();
-        openView("plan");
-      },
+      go: openPlan,
     });
 
     rows.push({
@@ -1154,7 +1153,7 @@ const paletteActions = computed<PaletteAction[]>(() => {
       disabled: libraries.value.length === 0,
       run: repairPaths,
     },
-    { id: "plan", title: "整理预览", hint: noOrganize ? "该库设为只索引, 不会整理" : "先看清单再执行", disabled: !hasLibrary, run: async () => { await preview(); openView("plan"); } },
+    { id: "plan", title: "整理预览", hint: noOrganize ? "该库设为只索引, 不会整理" : "先看清单再执行", disabled: !hasLibrary, run: openPlan },
     { id: "todo", title: "去待办", hint: "还差多少、下一步做什么", disabled: false, run: () => { tab.value = "todo"; } },
     { id: "unparsed", title: "去未识别", hint: "认不出的文件 / 目录", disabled: false, run: () => openView("unparsed") },
     { id: "items", title: "去条目", hint: "整个库的列表", disabled: false, run: () => { tab.value = "items"; } },
@@ -2291,6 +2290,7 @@ async function run<T>(label: string, fn: () => Promise<T>): Promise<T | null> {
 function startRename(library: KuraLibrary): void {
   renamingId.value = library.id;
   renameDraft.value = library.name;
+  renameOrganizeDraft.value = library.organizeEnabled !== false;
   // 只把光标放到末尾, 不做全选: 深色主题下"全选高亮"的默认样式是一团灰,
   // 看着像输入框坏了。想整段替换的人按 Ctrl+A 就行。
   void nextTick(() => {
@@ -2304,20 +2304,43 @@ function startRename(library: KuraLibrary): void {
 function cancelRename(): void {
   renamingId.value = null;
   renameDraft.value = "";
+  renameOrganizeDraft.value = true;
 }
 
 async function commitRename(library: KuraLibrary): Promise<void> {
   // 回车和失焦会连发, 第二次进来时 renamingId 已经清空, 直接忽略
   if (renamingId.value !== library.id) return;
   const name = renameDraft.value.trim();
+  const organize = renameOrganizeDraft.value;
+  const nameChanged = name !== "" && name !== library.name;
+  const organizeChanged = organize !== (library.organizeEnabled !== false);
   renamingId.value = null;
-  if (!name || name === library.name) return;
+  if (!nameChanged && !organizeChanged) return;
 
-  const updated = await run("改名", () => api.renameLibrary(library.id, name));
-  if (updated) {
-    await refreshAll();
-    note.value = `已改名为 ${updated.name}`;
+  let finalName = library.name;
+  if (nameChanged) {
+    const updated = await run("改名", () => api.renameLibrary(library.id, name));
+    if (!updated) return;
+    finalName = updated.name;
   }
+  if (organizeChanged) {
+    const updated = await run("切换整理开关", () => api.setLibraryOrganize(library.id, organize));
+    if (!updated) {
+      // 名字已经改成功了, 别让"改名结果"因为开关失败而看不见
+      if (nameChanged) {
+        await refreshAll();
+        note.value = `已改名为 ${finalName}`;
+      }
+      return;
+    }
+    if (library.id === selectedId.value) plan.value = null;
+  }
+
+  await refreshAll();
+  const organizeNote = organize ? "已允许整理" : "已设为只索引: 不会移动/改名/写 NFO";
+  if (nameChanged && organizeChanged) note.value = `已改名为 ${finalName}, ${organizeNote}`;
+  else if (nameChanged) note.value = `已改名为 ${finalName}`;
+  else note.value = organizeNote;
 }
 
 async function addLibrary(domain: "av" | "video" = "av"): Promise<void> {
@@ -3322,6 +3345,12 @@ async function preview(): Promise<void> {
   }
 }
 
+/** 打开整理预览页: 只索引库也允许进 (在那里能勾「允许整理」), 生成计划由 preview 判断。 */
+async function openPlan(): Promise<void> {
+  await preview();
+  openView("plan");
+}
+
 async function apply(): Promise<void> {
   if (selectedId.value === null) return;
   organizeProgress.value = { index: 0, total: 0, key: "准备中" };
@@ -3584,15 +3613,25 @@ async function testDmm(): Promise<void> {
             <!-- 改名: 就地一条输入 + 显式的保存/取消。不用 blur 提交 ——
                  点保存时 blur 会先触发一次, 结果是"保存成功但界面报错" -->
             <form v-if="renamingId === library.id" class="lib-edit" @submit.prevent="commitRename(library)">
-              <input
-                :ref="bindRenameInput"
-                v-model="renameDraft"
-                type="text"
-                aria-label="媒体库名称"
-                @keyup.esc="cancelRename"
-              />
-              <button type="submit" class="lib-edit-ok" title="保存" aria-label="保存名称">✓</button>
-              <button type="button" title="取消" aria-label="取消改名" @click="cancelRename">✕</button>
+              <div class="lib-edit-row">
+                <input
+                  :ref="bindRenameInput"
+                  v-model="renameDraft"
+                  type="text"
+                  aria-label="媒体库名称"
+                  @keyup.esc="cancelRename"
+                />
+                <button type="submit" class="lib-edit-ok" title="保存" aria-label="保存名称">✓</button>
+                <button type="button" title="取消" aria-label="取消改名" @click="cancelRename">✕</button>
+              </div>
+              <!-- 只索引库在待办页看不到整理入口, 这里必须有地方能改回来 -->
+              <label
+                class="check lib-edit-check"
+                title="允许整理会移动文件、改名、写 NFO；不勾选 = 只索引"
+              >
+                <input v-model="renameOrganizeDraft" type="checkbox" :disabled="busy" />
+                <span>允许整理 <small class="muted">(会移动/改名/写 NFO；不勾选 = 只索引)</small></span>
+              </label>
             </form>
             <!-- 删库只删索引, 这句话必须让人看见 —— 否则没人敢点 -->
             <div v-else-if="removingId === library.id" class="lib-confirm">
@@ -3671,6 +3710,9 @@ async function testDmm(): Promise<void> {
               </button>
               <button type="button" :disabled="busy || !selected" @click="repairPaths">
                 修复索引路径
+              </button>
+              <button type="button" :disabled="busy || !selected" @click="moreOpen = false; openPlan()">
+                整理预览
               </button>
               <button type="button" :disabled="busy || !selected" @click="moreOpen = false; startRename(selected!)">
                 重命名这个库
@@ -5888,15 +5930,21 @@ h1 {
 /* 改名: 卡片内联一条输入, 高度与库行一致 (44px 触控), 保存/取消各一个方形按钮 */
 .lib-edit {
   display: flex;
-  gap: 4px;
-  align-items: center;
+  flex-direction: column;
+  gap: 6px;
   padding: 4px;
   border: 1px solid var(--accent);
   border-radius: var(--radius-sm);
   background: var(--panel-2);
 }
 
-.lib-edit input {
+.lib-edit-row {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.lib-edit-row input {
   flex: 1;
   min-width: 0;
   height: 44px;
@@ -5909,8 +5957,23 @@ h1 {
   font-size: var(--fs-body);
 }
 
-.lib-edit input:focus {
+.lib-edit-row input:focus {
   outline: none;
+}
+
+.lib-edit-check {
+  gap: 6px;
+  padding: 2px 6px 4px;
+  font-size: var(--fs-label);
+  cursor: pointer;
+}
+
+.libs .lib-edit-check input {
+  flex: none;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 0;
 }
 
 .libs .lib-edit button {

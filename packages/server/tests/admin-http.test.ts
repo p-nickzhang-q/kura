@@ -302,6 +302,15 @@ describe("服务端 P2 管理面 HTTP", () => {
       };
       expect(onlyIndexCaps.organizeAvailable).toBe(false);
       expect(onlyIndexCaps.organizeReason).toContain("只索引");
+      // 网页版库编辑表单里也能改回「允许整理」: 同一路由反向调用必须落库
+      const restored = await postJson(base, "/api/library/set-organize", { libraryId, enabled: true });
+      expect(restored.status).toBe(200);
+      expect(((await restored.json()) as { organizeEnabled: boolean }).organizeEnabled).toBe(true);
+      const afterRestore = (await (await fetch(`${base}${auth("/api/capabilities")}`)).json()) as {
+        organizeAvailable: boolean;
+        organizeReason: string | null;
+      };
+      expect(afterRestore.organizeReason).not.toContain("只索引");
       const scan = await postJson(base, "/api/scan", { libraryId });
       expect(scan.status).toBe(200);
       expect(((await scan.json()) as { counts: { added: number } }).counts.added).toBe(1);

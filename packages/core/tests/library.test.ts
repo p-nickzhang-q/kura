@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { librarySetOrganizeApi } from "../src/api/libraries";
 import { createLibrary, deleteLibrary, findLibrary, listLibraries, pruneOrphanItems, renameLibrary, reorderLibraries, updateLibraryTemplate } from "../src/db/rows";
 import { openRuntime, type Runtime } from "../src/runtime";
 import { scan } from "../src/tasks/scan";
@@ -68,6 +69,21 @@ describe("添加媒体库", () => {
   test("空名字被拒绝", () => {
     const library = createLibrary(rt.db, { name: "库A", root: join(root, "a") });
     expect(() => renameLibrary(rt.db, library.id, "   ")).toThrow(/不能为空/);
+  });
+
+  test("允许整理开关走 API 官方口径: 默认允许, 可改回只索引再恢复 (桌面 ipc 与网页 http 共用)", () => {
+    const library = createLibrary(rt.db, { name: "库A", root: join(root, "a") });
+    expect(library.organizeEnabled).toBe(true);
+
+    const off = librarySetOrganizeApi(rt, { libraryId: library.id, enabled: false }) as { organizeEnabled: boolean };
+    expect(off.organizeEnabled).toBe(false);
+    expect(findLibrary(rt.db, library.id)?.organizeEnabled).toBe(false);
+
+    const on = librarySetOrganizeApi(rt, { libraryId: library.id, enabled: true }) as { organizeEnabled: boolean };
+    expect(on.organizeEnabled).toBe(true);
+    expect(findLibrary(rt.db, library.id)?.organizeEnabled).toBe(true);
+
+    expect(() => librarySetOrganizeApi(rt, { libraryId: 99999, enabled: false })).toThrow(AppError);
   });
 
   test("同一个目录重复添加给出可读的错误, 不是 SQLite 原文", () => {
