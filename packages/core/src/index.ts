@@ -50,7 +50,7 @@ export type {
   RecordPlaybackInput,
 } from "./playback";
 export { resolveLlm, resolveTmdbEnv, translateEnabled } from "./config";
-export { AUTO_PROXY, DEFAULT_SCRAPE_CONCURRENCY, EMPTY_SETTINGS, MAX_SCRAPE_CONCURRENCY, isDmmConfigured, loadSettings, maskSecret, maskSettings, normalizeCookie, normalizeScrapeConcurrency, proxyCandidates, resetProxyCache, resolveDmmEnv, resolveJavdbCookie, resolveProxy, resolveProxyUrl, saveSettings, settingsPath } from "./config";
+export { AUTO_PROXY, DEFAULT_SCRAPE_CONCURRENCY, EMPTY_SETTINGS, MAX_SCRAPE_CONCURRENCY, isDmmConfigured, loadSettings, maskSecret, maskSettings, normalizeCookie, normalizeScrapeConcurrency, proxyCandidates, resetProxyCache, resolveDmmEnv, resolveJavdbCookie, resolveProxy, probeTcpUrl, resolveProxyUrl, saveSettings, settingsPath } from "./config";
 export type { ProbeOptions } from "./config";
 export type { Settings } from "./config";
 export type { Paths } from "./paths";

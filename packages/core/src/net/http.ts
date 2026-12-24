@@ -30,7 +30,19 @@ export interface HttpClientOptions {
   minIntervalMs?: number;
   /** 显式代理, 如 http://127.0.0.1:7890。未设置时走运行时默认(见 createFetch)。 */
   proxy?: string;
+  /**
+   * 惰性解析代理地址 (如 config 的 `auto` 需要 async 探测)。
+   *
+   * 与 `proxy` 二选一: 首次请求前解析一次, 之后该客户端复用结果; 需要按新设置
+   * 生效时由调用方新建客户端 (service 的默认工厂每次请求都新建)。`fetchImpl` 已注入时忽略。
+   */
+  proxyResolver?: () => Promise<string | undefined>;
   fetchImpl?: FetchLike;
+}
+
+interface HttpTransport {
+  fetchImpl: FetchLike;
+  proxy?: string;
 }
 
 const DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -62,19 +74,20 @@ export function createFetch(proxy?: string): FetchLike {
   return (url, init) => proxiedNodeFetch(url, init, proxy);
 }
 
-let nodeProxyAgent: unknown | null = null;
+/** 每个代理地址一个 ProxyAgent: 服务端改配置后不能继续复用旧代理。 */
+const nodeProxyAgents = new Map<string, unknown>();
 
 async function proxiedNodeFetch(url: string, init: FetchInit, proxy: string): Promise<Response> {
-  if (!nodeProxyAgent) {
+  let agent = nodeProxyAgents.get(proxy);
+  if (!agent) {
     try {
-      // 可选依赖: 没装就给出可行动的提示, 而不是静默直连(那会被地区封锁骗成"没有这条")。
-      // 变量说明符: undici 是可选依赖, 不能出现在静态 import 里(会强行要求安装)。
-      const spec = "undici";
-      const undici = (await import(spec)) as unknown as { ProxyAgent: new (url: string) => unknown };
-      nodeProxyAgent = new undici.ProxyAgent(proxy);
+      // 显式依赖: 服务端生产镜像只拷贝单文件 bundle, 所以构建时把 undici 打进去。
+      const undici = (await import("undici")) as unknown as { ProxyAgent: new (url: string) => unknown };
+      agent = new undici.ProxyAgent(proxy);
+      nodeProxyAgents.set(proxy, agent);
     } catch {
       throw new AppError(
-        `当前运行时无法使用代理 ${proxy}; 请改用 TUN/系统代理, 或安装 undici`,
+        `当前运行时无法使用代理 ${proxy}; 请改用 TUN/系统代理, 或在 Node 下安装 undici`,
         EXIT.NEEDS_INPUT,
         { proxy, runtime: "node" },
       );
@@ -85,7 +98,7 @@ async function proxiedNodeFetch(url: string, init: FetchInit, proxy: string): Pr
     signal: init.signal,
     method: init.method,
     body: init.body,
-    dispatcher: nodeProxyAgent,
+    dispatcher: agent,
   } as RequestInit);
 }
 
@@ -97,7 +110,10 @@ export class HttpClient {
   private readonly options: Required<Pick<HttpClientOptions, "userAgent" | "timeoutMs" | "retries" | "minIntervalMs">> & {
     proxy?: string;
   };
-  private readonly fetchImpl: FetchLike;
+  private readonly injectedFetchImpl?: FetchLike;
+  private readonly proxyResolver?: () => Promise<string | undefined>;
+  /** 首次请求时才真正解析代理并构造 fetch (auto 探测不在创建客户端时阻塞)。 */
+  private readonly transport: Promise<HttpTransport>;
   /**
    * 按 host 排队。之前只有一个全局队列, 于是"并发请求多个站点"其实是串行:
    * javbus 与 javdb 互相阻塞, 双源耗时变成两者之和。对齐 Amane 的 per-host 漏桶。
@@ -112,7 +128,18 @@ export class HttpClient {
       minIntervalMs: options.minIntervalMs ?? 1200,
       proxy: options.proxy,
     };
-    this.fetchImpl = options.fetchImpl ?? createFetch(options.proxy);
+    this.injectedFetchImpl = options.fetchImpl;
+    this.proxyResolver = options.proxyResolver;
+    if (options.fetchImpl) {
+      this.transport = Promise.resolve({ fetchImpl: options.fetchImpl, proxy: options.proxy });
+    } else if (options.proxyResolver) {
+      const resolve = options.proxyResolver;
+      this.transport = Promise.resolve()
+        .then(() => resolve())
+        .then((proxy) => ({ fetchImpl: createFetch(proxy), proxy }));
+    } else {
+      this.transport = Promise.resolve({ fetchImpl: createFetch(options.proxy), proxy: options.proxy });
+    }
   }
 
   /**
@@ -122,7 +149,12 @@ export class HttpClient {
    * 调 LLM API 时, 那条 1200ms 间隔纯属浪费 —— 而且并发刮削时它会变成整批的瓶颈。
    */
   withThrottle(minIntervalMs: number): HttpClient {
-    return new HttpClient({ ...this.options, minIntervalMs, fetchImpl: this.fetchImpl });
+    return new HttpClient({
+      ...this.options,
+      minIntervalMs,
+      ...(this.injectedFetchImpl ? { fetchImpl: this.injectedFetchImpl } : {}),
+      ...(this.proxyResolver ? { proxyResolver: this.proxyResolver } : {}),
+    });
   }
 
   /** 每个请求可追加头部(如来源需要的 cookie / referer), 不影响其它来源。 */
@@ -167,12 +199,13 @@ export class HttpClient {
 
   /** 重试/4xx/超时的唯一实现; 三个公开方法都只是它的消费者。 */
   private async execute(url: string, init: RequestOptions): Promise<Response> {
+    const { fetchImpl, proxy } = await this.transport;
     await this.throttle(url);
 
     let lastError: unknown = null;
     for (let attempt = 0; attempt <= this.options.retries; attempt++) {
       try {
-        const response = await this.fetchImpl(url, {
+        const response = await fetchImpl(url, {
           ...(init.method ? { method: init.method } : {}),
           ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
           headers: {
@@ -185,7 +218,7 @@ export class HttpClient {
           signal: init.signal
             ? AbortSignal.any([AbortSignal.timeout(this.options.timeoutMs), init.signal])
             : AbortSignal.timeout(this.options.timeoutMs),
-          proxy: this.options.proxy,
+          proxy,
         });
 
         if (response.status >= 500) {

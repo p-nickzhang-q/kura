@@ -13,7 +13,6 @@ import { AppError, EXIT } from "../exit";
 import { normalizeScrapeConcurrency, resolveDmmEnv, resolveJavdbCookie, resolveLlm, translateEnabled, type Settings } from "../config";
 import { findLibrary } from "../db/rows";
 import type { Library } from "../domain/materialize";
-import { HttpClient } from "../net/http";
 import { defaultSources, type Registry } from "../sources";
 import { openTranslator, type Translator } from "../llm/translate";
 import { scan as runScan } from "../tasks/scan";
@@ -28,7 +27,7 @@ import { cancelTask, getTask, listTasks, taskFailures } from "../tasks/queue";
 import { emitApiEvent, type ApiEventSink } from "./events";
 import { cancelActiveLongTask, withLongTaskLock } from "./locks";
 import type { JsonValue } from "./types";
-import type { ApiDeps } from "./deps";
+import { httpFor, type ApiDeps } from "./deps";
 
 /**
  * 宿主注入的依赖 (全部可选)。
@@ -40,25 +39,25 @@ import type { ApiDeps } from "./deps";
  */
 export interface TaskServiceDeps extends ApiDeps {}
 
-function defaultSourcesFor(rt: Runtime, settings: Settings = rt.settings): Registry {
+function defaultSourcesFor(rt: Runtime, deps: TaskServiceDeps, settings: Settings = rt.settings): Registry {
   return defaultSources({
-    http: new HttpClient(),
+    http: httpFor(rt, deps),
     dmm: resolveDmmEnv(settings),
     javdbCookie: resolveJavdbCookie(settings),
   });
 }
 
-async function defaultTranslatorFor(rt: Runtime): Promise<Translator | null> {
+async function defaultTranslatorFor(rt: Runtime, deps: TaskServiceDeps): Promise<Translator | null> {
   if (!translateEnabled(rt.settings)) return null;
-  return openTranslator(rt, new HttpClient(), resolveLlm(rt.settings));
+  return openTranslator(rt, httpFor(rt, deps), resolveLlm(rt.settings));
 }
 
 function resolveSources(rt: Runtime, deps: TaskServiceDeps): Registry {
-  return (deps.sources ?? (() => defaultSourcesFor(rt)))();
+  return deps.sources ? deps.sources() : defaultSourcesFor(rt, deps);
 }
 
 async function resolveTranslator(rt: Runtime, deps: TaskServiceDeps): Promise<Translator | null> {
-  return deps.translator ? deps.translator() : defaultTranslatorFor(rt);
+  return deps.translator ? deps.translator() : defaultTranslatorFor(rt, deps);
 }
 
 function resolveConcurrency(rt: Runtime, deps: TaskServiceDeps): number {

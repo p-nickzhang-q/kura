@@ -2,7 +2,7 @@
  * service 层宿主注入依赖 (桌面传 Chromium 网络栈 / TMDB 客户端; 服务端/CLI 用 core 默认)。
  */
 import type { Runtime } from "../runtime";
-import { resolveDmmEnv, resolveJavdbCookie, resolveLlm, translateEnabled } from "../config";
+import { resolveDmmEnv, resolveJavdbCookie, resolveLlm, resolveProxyUrl, translateEnabled } from "../config";
 import { HttpClient } from "../net/http";
 import { defaultSources, type Registry } from "../sources";
 import { createTmdbClient, type TmdbClient } from "../sources/tmdb";
@@ -21,8 +21,15 @@ export interface ApiDeps {
   tmdb?: () => Promise<TmdbClient | null>;
 }
 
+/**
+ * 默认 HttpClient 按当前设置 + 环境变量解析代理 (`KURA_PROXY` 覆盖 config, 支持 `auto`)。
+ *
+ * 用 `proxyResolver` 惰性解析: `resolveProxyUrl` 是 async (auto 要探测端口), 保持
+ * `httpFor` 同步签名不变, 同时不因为建客户端就触发探测。桌面注入 `deps.http`
+ * (Chromium net.fetch, 自带系统代理) 时行为完全不变。
+ */
 export function httpFor(rt: Runtime, deps: ApiDeps = {}): HttpClient {
-  return deps.http ? deps.http() : new HttpClient();
+  return deps.http ? deps.http() : new HttpClient({ proxyResolver: () => resolveProxyUrl(rt.settings) });
 }
 
 export function sourcesFor(rt: Runtime, deps: ApiDeps = {}): Registry {

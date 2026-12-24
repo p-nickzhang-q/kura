@@ -49,6 +49,27 @@ KURA_DATA_DIR=/tmp/kura-data KURA_PORT=8080 node packages/server/dist/index.js
 | `KURA_FFMPEG` | — | 指定 ffmpeg 绝对路径（ffprobe 同目录优先；未装时 `capabilities.transcode=false`） |
 | `KURA_BROWSE_ROOTS` | 已配置库根 | 目录浏览与 `library:add` 的允许根（按平台路径分隔符 `:` / `;` 分隔）。配置了 `pathMappings` 时可填**逻辑路径**，列表时按映射换算；留空 = 用已配置的库根（逻辑路径） |
 | `KURA_WEB_DIR` | 仓库 `apps/desktop/dist` / 运行目录 `web` | Vue 构建产物目录（Docker 镜像里为 `/app/web`）；托管到 `/` 与 `/assets/*` |
+| `KURA_PROXY` | — | 代理地址，优先于 `config.json` 的 `proxy`（见下「服务端代理」） |
+
+### 服务端代理（刮削 / 翻译 / TMDB）
+
+服务端（Node）与 CLI 默认一样走 core 的 `HttpClient`，所有对外请求（刮削来源、翻译/LLM 测试、
+TMDB、图片下载）都按**同一套**代理解析：
+
+- **`KURA_PROXY` 环境变量 > `config.json` 的 `proxy`**（服务端没有桌面 Electron 的「Windows 系统代理」，
+  也不读 macOS/Windows 系统代理设置）。
+- **留空 = 服务端直连**（容器里没有代理软件时不要开系统级代理）。
+- **填地址**：`192.168.1.20:7890` 或 `http://192.168.1.20:7890`（没写 scheme 自动补 `http://`；
+  `socks://` 统一成 `socks5://`）。Clash 跑在另一台电脑时填那台电脑的局域网 IP + 它的 HTTP 端口，
+  并在 Clash 打开「允许局域网连接 / Allow LAN」、放行防火墙端口。Docker 容器里的 `127.0.0.1`
+  指容器自己，指向宿主机/NAS 上的代理请用局域网 IP（或 compose 的 host 网关）。
+- **`auto`**：启动/首次请求时探测常见本地代理端口（7890 / 7891 / 7897 / 1080 / 10808 / 20171；
+  Linux 下也探测 WSL 网关）。Bun/CLI 用真实 204 请求验证代理转发；Node/服务端退化为对候选地址做
+  TCP connect 探活（端口有人听即认为可用），都不通时回退直连。容器里通常没有本地代理，
+  填 `auto` 往往探不到，建议直接填明确地址。
+- 设置页「测试代理」/ `POST /api/proxy/test` 报出配置值、实际在用值与可达性；`POST /api/llm/test`、
+  `POST /api/dmm/test`、`POST /api/tmdb/test` 与刮削/翻译任务共用同一份 `httpFor` 解析结果。
+- 代理地址与 `KURA_PROXY` 都不进日志；只有请求失败时的错误提示可能包含代理地址（不含凭据）。
 
 ### 访问 token（等同密码）
 

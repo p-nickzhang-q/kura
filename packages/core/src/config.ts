@@ -1,5 +1,6 @@
 import { DEFAULT_CRACKED_KEYWORDS, normalizeCrackedKeywords } from "./domain/identify";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { join } from "node:path";
 import type { DmmEnv } from "./sources/dmm";
 import type { Paths } from "./paths";
@@ -421,9 +422,50 @@ export async function resolveProxyUrl(
   return autoCache;
 }
 
-/** 通过候选代理请求一个 204 端点。必须真的走代理, 否则探测没有意义。 */
+/**
+ * TCP 探活: 代理地址的端口有没有人在听。
+ *
+ * 只测连通, 不发 HTTP 请求, 所以不需要真的走代理或联网; 服务端 (Node) 的 `auto`
+ * 与 `proxy:test` 都靠它 —— Node 内置 fetch 不认 `proxy` 选项, 无法像 Bun 那样
+ * 通过 204 端点验证。文件名/端口写错时这里返回 false, 由调用方回退直连。
+ */
+export function probeTcpUrl(target: string, timeoutMs = 1200): Promise<boolean> {
+  return new Promise((done) => {
+    let url: URL;
+    try {
+      url = new URL(target);
+    } catch {
+      done(false);
+      return;
+    }
+    const host = url.hostname;
+    const port = Number(url.port || (url.protocol === "https:" ? 443 : 80));
+    if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) {
+      done(false);
+      return;
+    }
+    const socket = connect({ host, port });
+    let settled = false;
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      socket.removeAllListeners();
+      socket.destroy();
+      done(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+  });
+}
+
+/**
+ * 通过候选代理请求一个 204 端点, 必须真的走代理, 否则探测没有意义。
+ * Bun 支持 `fetch({proxy})`, 能做真实的代理解析验证; Node 不支持, 退化为 TCP 探活。
+ */
 async function defaultProxyProbe(candidate: string): Promise<boolean> {
-  if (!isBun()) return false;
+  if (!isBun()) return probeTcpUrl(candidate, 1500);
   try {
     const response = await fetch("https://www.gstatic.com/generate_204", {
       proxy: candidate,

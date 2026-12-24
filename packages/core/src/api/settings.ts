@@ -6,7 +6,6 @@
  *  - 落盘走 `saveSettings` (0600);
  *  - 服务端用 core 的 Node `HttpClient`, 桌面注入 Chromium 栈 (`deps.http` / `deps.tmdb`)。
  */
-import { connect } from "node:net";
 import type { Runtime } from "../runtime";
 import { AppError, EXIT, exitCodeName } from "../exit";
 import {
@@ -14,7 +13,9 @@ import {
   isDmmConfigured,
   maskSettings,
   normalizeScrapeConcurrency,
+  probeTcpUrl,
   proxyCandidates,
+  resetProxyCache,
   resolveDmmEnv,
   resolveLlm,
   resolveProxy,
@@ -111,6 +112,7 @@ export function configSetApi(rt: Runtime, patch: ConfigSetInput = {}): JsonValue
     ...(patch.pathMappings !== undefined ? { pathMappings: patch.pathMappings } : {}),
   });
   rt.settings = saved;
+  if (patch.proxy !== undefined) resetProxyCache();
   const enabled = translateEnabled(saved);
   const result: ConfigSetResult = {
     settings: maskSettings(saved),
@@ -236,28 +238,6 @@ export async function tmdbSuggestApi(
   });
 }
 
-function probeProxyTarget(target: string, timeoutMs = 1200): Promise<boolean> {
-  return new Promise((done) => {
-    let url: URL;
-    try {
-      url = new URL(target);
-    } catch {
-      done(false);
-      return;
-    }
-    const socket = connect({ host: url.hostname, port: Number(url.port || 80) });
-    const finish = (ok: boolean): void => {
-      socket.removeAllListeners();
-      socket.destroy();
-      done(ok);
-    };
-    socket.setTimeout(timeoutMs);
-    socket.once("connect", () => finish(true));
-    socket.once("timeout", () => finish(false));
-    socket.once("error", () => finish(false));
-  });
-}
-
 /** `proxy:test` / `POST /api/proxy/test`: 报配置 + 可达性 (不发带凭据请求)。 */
 export async function proxyTestApi(
   rt: Runtime,
@@ -265,20 +245,26 @@ export async function proxyTestApi(
 ): Promise<JsonValue> {
   const configured = resolveProxy(rt.settings) ?? "";
   const isAuto = configured === AUTO_PROXY;
-  const configuredReachable = configured && !isAuto ? await probeProxyTarget(configured, 700) : null;
+  const configuredReachable = configured && !isAuto ? await probeTcpUrl(configured, 700) : null;
   const local = isAuto
     ? await Promise.all(
         proxyCandidates(input.platform ?? process.platform).map(async (candidate) => ({
           candidate,
-          reachable: await probeProxyTarget(candidate, 700),
+          reachable: await probeTcpUrl(candidate, 700),
         })),
       )
     : [];
+  const reachable = local.filter((entry) => entry.reachable).map((entry) => entry.candidate);
+  // 桌面宿主传 effective (Chromium 实际使用的规则); 服务端没有系统代理, 留空=直连,
+  // auto 用探测结果给真实地址, 让「实际在用」说真话。
+  const effective =
+    input.effective ??
+    (configured && !isAuto ? configured : isAuto ? reachable[0] ?? "(直连)" : "(直连)");
   return {
     configured,
-    effective: input.effective ?? (configured || "(系统代理 / 直连)"),
+    effective,
     configuredReachable,
-    reachable: local.filter((entry) => entry.reachable).map((entry) => entry.candidate),
+    reachable,
   } as unknown as JsonValue;
 }
 

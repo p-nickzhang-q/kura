@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "cheerio": "^1.2.0",
-    "jpeg-js": "^0.4.4"
+    "jpeg-js": "^0.4.4",
+    "undici": "^7.30.1"
   }
 }
