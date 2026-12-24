@@ -5329,10 +5329,19 @@ async function testDmm(): Promise<void> {
               v-model="proxyInput"
               spellcheck="false"
               aria-label="代理地址"
-              :placeholder="config?.settings.proxy || '留空 = 跟随系统代理, 或填 127.0.0.1:7890'"
+              :placeholder="
+                config?.settings.proxy ||
+                (isWeb ? '留空 = 服务端直连，或填 192.168.1.20:7890' : '留空 = 跟随系统代理, 或填 127.0.0.1:7890')
+              "
             />
           </label>
-          <p class="muted">
+          <p v-if="isWeb" class="muted">
+            留空 = 服务端直连（可用环境变量 <code>KURA_PROXY</code> 指定）。填代理地址如
+            <code>192.168.1.20:7890</code>（Clash 跑在另一台电脑时填那台电脑的局域网 IP + Clash 的 HTTP 端口，
+            并在 Clash 打开「允许局域网连接 / Allow LAN」、防火墙放行该端口）；也可先填
+            <code>auto</code>（在服务端本机探测常见代理端口）或点「测试代理」。没写 <code>http://</code> 会自动补上。
+          </p>
+          <p v-else class="muted">
             留空即跟随 Windows 系统代理(Clash 开系统代理或 TUN 即可)。填 <code>auto</code> 会在启动时探测常见端口;
             也可直接填 <code>127.0.0.1:7890</code>(没写 http:// 会自动补上)。
           </p>
@@ -5343,7 +5352,7 @@ async function testDmm(): Promise<void> {
               以前只要本机没端口就一律报"没有代理在监听", 填局域网地址的人会被误导。
             -->
             <span v-if="proxyTest" class="muted">
-              配置: {{ proxyTest.configured || "(跟随系统)" }} · 实际在用:
+              配置: {{ proxyTest.configured || (isWeb ? "(直连)" : "(跟随系统)") }} · 实际在用:
               {{ proxyTest.effective }} ·
               <template v-if="proxyTest.configuredReachable === true">该地址可达</template>
               <span v-else-if="proxyTest.configuredReachable === false" class="warn">
@@ -5353,7 +5362,7 @@ async function testDmm(): Promise<void> {
                 <template v-if="proxyTest.reachable.length">本机监听中: {{ proxyTest.reachable.join(", ") }}</template>
                 <span v-else class="warn">本机没有常见代理端口在监听 —— 代理软件没开, 或端口不是 7890/7891/7897/1080/10808</span>
               </template>
-              <template v-else>跟随系统代理, 不单独探测</template>
+              <template v-else>{{ isWeb ? "服务端未配置代理, 直连" : "跟随系统代理, 不单独探测" }}</template>
             </span>
           </div>
 
