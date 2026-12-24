@@ -60,6 +60,14 @@ kura schema --json
 - 可能破坏数据的操作提供 `--dry-run`,并且**默认值写在 `COMMANDS` 里**,不靠文档口头约定。
 - 当前无交互命令。将来加确认时:`--yes` 跳过;没有 TTY 且没有 `--yes` → 退出码 4,不要阻塞等 stdin。
 
+## 跨进程长任务锁
+
+`scan` / `scrape` / `nfo sync --apply`（含 `nfo recover --apply`）/ `translate` /
+`organize --apply` / `cleanup --apply` 与桌面版、服务端共用同一把 `long-task` 租约锁
+（ADR 0017 决策 4）。另一个宿主正在跑长任务时，CLI 立刻以退出码 **3 (`RETRYABLE`)** 失败，
+`error.message` 说明「已有任务在进行」；不会排队、不阻塞。干跑预览（如 `organize` 不带
+`--apply`、`nfo sync` 不带 `--apply`）不占锁。
+
 ## agent 调用示例
 
 ```bash

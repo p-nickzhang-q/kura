@@ -188,12 +188,12 @@ GUI / CLI / 服务端 (`packages/server`) 是独立进程,共享一个库文件:
 2. 写操作必须在事务里(`begin` / `commit` / `rollback`),见 `core/src/tasks/scan.ts`。
 3. 长事务是禁止的:它会把 `busy_timeout` 吃光,让另一个进程的写失败。
 4. 遇到 `SQLITE_BUSY` / `SQLITE_LOCKED` 一律映射为退出码 3(可重试),不要包装成"内部错误"。
-5. **长任务互斥靠 `locks` 租约表**(schema v21,`packages/core/src/api/locks.ts`):桌面 / 服务端
-   同时开一个库时,`scan` / `organize` / `nfo sync` / `translate` / `scrape` 共用一把全局锁。
-   抢不到立刻 `EXIT.RETRYABLE`(退出码 3,HTTP 409);持有者每 15s 写 `heartbeat_at`,
-   60s 过期可接管(同机上 `owner_pid` 已不在则立刻可接管)。`openRuntime()` 里
-   `recoverInterrupted()` 之后跟一次 `releaseStaleLocks()` 兜底。为什么不用 `flock`:库常在
-   SMB/NFS 挂载上。
+5. **长任务互斥靠 `locks` 租约表**(schema v21,`packages/core/src/api/locks.ts`):桌面 / 服务端 /
+   CLI 同时开一个库时,`scan` / `organize` / `nfo sync` / `translate` / `scrape` / `cleanup`
+   共用一把全局锁。抢不到立刻 `EXIT.RETRYABLE`(退出码 3,HTTP 409,CLI 退出码 3);
+   持有者每 15s 写 `heartbeat_at`,60s 过期可接管(同机上 `owner_pid` 已不在则立刻可接管)。
+   `openRuntime()` 里 `recoverInterrupted()` 之后跟一次 `releaseStaleLocks()` 兜底。
+   为什么不用 `flock`:库常在 SMB/NFS 挂载上。
 
 ## 传输无关的 service 层 (`packages/core/src/api/`)
 
@@ -202,9 +202,12 @@ GUI / CLI / 服务端 (`packages/server`) 是独立进程,共享一个库文件:
 | 文件 | 内容 |
 |---|---|
 | `api/items.ts` `facets.ts` `capabilities.ts` `playback.ts` `media.ts` `transcode.ts` `hls.ts` `file-response.ts` `resource.ts` | 只读/播放 (P0),桌面内嵌 LAN 与服务端共用同一份 HTTP 处理器 |
-| `api/tasks.ts` | 任务型写操作 (P1):`scanStartApi` / `scrapePendingApi` / `scrapeCancelApi` / `translatePendingApi` / `translateCancelApi` / `nfoSyncApi` / `organizePreviewApi` / `organizeApplyApi` / `listTasksApi` / `getTaskDetailApi` / `stopTaskApi` / `retryTaskApi` |
+| `api/tasks.ts` | 任务型写操作 (P1):`scanStartApi` / `scrapePendingApi` / `scrapeCancelApi` / `translatePendingApi` / `translateCancelApi` / `nfoSyncApi` / `organizePreviewApi` / `organizeApplyApi` / `listTasksApi` / `getTaskDetailApi` / `taskFailuresApi` / `stopTaskApi` / `retryTaskApi` |
+| `api/libraries.ts` `settings.ts` `video.ts` `item-admin.ts` `fs.ts` | 完整管理面 (P2):库管理、设置/网络自检/元信息、影视域绑定/条目/刮削抽选/资源、待办/NFO 恢复、目录浏览 |
 | `api/locks.ts` | 跨进程长任务租约 (`withLongTaskLock` / `cancelActiveLongTask` / `releaseStaleLocks`) |
 | `api/events.ts` | 7 个业务事件通道的 `{channel, payload}` 契约 + `ApiEventSink` |
+| `api/deps.ts` | 宿主注入依赖 (`sources` / `translator` / `tmdb` / `http` / `sink` / `fixturesDir` / `concurrency`) |
+| `path-map.ts` | `pathMappings` 最长前缀换算 (`resolveRealPath` / `applyPathMappings`);读写盘前统一过它, DB 仍存逻辑路径 |
 
 分层规矩:
 
