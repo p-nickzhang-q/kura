@@ -25,7 +25,6 @@ import {
   updateItem,
   retypeItem,
   detectRetypes,
-  translateItem,
   DIMENSIONS,
   dimensionTemplate,
   updateLibraryOrganize,
@@ -61,7 +60,6 @@ import {
   bindManyTask,
   countPending,
   openAliasEngine,
-  organizeTask,
   mergeItems,
   repairIndexPaths,
   relocateLibrary,
@@ -79,20 +77,11 @@ import {
   setFavorite,
   countPendingTranslation,
   translationStats,
-  repairTranslations,
-  translatePendingTask,
   listFiles,
   countFiles,
-  listTasks,
-  cancelTask,
-  getTask,
-  syncNfo,
   listLibraries,
   openRuntime,
   resolvePaths,
-  organize,
-  organizeVideo,
-  pendingKeys,
   bindDirectory,
   bindLocalDirectory,
   rebindItem,
@@ -113,13 +102,10 @@ import {
   spreadAbsoluteEpisodes,
   suggestBindings,
   suggestBindingsTask,
-  scan,
   scrape,
   scrapeKeysTask,
   translateItemsTask,
   taskFailures,
-  syncNfoTask,
-  scrapePendingTask,
   DEFAULT_CRACKED_KEYWORDS,
   normalizeScrapeConcurrency,
   loadSettings,
@@ -129,7 +115,24 @@ import {
   type LanServerInfo,
   type Library,
   type Runtime,
-  type ScanEvent,
+  type ApiEvent,
+  type ApiEventChannel,
+  type ApiEventSink,
+  type JsonValue,
+  type TaskServiceDeps,
+  cancelActiveLongTask,
+  listTasksApi,
+  nfoSyncApi,
+  organizeApplyApi,
+  organizePreviewApi,
+  retryTaskApi,
+  scanStartApi,
+  scrapeCancelApi,
+  scrapePendingApi,
+  stopTaskApi,
+  translateCancelApi,
+  translatePendingApi,
+  withLongTaskLock,
 } from "@kura/core";
 
 /**
@@ -144,9 +147,6 @@ const fixturesDir = process.env.KURA_FIXTURE_DIR ?? null;
 
 let runtime: Runtime | null = null;
 let win: BrowserWindow | null = null;
-let busy: string | null = null;
-/** 当前长任务的取消句柄; 停止按钮通过它中断在途请求。 */
-let currentAbort: AbortController | null = null;
 /** 设置改了就地更新, 不重建 runtime; 网络层每次按当前值构造。 */
 protocol.registerSchemesAsPrivileged([
   { scheme: "kura-res", privileges: { standard: true, secure: true, supportFetchAPI: true } },
@@ -804,134 +804,54 @@ function mustLibrary(id: number): Library {
   return library;
 }
 
-/** 同一时刻只允许一个长任务: 扫描与整理并发只会互相拖慢, 进度条也没法用。 */
+/**
+ * 服务层的事件出口 (ADR 0017 决策 1): core 里的任务只把 `{channel, payload}` 交给 sink,
+ * 桌面这一侧把它发回渲染进程。每个通道名都在这里字面出现 ——
+ * tests/ipc-channels.test.ts 用它守 preload 与主进程的推送契约。
+ */
+const DESKTOP_EVENT_SENDERS: Record<ApiEventChannel, (payload: unknown) => void> = {
+  "scan:event": (payload) => win?.webContents.send("scan:event", payload),
+  "scrape:progress": (payload) => win?.webContents.send("scrape:progress", payload),
+  "translate:progress": (payload) => win?.webContents.send("translate:progress", payload),
+  "nfo:progress": (payload) => win?.webContents.send("nfo:progress", payload),
+  "organize:progress": (payload) => win?.webContents.send("organize:progress", payload),
+  "suggest:progress": (payload) => win?.webContents.send("suggest:progress", payload),
+  "bind:progress": (payload) => win?.webContents.send("bind:progress", payload),
+};
+
+const desktopSink: ApiEventSink = (event: ApiEvent) => {
+  DESKTOP_EVENT_SENDERS[event.channel]?.(event.payload);
+};
+
+/**
+ * 桌面宿主注入给 service 层的依赖。
+ *
+ * 刮削/翻译在桌面必须走 Chromium 的网络栈 (`browserFetch` + cookie 仓), 服务端才用
+ * core 默认的 Node HttpClient —— 所以这两项由宿主显式提供。
+ * 都是工厂: 每次用当前设置现建 (用户刚改的 key/代理要立刻生效)。
+ */
+const desktopTaskDeps = (): TaskServiceDeps => ({
+  sources: sourceRegistry,
+  translator: buildTranslator,
+  fixturesDir,
+  sink: desktopSink,
+});
+
+/**
+ * 同一时刻只允许一个长任务: 扫描与整理并发只会互相拖慢, 进度条也没法用。
+ *
+ * 进程内那一半在这里 (错误文案与旧 exclusive() 逐字一致), 跨进程那一半在 core 的
+ * locks 租约表里 (ADR 0017 决策 4) —— 桌面与服务端同时开同一个库也只能跑一个。
+ */
 async function exclusive<T>(label: string, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
-  if (busy) throw new AppError(`已有任务在进行: ${busy}`, EXIT.RETRYABLE, { busy });
-  busy = label;
-  currentAbort = new AbortController();
-  try {
-    return await fn(currentAbort.signal);
-  } finally {
-    busy = null;
-    currentAbort = null;
-  }
+  return withLongTaskLock(mustRuntime(), label, fn);
 }
 
-/**
- * 重跑一条历史任务。
- *
- * 这里必须真的跑起来: 没有守护进程, 没有人在消费 `queued` 行 —— 早先的实现
- * 只建了一行 queued, 界面说"已重新入队", 实际上什么都不会发生。
- */
-/**
- * 重跑一条历史任务。
- *
- * 两个模式: 整批重跑 / **只重跑失败项**(默认给界面的那个按钮)。后者读任务的 jsonl,
- * 拿到失败番号再跑 —— 21 个失败不该逼着人重扫 2641 个文件。
- *
- * 必须真的跑起来: 没有守护进程, 没有人在消费 `queued` 行。
- */
-async function rerunTask(id: number, onlyFailed = false): Promise<{ taskId: number; type: string; count: number }> {
-  const rt = mustRuntime();
-  const task = getTask(rt, id);
-  if (!task) throw new AppError(`任务不存在: ${id}`, EXIT.NOT_FOUND, { id });
-  if (task.status === "running" || task.status === "queued") {
-    throw new AppError(`任务 #${id} 还没结束 (${task.status})`, EXIT.RETRYABLE, { id, status: task.status });
-  }
-
-  const payload = (task.payload ?? {}) as { limit?: number; includeFailed?: boolean; keys?: string[]; libraryId?: number; number?: string };
-  const failures = onlyFailed ? taskFailures(rt, id) : [];
-  if (onlyFailed && failures.length === 0) {
-    throw new AppError(`任务 #${id} 没有失败项`, EXIT.USAGE, { id });
-  }
-  const failedKeys = failures.map((failure) => failure.key);
-
-  if (task.type === "scrape.pending" && !onlyFailed) {
-    return exclusive("重跑刮削", async (signal) => {
-      const { task: fresh } = await scrapePendingTask(
-        rt,
-        {
-          registry: sourceRegistry(),
-          fixturesDir,
-          sources: fixturesDir ? ["fixture"] : undefined,
-          translator: await buildTranslator(),
-          limit: payload.limit ?? 20,
-          includeFailed: payload.includeFailed === true,
-          concurrency: normalizeScrapeConcurrency(settings.scrapeConcurrency),
-          signal,
-          onProgress: (progress) => win?.webContents.send("scrape:progress", progress),
-        },
-        signal,
-      );
-      return { taskId: fresh.id, type: fresh.type, count: fresh.total };
-    });
-  }
-
-  if (task.type === "scrape.pending" || task.type === "scrape.keys") {
-    const keys = onlyFailed ? failedKeys : (payload.keys ?? []);
-    return exclusive("重跑刮削", async (signal) => {
-      const { task: fresh } = await scrapeKeysTask(
-        rt,
-        {
-          keys,
-          registry: sourceRegistry(),
-          fixturesDir,
-          sources: fixturesDir ? ["fixture"] : undefined,
-          translator: await buildTranslator(),
-          concurrency: normalizeScrapeConcurrency(settings.scrapeConcurrency),
-        },
-        signal,
-      );
-      return { taskId: fresh.id, type: fresh.type, count: keys.length };
-    });
-  }
-
-  if (task.type === "translate.pending" && !onlyFailed) {
-    return exclusive("重跑翻译", async (signal) => {
-      const translator = await requireTranslator();
-      const { task: fresh } = await translatePendingTask(
-        rt,
-        { translator, limit: payload.limit ?? 1000, signal, onProgress: (progress) => win?.webContents.send("translate:progress", progress) },
-        signal,
-      );
-      return { taskId: fresh.id, type: fresh.type, count: fresh.total };
-    });
-  }
-
-  if (task.type === "translate.pending" || task.type === "translate.items") {
-    const keys = onlyFailed ? failedKeys : (payload.keys ?? []);
-    return exclusive("重跑翻译", async (signal) => {
-      const { task: fresh } = await translateItemsTask(rt, { keys, translator: await requireTranslator() }, signal);
-      return { taskId: fresh.id, type: fresh.type, count: keys.length };
-    });
-  }
-
-  if (task.type === "nfo.sync") {
-    return exclusive("重跑同步 NFO", async (signal) => {
-      const { task: fresh } = await syncNfoTask(
-        rt,
-        onlyFailed
-          ? { ...(payload.libraryId !== undefined ? { libraryId: payload.libraryId } : {}), numbers: failedKeys, apply: true }
-          : { ...(payload.libraryId !== undefined ? { libraryId: payload.libraryId } : {}), apply: true },
-        signal,
-        (progress) => win?.webContents.send("nfo:progress", progress),
-      );
-      return { taskId: fresh.id, type: fresh.type, count: onlyFailed ? failedKeys.length : fresh.total };
-    });
-  }
-
-  throw new AppError(`这个任务不支持重跑: ${task.type}`, EXIT.USAGE, { type: task.type });
+/** 重跑一条历史任务 (整批 / 只重跑失败项): 逻辑在 service 层, 桌面只提供依赖与出口。 */
+function rerunTask(id: number, onlyFailed: boolean): Promise<JsonValue> {
+  return retryTaskApi(mustRuntime(), { id, onlyFailed, deps: desktopTaskDeps() });
 }
 
-async function requireTranslator(): Promise<NonNullable<Awaited<ReturnType<typeof buildTranslator>>>> {
-  const translator = await buildTranslator();
-  if (!translator) {
-    throw new AppError("未配置 LLM 或未开启翻译", EXIT.NEEDS_INPUT, {
-      hint: "到「设置」填 LLM 地址/Key/模型, 并打开翻译开关",
-    });
-  }
-  return translator;
-}
 
 async function createWindow(): Promise<void> {
   win = new BrowserWindow({
@@ -1501,35 +1421,16 @@ function registerIpc(): void {
   });
 
   handle("scan:start", (_event, input: { libraryId: number; force?: boolean }) =>
-    exclusive("扫描", async () => {
-      return scan(mustRuntime(), {
-        library: mustLibrary(input.libraryId),
-        force: input.force === true,
-        onEvent: (event: ScanEvent) => win?.webContents.send("scan:event", event),
-      });
+    scanStartApi(mustRuntime(), {
+      libraryId: input.libraryId,
+      force: input.force === true,
+      deps: desktopTaskDeps(),
     }),
   );
 
   handle("scrape:pending", (_event, input: { limit?: number }) =>
-    exclusive("刮削", async (signal) => {
-      const rt = mustRuntime();
-      // 走 *Task 版本: 它会在 tasks 表里留一行, 「任务」页才不是空的。
-      const { task, result } = await scrapePendingTask(
-        rt,
-        {
-          registry: sourceRegistry(),
-          fixturesDir,
-          sources: fixturesDir ? ["fixture"] : undefined,
-          translator: await buildTranslator(),
-          limit: input.limit ?? 20,
-          concurrency: normalizeScrapeConcurrency(settings.scrapeConcurrency),
-          signal,
-          onProgress: (progress) => win?.webContents.send("scrape:progress", progress),
-        },
-        signal,
-      );
-      return result ?? { total: 0, reports: [], cancelled: true, taskId: task.id };
-    }),
+    // 走 *Task 版本: 它会在 tasks 表里留一行, 「任务」页才不是空的。
+    scrapePendingApi(mustRuntime(), { limit: input.limit ?? 20, deps: desktopTaskDeps() }),
   );
 
   handle("llm:test", async () => {
@@ -1544,31 +1445,7 @@ function registerIpc(): void {
   });
 
   handle("translate:pending", (_event, input: { limit?: number } = {}) =>
-    exclusive("翻译", async (signal) => {
-      const rt = mustRuntime();
-      const translator = await buildTranslator();
-      if (!translator) {
-        throw new AppError("未配置 LLM 或未开启翻译", EXIT.NEEDS_INPUT, {
-          hint: "到「设置」填 LLM 地址/Key/模型, 并打开翻译开关",
-        });
-      }
-      // 先白嫖一次本地缓存: 早期版本把 title_original 冲掉的条目可以零成本恢复
-      const repaired = repairTranslations(rt, translator);
-      const { task, result } = await translatePendingTask(
-        rt,
-        {
-          translator,
-          limit: input.limit ?? 1000,
-          signal,
-          onProgress: (progress) => win?.webContents.send("translate:progress", progress),
-        },
-        signal,
-      );
-      return {
-        ...(result ?? { count: 0, cancelled: true, reports: [], translated: 0, failed: 0, skipped: 0, taskId: task.id }),
-        repaired: repaired.repaired,
-      };
-    }),
+    translatePendingApi(mustRuntime(), { limit: input.limit ?? 1000, deps: desktopTaskDeps() }),
   );
 
   handle("translate:items", (_event, input: { keys?: unknown }) =>
@@ -1584,16 +1461,9 @@ function registerIpc(): void {
     }),
   );
 
-  handle("translate:cancel", () => {
-    currentAbort?.abort();
-    return { cancelled: Boolean(currentAbort) };
-  });
+  handle("translate:cancel", () => translateCancelApi(mustRuntime()));
 
-  handle("scrape:cancel", () => {
-    const cancelled = Boolean(currentAbort);
-    currentAbort?.abort();
-    return { cancelled };
-  });
+  handle("scrape:cancel", () => scrapeCancelApi(mustRuntime()));
 
   handle("item:list", async (_event, input: ItemListInput = {}) => {
     const rt = mustRuntime();
@@ -1764,94 +1634,15 @@ function registerIpc(): void {
     (
       _event,
       input: { libraryId?: number; number?: string; numbers?: string[]; apply?: boolean; includeUnscraped?: boolean; writeOnly?: boolean } = {},
-    ) =>
-      exclusive("同步 NFO", async (signal) => {
-        const rt = mustRuntime();
-        // 影视库和番号制是两套 nfo: 影视只写(剧级 tvshow.nfo + 集级 episodedetails),
-        // 番号制双向。以前不分域, 影视文件被 av 那套覆盖成 <movie>/<num>,
-        // 下一次「整理」再覆盖回去 —— 两个写手打架, 待办里的数字也永远清不掉。
-        const target = input.libraryId !== undefined ? findLibrary(rt.db, String(input.libraryId)) : undefined;
-        if (target && target.domain !== "av") {
-          const tvOptions = {
-            libraryId: target.id,
-            apply: input.apply === true,
-            ...(Array.isArray(input.numbers) ? { keys: input.numbers } : {}),
-            onProgress: (progress: { index: number; total: number; key: string; action: string }) =>
-              win?.webContents.send("nfo:progress", progress),
-          };
-          // 真写盘要留任务行(历史里能看跑到哪、失败在哪), 干跑不留
-          const report =
-            input.apply === true
-              ? ((await exportTvNfoTask(rt, tvOptions, signal)).result ?? (await exportTvNfo(rt, tvOptions)))
-              : await exportTvNfo(rt, tvOptions);
-          // 统一成渲染进程已经认识的那套字段(它只关心 新建/写回/跳过/失败 与清单)
-          return {
-            dryRun: report.dryRun,
-            scanned: report.shows,
-            imported: 0,
-            written: report.updated,
-            created: report.created,
-            skipped: report.skipped,
-            errors: report.errors,
-            cancelled: report.cancelled,
-            entries: report.entries.map((entry) => ({
-              number: entry.key,
-              path: entry.path,
-              nfoPath: entry.path,
-              action: entry.action,
-              changed: entry.changed,
-              ...(entry.error ? { error: entry.error } : {}),
-            })),
-          };
-        }
-        const options = {
-          ...(input.libraryId !== undefined ? { libraryId: input.libraryId } : {}),
-          ...(input.number ? { number: input.number } : {}),
-          ...(Array.isArray(input.numbers) ? { numbers: input.numbers.filter((key): key is string => typeof key === "string") } : {}),
-          includeUnscraped: input.includeUnscraped === true,
-          writeOnly: input.writeOnly === true,
-        };
-        const onProgress = (progress: { index: number; total: number; key: string; action: string }): void => {
-          win?.webContents.send("nfo:progress", progress);
-        };
-
-        // 干跑不写任务行: 它不改库、不写盘, 只是"看看要做什么"。同一次同步在历史里
-        // 只该有一条 —— 以前预览和写入各建一条, 看起来像跑了两次。
-        if (input.apply !== true) {
-          return syncNfo(rt, { ...options, signal, onProgress });
-        }
-        const { task, result } = await syncNfoTask(rt, { ...options, apply: true }, signal, onProgress);
-        return result ?? { dryRun: false, scanned: 0, imported: 0, written: 0, created: 0, skipped: 0, errors: 0, cancelled: true, entries: [], taskId: task.id };
-      }),
+    ) => nfoSyncApi(mustRuntime(), { ...input, deps: desktopTaskDeps() }),
   );
 
   handle("tasks:list", (_event, input: { limit?: number } = {}) =>
-    listTasks(mustRuntime(), { limit: input.limit ?? 20 }),
+    listTasksApi(mustRuntime(), { limit: input.limit ?? 20 }),
   );
 
-  /**
-   * 停止一个任务。
-   *
-   * 有两段路: 还没开始的 `queued` 直接改状态; 正在跑的只能 abort 进程内的那个信号 ——
-   * 没有守护进程, 所以"停一个别的进程发起的任务"是做不到的, 这时要说清楚而不是假装成功。
-   */
-  handle("tasks:stop", (_event, input: { id: number }) => {
-    const rt = mustRuntime();
-    const task = getTask(rt, input.id);
-    if (!task) throw new AppError(`任务不存在: ${input.id}`, EXIT.NOT_FOUND, { id: input.id });
-    if (task.status === "queued") return { stopped: cancelTask(rt, input.id), reason: null };
-    if (task.status !== "running") {
-      throw new AppError(`任务已经结束 (${task.status})`, EXIT.USAGE, { id: input.id, status: task.status });
-    }
-    if (!currentAbort) {
-      throw new AppError("这个任务不是本界面发起的, 停不了", EXIT.USAGE, {
-        id: input.id,
-        hint: "命令行里跑的任务要在命令行按 Ctrl+C",
-      });
-    }
-    currentAbort.abort();
-    return { stopped: true, reason: null };
-  });
+  // 停止一个任务: 两段路 (queued 直接改状态 / 运行中 abort 进程内信号) 都在 service 层。
+  handle("tasks:stop", (_event, input: { id: number }) => stopTaskApi(mustRuntime(), input));
 
   handle("tasks:retry", (_event, input: { id: number; onlyFailed?: boolean }) => rerunTask(input.id, input.onlyFailed === true));
 
@@ -2113,26 +1904,14 @@ function registerIpc(): void {
   });
 
   // 影视库是另一套形状(剧目录 / Season 目录 / SxxEyy 文件名), 不走模板
-  handle("organize:preview", (_event, input: { libraryId: number }) => {
-    const library = mustLibrary(input.libraryId);
-    return library.domain === "av"
-      ? organize(mustRuntime(), { library })
-      : organizeVideo(mustRuntime(), { library });
-  });
+  handle("organize:preview", (_event, input: { libraryId: number }) =>
+    organizePreviewApi(mustRuntime(), { libraryId: input.libraryId }),
+  );
 
   // 真搬运走任务: 搬几百个文件 + 写上千份 nfo 要好几分钟, 这一步又会**移动用户文件**,
   // 不给进度、不能停、关掉窗口就不知道跑到哪, 说不过去。
   handle("organize:apply", (_event, input: { libraryId: number }) =>
-    exclusive("整理", async (signal) => {
-      const rt = mustRuntime();
-      const { task, report } = await organizeTask(
-        rt,
-        { libraryId: input.libraryId, apply: true },
-        signal,
-        (progress) => win?.webContents.send("organize:progress", progress),
-      );
-      return { ...(report ?? {}), taskId: task.id };
-    }),
+    organizeApplyApi(mustRuntime(), { libraryId: input.libraryId, deps: desktopTaskDeps() }),
   );
 }
 
