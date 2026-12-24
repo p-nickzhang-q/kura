@@ -1,5 +1,7 @@
 import { createServer, type Server } from "node:http";
-import { AppError, EXIT, handleKuraRequest, type Runtime } from "@kura/core";
+import { AppError, EXIT, handleKuraRequest, type Runtime, type TaskServiceDeps } from "@kura/core";
+import { EventHub, type EventHubOptions } from "./events";
+import { classifyTaskRoute, handleTaskRoute } from "./routes";
 
 /**
  * packages/server 的 HTTP 宿主 (ADR 0017 P0: 服务端骨架 + 只读播放)。
@@ -11,6 +13,12 @@ import { AppError, EXIT, handleKuraRequest, type Runtime } from "@kura/core";
 export interface KuraServerOptions {
   token: string;
   version: string;
+  /** SSE 心跳间隔 (ms); 不传用默认 15s (测试要看心跳时改小)。 */
+  sseKeepalive?: EventHubOptions;
+  /** 事件总线; 不传则自建。测试要断言连接数 (断连清理) 时自己传一个。 */
+  events?: EventHub;
+  /** 任务写操作的宿主依赖 (服务端默认: core 自建 Node HttpClient, sink 走 SSE)。 */
+  taskDeps?: TaskServiceDeps;
 }
 
 export interface KuraServerInfo {
@@ -41,6 +49,7 @@ function sendHealthz(rt: Runtime, version: string, head: boolean, res: import("n
  */
 export function createKuraServer(rt: Runtime, options: KuraServerOptions): Server {
   if (!options.token) throw new AppError("服务端缺少访问 token", EXIT.INTERNAL);
+  const hub = options.events ?? new EventHub(options.sseKeepalive);
   return createServer((req, res) => {
     const method = (req.method ?? "GET").toUpperCase();
     const head = method === "HEAD";
@@ -59,6 +68,19 @@ export function createKuraServer(rt: Runtime, options: KuraServerOptions): Serve
         return;
       }
       sendHealthz(rt, options.version, head, res);
+      return;
+    }
+    // ADR 0017 P1: 任务型写操作 + SSE (服务端专属, 桌面内嵌 LAN 不新增这些路由)。
+    const taskRoute = classifyTaskRoute(url.pathname);
+    if (taskRoute) {
+      void handleTaskRoute({ rt, token: options.token, hub, deps: options.taskDeps }, req, res, url, taskRoute).catch(() => {
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+          res.end("internal error");
+        } else {
+          res.destroy();
+        }
+      });
       return;
     }
     void handleKuraRequest(
@@ -100,7 +122,9 @@ export async function startKuraServer(
 ): Promise<KuraServerInfo> {
   const host = options.host ?? "0.0.0.0";
   const port = options.port ?? 8080;
-  const server = createKuraServer(rt, options);
+  // 同一个 EventHub 既要交给 server (SSE 订阅/广播), 也要能在 close() 时结束长连接。
+  const hub = options.events ?? new EventHub(options.sseKeepalive);
+  const server = createKuraServer(rt, { ...options, events: hub });
   try {
     await listen(server, port, host);
   } catch (err) {
@@ -116,6 +140,7 @@ export async function startKuraServer(
   const close = (): Promise<void> => {
     if (closed) return Promise.resolve();
     closed = true;
+    hub.closeAll();
     return new Promise((resolveClose) => {
       server.close(() => resolveClose());
       (server as Server & { closeAllConnections?: () => void }).closeAllConnections?.();
