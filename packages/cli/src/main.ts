@@ -1,4 +1,4 @@
-import { AppError, EXIT, openRuntime, type Runtime } from "@kura/core";
+import { AppError, EXIT, openRuntime, withLongTaskLock, type Runtime } from "@kura/core";
 import { parseArgs } from "./args";
 import { GLOBAL_ARGS, findCommand, helpText, type Command } from "./commands";
 import { Output } from "./output";
@@ -32,22 +32,26 @@ async function main(): Promise<number> {
       return EXIT.OK;
     }
 
-    command = findCommand(commandName);
+    const activeCommand = findCommand(commandName);
+    command = activeCommand;
 
     const rest = [...argv.slice(0, commandIndex), ...argv.slice(commandIndex + 1)];
-    const parsed = parseArgs(rest, [...GLOBAL_ARGS, ...command.args]);
+    const parsed = parseArgs(rest, [...GLOBAL_ARGS, ...activeCommand.args]);
     if (parsed.options.help) {
       process.stdout.write(`${helpText()}\n`);
       return EXIT.OK;
     }
 
-    if (command.needsDb) {
+    if (activeCommand.needsDb) {
       const dataDir = typeof parsed.options["data-dir"] === "string" ? parsed.options["data-dir"] : undefined;
       runtime = await openRuntime({ dataDir });
     }
 
-    const data = await command.run({ rt: runtime, out }, parsed);
-    out.result(command.name, data, command.render);
+    const lockLabel = activeCommand.lock?.(parsed) ?? null;
+    const execute = () => activeCommand.run({ rt: runtime, out }, parsed);
+    // 长任务走与桌面/服务端同一把跨进程租约锁: 抢不到按 RETRYABLE(3) 退出 (ADR 0017 决策 4)。
+    const data = lockLabel && runtime ? await withLongTaskLock(runtime, lockLabel, execute) : await execute();
+    out.result(activeCommand.name, data, activeCommand.render);
     return EXIT.OK;
   } catch (err) {
     // 未预期异常也收敛成退出码, 不让 agent 看到裸栈 (栈只在 KURA_DEBUG 下进 stderr)。

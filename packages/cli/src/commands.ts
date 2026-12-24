@@ -68,6 +68,7 @@ import {
   renameLibrary,
   repairTranslations,
   resolveDmmEnv,
+  resolveRealPath,
   resolveJavdbCookie,
   resolveLlm,
   resolveProxy,
@@ -119,6 +120,8 @@ export interface Command {
   /** 同一份 spec 驱动解析、`--help` 与 `schema` 输出。 */
   args: ArgSpec[];
   needsDb: boolean;
+  /** 需要跨进程长任务锁的命令: 返回锁标签 (与桌面/服务端共用 long-task 锁); 不需要返回 null。 */
+  lock?: (args: ParsedArgs) => string | null;
   run(ctx: CommandContext, args: ParsedArgs): Promise<unknown>;
   render(data: never): string;
 }
@@ -320,7 +323,10 @@ export const COMMANDS: Command[] = [
         if (!ref || !root) throw new AppError("用法: library relocate <库> <新根目录> [--apply]", EXIT.USAGE);
         const library = requireLibrary(ctx, ref);
         const apply = Boolean(args.options.apply);
-        const relocate = relocateLibrary(ctx.rt!.db, library, root, { apply });
+        const relocate = relocateLibrary(ctx.rt!.db, library, root, {
+          apply,
+          resolvePath: (path) => resolveRealPath(ctx.rt!, path),
+        });
         return { relocate: { ...relocate, applied: apply } };
       }
 
@@ -435,6 +441,7 @@ export const COMMANDS: Command[] = [
     name: "scan",
     summary: "扫描媒体库, 登记文件并解析番号 (REFRESH: 不抓网、不改名)",
     needsDb: true,
+    lock: () => "扫描",
     args: [
       { name: "library", type: "string", description: "库名或 id", positional: true, required: true },
       { name: "dry-run", type: "boolean", description: "只报告, 不写库", default: false },
@@ -467,6 +474,7 @@ export const COMMANDS: Command[] = [
     name: "scrape",
     summary: "刮削: <番号> 或 --pending, 多源取字段并逐字段择优 (不动文件)",
     needsDb: true,
+    lock: () => "刮削",
     args: [
       { name: "number", type: "string", description: "番号, 或 site:id 形式的站点键", positional: true },
       { name: "pending", type: "boolean", description: "刮削所有还没有标题的条目", default: false },
@@ -651,6 +659,7 @@ export const COMMANDS: Command[] = [
     name: "nfo",
     summary: "NFO: sync [库|番号] 双向 (默认 dry-run) | recover <影视库> [--apply] 按盘上 nfo 的 TMDB id 建条目绑文件",
     needsDb: true,
+    lock: (args) => (args.options.apply === true ? "同步 NFO" : null),
     args: [
       { name: "action", type: "string", description: "sync (双向) | write (只写) | import (只读) | recover (影视: 从 nfo 恢复)", positional: true, default: "sync" },
       { name: "target", type: "string", description: "库名/id, 或番号 (省略 = 所有库)", positional: true },
@@ -830,6 +839,7 @@ export const COMMANDS: Command[] = [
     name: "organize",
     summary: "整理: 生成计划 (默认 dry-run), --apply 才动磁盘",
     needsDb: true,
+    lock: (args) => (args.options.apply === true ? "整理" : null),
     args: [
       { name: "library", type: "string", description: "库名或 id", positional: true, required: true },
       { name: "apply", type: "boolean", description: "真的移动文件并写 NFO", default: false },
@@ -877,6 +887,7 @@ export const COMMANDS: Command[] = [
     name: "cleanup",
     summary: "清理: 删掉只剩海报/nfo 的空壳目录 (默认 dry-run, --apply 才删)",
     needsDb: true,
+    lock: (args) => (args.options.apply === true ? "清理空目录" : null),
     args: [
       { name: "library", type: "string", description: "库名或 id (省略 = 所有库)", positional: true },
       { name: "apply", type: "boolean", description: "真的删 (默认只列清单)", default: false },
@@ -912,6 +923,7 @@ export const COMMANDS: Command[] = [
     name: "translate",
     summary: "翻译: <番号> 或 --pending (日→中, 覆盖 title/plot, 原文存 *_original)",
     needsDb: true,
+    lock: () => "翻译",
     args: [
       { name: "number", type: "string", description: "番号", positional: true },
       { name: "pending", type: "boolean", description: "翻译所有含日文且未翻译的条目", default: false },
