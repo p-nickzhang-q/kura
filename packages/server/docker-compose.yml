@@ -1,0 +1,39 @@
+# Kura 服务端 compose 样例 (ADR 0017 P0)。
+# 用法 (在仓库根或本目录):
+#   docker compose -f packages/server/docker-compose.yml up -d --build
+#   curl http://127.0.0.1:48620/healthz
+#
+# 访问地址: http://<NAS 地址>:48620/?token=<访问 token>
+# token 读取方式 (用户自己看, 不是程序回显):
+#   查看生成的 token: docker exec kura-server cat /data/config.json
+#   (或取消下面 KURA_TOKEN 的注释, 由环境变量提供; 环境变量优先于 config.json)
+services:
+  kura:
+    build:
+      context: ../..
+      dockerfile: packages/server/Dockerfile
+    image: kura-server:local
+    container_name: kura-server
+    ports:
+      # 容器内固定 8080; 宿主推荐与桌面内嵌默认端口同号 (48620), 方便记。
+      - "48620:8080"
+    environment:
+      KURA_DATA_DIR: /data
+      KURA_PORT: "8080"
+      # KURA_HOST: 0.0.0.0
+      # KURA_TOKEN: 换成至少 24 字符的随机串; 留空则首次启动自动生成并写入 /data/config.json (0600)
+      # TZ: Asia/Shanghai
+    volumes:
+      # /data 放 kura.db、resources/、translations.db、config.json、logs/
+      - kura-data:/data
+      # 媒体卷: 首选「同路径挂载」, 库里存的绝对路径原样成立。
+      # 例: 库根是 /volume1/video, 就挂 -v /volume1/video:/volume1/video
+      - /volume1/video:/volume1/video
+    # 媒体卷权限: 容器内以 node (uid 1000) 运行。
+    # 只读卷可写 `:ro` (P0 只读播放足够); 之后 organize / nfo sync 需要宿主机可写。
+    # 若 NAS 上媒体目录属于别的 uid, 用下面这行对齐 (按需取消注释并改数字):
+    # user: "1026:100"
+    restart: unless-stopped
+
+volumes:
+  kura-data:

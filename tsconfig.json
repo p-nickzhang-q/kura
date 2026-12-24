@@ -1,4 +1,4 @@
 {
   "extends": "./tsconfig.base.json",
-  "include": ["packages/core/src/**/*.ts", "packages/cli/src/**/*.ts", "apps/desktop/electron/**/*.ts"]
+  "include": ["packages/core/src/**/*.ts", "packages/cli/src/**/*.ts", "packages/server/src/**/*.ts", "apps/desktop/electron/**/*.ts"]
 }

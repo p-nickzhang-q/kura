@@ -166,6 +166,7 @@ let settings: Settings = {
   javdbCookie: "",
   lanPlay: false,
   lanToken: "",
+  serverToken: "",
 };
 
 /** 手机局域网播放: 只在主进程里跑的只读 HTTP 服务 (ADR 0012)。 */

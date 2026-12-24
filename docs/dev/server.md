@@ -1,0 +1,109 @@
+# 服务端 (`packages/server`) — P0: 服务端骨架 + 只读播放
+
+> ADR 0017 的分期落地中的 **P0**：服务端常驻宿主 + 只读浏览/播放 + 访问 token 门槛。
+> 管理面（建库/扫描/刮削/整理/设置）、`/api/tasks`、SSE、跨进程租约在 P1/P2；Vue 双传输在 P3。
+> 为什么这样做见 [ADR 0017](../ADR/0017-服务端与网页版.md)。
+
+## 它是什么
+
+- **第三个宿主**（与桌面 Electron 主进程、CLI 并列），加载同一份 `packages/core` 和同一个 `kura.db`；
+  `node:sqlite` + 系统 `ffmpeg`/`ffprobe`，默认监听 `0.0.0.0:8080`。
+- 传输无关的只读/播放能力在 `packages/core/src/api/`（service 层），桌面内嵌 LAN
+  (`startLanServer`) 与 `packages/server` 共用同一份 HTTP 处理器 (`handleKuraRequest`)：
+  路由、token 校验、Range/ETag、转码/HLS 参数、播放进度口径**只有一份实现**，桌面端行为不变。
+- 网页就是现有的内联 LAN 播放页（`LAN_PLAYER_PAGE`），含 PWA manifest / sw.js / 图标路由。
+- **Android App 零改动**：填 `http://<NAS>:48620` + token 即可（App 只认 baseUrl + token）。
+
+## 运行
+
+```bash
+# 本地开发 (Node 22+, 需要 node:sqlite; 仓库已装依赖后)
+KURA_DATA_DIR=/tmp/kura-data KURA_PORT=8080 pnpm --filter @kura/server build
+KURA_DATA_DIR=/tmp/kura-data KURA_PORT=8080 node packages/server/dist/index.js
+# 或直接 bun run packages/server/src/index.ts (开发用; 生产按 ADR 用 Node)
+```
+
+环境变量：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `KURA_DATA_DIR` | 平台默认（Docker 里 `/data`） | 数据目录：`kura.db`、`resources/`、`config.json`、`logs/` |
+| `KURA_PORT` | `8080` | 监听端口（Docker 容器内约定 8080，compose 映射宿主 `48620:8080`） |
+| `KURA_HOST` | `0.0.0.0` | 监听地址 |
+| `KURA_TOKEN` | — | 访问 token；**优先于** `config.json` 的 `serverToken` |
+| `KURA_FFMPEG` | — | 指定 ffmpeg 绝对路径（ffprobe 同目录优先；未装时 `capabilities.transcode=false`） |
+| `KURA_BROWSE_ROOTS` | — | 预留给 P2 的目录浏览白名单（P0 未使用） |
+
+### 访问 token（等同密码）
+
+- 来源优先级：**`KURA_TOKEN` 环境变量 > `config.json` 的 `serverToken` > 首次启动生成并写入
+  `config.json`（0600）**。与桌面内嵌 LAN 的 `lanToken` 不通用，但同一套算法/常时间校验
+  （`isValidLanToken`）。
+- 请求方式：`?token=<token>`（浏览器 / Android / 播放器）或 `Authorization: Bearer <token>`
+  （脚本/agent；服务端额外支持，桌面内嵌 LAN 仍只认 query）。
+- **无 token / 错 token 一律 404**（先鉴权再路由，不泄露路由与资源是否存在）；
+  公开静态资产（`/icons/*`、`/apple-touch-icon.png`、`/sw.js`）按 `findLanPublicAsset` 在鉴权前分流。
+- **不打印 token**：启动日志只说 token 来源，不打印明文或带 token 的 URL；`/healthz` 不含 token；
+  `/data/config.json` 是用户自己查看 token 的唯一地方（`docker exec kura-server cat /data/config.json`）。
+- 轮换：改 `KURA_TOKEN` 或改 `config.json` 的 `serverToken` 后重启即可，旧链接/Android 配置立即失效。
+- **公网明确不做**：仅局域网（含 Docker 网桥）；远程请套 VPN 或你自己的反代 + HTTPS。
+  反代请配置 access log 不记 query（token 在 URL 里），页面响应已带 `Referrer-Policy: no-referrer`。
+
+## 路由（P0）
+
+沿用现有 LAN 路径（`?token=` 或 Bearer 鉴权；未知/无 token 一律 404）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET/HEAD | `/`、`/index.html` | 内联 LAN 播放页（带 token 访问；内嵌 manifest 链接含当前 token） |
+| GET | `/manifest.webmanifest` | PWA manifest（`start_url` 带 token；需鉴权） |
+| GET/HEAD | `/icons/icon-192.png`、`/icons/icon-512.png`、`/icons/icon-maskable-512.png`、`/apple-touch-icon.png`、`/sw.js` | 公开静态资产（不鉴权，仅固定路径） |
+| GET/HEAD | `/api/items` | 条目列表（筛选/分页/封面/播放聚合；与桌面 LAN 同形 JSON） |
+| GET/HEAD | `/api/item?key=` | 条目详情 + 文件列表 + 探测编码 + 进度 |
+| GET/HEAD | `/api/facets` | 筛选候选值（limit 1..200，默认 80） |
+| GET/HEAD | `/api/capabilities` | 宿主能力；服务端在 `{ffmpeg, ffprobe, transcode}` 外报 `revealInFolder:false` |
+| GET/HEAD | `/image?key=&kind=cover\|panorama`（别名 `/api/image`） | 封面/展开图（ETag/304/Last-Modified；服务端额外提供 `/api/image` 别名） |
+| GET/HEAD | `/video/:fileId` | 已登记视频文件流（Range/If-Range/ETag/If-None-Match/304/416 与桌面完全一致） |
+| GET/HEAD | `/transcode/:fileId` | 按需转码 H.264/AAC fMP4 流（`mode=copy` 为原文件重封装） |
+| GET/HEAD | `/hls/:fileId/index.m3u8`、`/hls/:fileId/seg/:index.ts` | HLS 按需转码（ADR 0016） |
+| POST | `/playback` | 写播放进度（唯一写入口，只写 `playback_progress`；GET/HEAD 405） |
+| GET/HEAD | `/api/resource?name=<sha1>.<ext>` | 图片缓存资源（仅服务端；白名单 `^[a-f0-9]{8,64}\.(jpg\|jpeg\|png\|webp\|gif)$`，限定在 `dataDir/resources` 内） |
+| GET/HEAD | `/healthz` | **不鉴权**，只回 `{ok, version, schemaVersion}`，不含库内容/密钥/token |
+
+P0 没有的（后续期）：任何 GET 都不改库（唯一写入口 `POST /playback`）；没有 `/api/tasks`、SSE、
+租约、库/扫描/刮削/整理/设置等管理面写操作。
+
+## Docker
+
+```bash
+# 在仓库根构建 (需要 Docker daemon)
+docker build -f packages/server/Dockerfile -t kura-server:local .
+# 冒烟
+docker run --rm -p 48620:8080 -v kura-data:/data kura-server:local
+curl http://127.0.0.1:48620/healthz
+# 取第一次启动生成的 token (用户自己看)
+docker run --rm -v kura-data:/data kura-server:local cat /data/config.json
+```
+
+- 基础镜像 `node:22-bookworm-slim`；构建阶段用 bun 打包成单文件 `dist/index.js`，运行期只需要 Node + ffmpeg/ffprobe。
+- 镜像内含 ffmpeg/ffprobe（apt `ffmpeg`）；缺 ffmpeg 时 `/api/capabilities` 报 `transcode:false`，直连不受影响。
+- 以非 root 用户 `node`（uid 1000）运行；`/data` 已 chown。媒体卷推荐按宿主 uid 对齐（compose 里 `user:` 或宿主 `chown`）。
+- compose 样例见 [`packages/server/docker-compose.yml`](../../packages/server/docker-compose.yml)：`/data` 卷 + 同路径媒体卷挂载；
+  宿主端口示例 `48620:8080`。
+- 数据目录 `/data` 里是 `kura.db`、`resources/`、`translations.db`、`config.json`(0600)、`logs/`。
+
+## 安全边界（须知）
+
+- 访问控制只有一把 token：拿到 token 的人拥有**完整权限**（P0 是只读 + 写播放进度；P1/P2 之后是完整管理权）。
+  没有账号、没有权限分级、没有审计追踪；**仅局域网**，不要把 48620 直接映射到公网。
+- token 在 URL 里：浏览器历史/书签/反代日志/屏幕分享都可能泄露；脚本优先用 `Authorization: Bearer`，
+  反代不记 query，响应已带 `Referrer-Policy: no-referrer`。
+- `dataDir/config.json` 仍是 0600；`config:get`（后续期接口）与任何日志只给脱敏值。
+
+## 验证
+
+```bash
+bun test packages/core/tests/api.test.ts packages/server/tests
+bun test                                    # 全量离线
+pnpm typecheck                              # 含 packages/server/src
+```

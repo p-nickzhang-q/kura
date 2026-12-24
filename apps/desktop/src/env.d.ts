@@ -296,6 +296,7 @@ interface KuraConfig {
     tmdbApiKey: string;
     lanPlay: boolean;
     lanToken: string;
+    serverToken: string;
   };
   dmmConfigured: boolean;
   dmmFromEnv: boolean;

@@ -17,6 +17,7 @@ const manifests = [
   "apps/desktop/package.json",
   "packages/core/package.json",
   "packages/cli/package.json",
+  "packages/server/package.json",
 ];
 
 const touched = [];
@@ -36,6 +37,14 @@ const after = before.replace(/VERSION = "[^"]*"/, `VERSION = "${version}"`);
 if (after !== before) {
   writeFileSync(versionFile, after);
   touched.push("packages/cli/src/version.ts");
+}
+
+const serverVersionFile = join(root, "packages/server/src/version.ts");
+const serverBefore = readFileSync(serverVersionFile, "utf8");
+const serverAfter = serverBefore.replace(/SERVER_VERSION = "[^"]*"/, `SERVER_VERSION = "${version}"`);
+if (serverAfter !== serverBefore) {
+  writeFileSync(serverVersionFile, serverAfter);
+  touched.push("packages/server/src/version.ts");
 }
 
 console.log(touched.length > 0 ? `已更新到 ${version}:\n${touched.map((f) => `  ${f}`).join("\n")}` : `已经是 ${version}`);

@@ -72,6 +72,13 @@ export interface Settings {
    * 任何日志 / CLI / 界面回显只给脱敏值 (完整链接只在设置页的访问地址里出现)。
    */
   lanToken: string;
+  /**
+   * 服务端 (packages/server, ADR 0017) 的访问 token。
+   * 与桌面 lanToken 不通用 (各是各的凭据), 但同一套生成/常时间校验算法;
+   * 优先用环境变量 KURA_TOKEN, 没有时用这里 (首次启动自动生成并写入 0600)。
+   * 同样等同密码: 不写日志、不回显明文。
+   */
+  serverToken: string;
 }
 
 /** 批量刮削并发: 默认值与允许区间。 */
@@ -98,6 +105,7 @@ export const EMPTY_SETTINGS: Settings = {
   javdbCookie: "",
   lanPlay: false,
   lanToken: "",
+  serverToken: "",
 };
 
 export function settingsPath(paths: Paths): string {
@@ -133,6 +141,7 @@ export function loadSettings(paths: Paths): Settings {
       // 老配置没有这两项: 默认关闭且没有 token (打开开关时才生成)。
       lanPlay: raw.lanPlay === true,
       lanToken: typeof raw.lanToken === "string" ? raw.lanToken.trim() : "",
+      serverToken: typeof raw.serverToken === "string" ? raw.serverToken.trim() : "",
     };
   } catch {
     // 坏配置不能挡住启动: 退回空设置, 让调用方按"未配置"处理。
@@ -155,6 +164,7 @@ export function saveSettings(
     javdbCookie?: string;
     lanPlay?: boolean;
     lanToken?: string;
+    serverToken?: string;
   },
 ): Settings {
   const current = loadSettings(paths);
@@ -187,6 +197,11 @@ export function saveSettings(
       : patch.lanToken !== undefined
         ? patch.lanToken.trim()
         : current.lanToken,
+    serverToken: isMasked(patch.serverToken)
+      ? current.serverToken
+      : patch.serverToken !== undefined
+        ? patch.serverToken.trim()
+        : current.serverToken,
   };
 
   mkdirSync(paths.dataDir, { recursive: true });
@@ -292,6 +307,7 @@ export function maskSettings(settings: Settings): Settings {
     proxy: settings.proxy,
     lanPlay: Boolean(settings.lanPlay),
     lanToken: maskSecret(settings.lanToken ?? ""),
+    serverToken: maskSecret(settings.serverToken ?? ""),
   };
 }
 
