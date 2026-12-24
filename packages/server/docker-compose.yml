@@ -1,19 +1,27 @@
-# Kura 服务端 compose 样例 (ADR 0017 P0)。
+# Kura 服务端 compose 样例 (ADR 0017 P0–P4)。
 # 用法 (在仓库根或本目录):
 #   docker compose -f packages/server/docker-compose.yml up -d --build
 #   curl http://127.0.0.1:48620/healthz
 #
-# 访问地址 (网页版, P3): http://<NAS 地址>:48620/?token=<访问 token>
+# 访问地址 (网页版): http://<NAS 地址>:48620/?token=<访问 token>
 # 旧内联 LAN 播放页 / 手机 PWA: http://<NAS 地址>:48620/lan?token=<访问 token>
 # token 读取方式 (用户自己看, 不是程序回显):
 #   查看生成的 token: docker exec kura-server cat /data/config.json
 #   (或取消下面 KURA_TOKEN 的注释, 由环境变量提供; 环境变量优先于 config.json)
+#
+# 两步上手 (详见 docs/dev/deploy-nas.md):
+#   1) 把 KURA_MEDIA_DIR 改成 NAS 上媒体目录 (或直接改 volumes 行)
+#   2) 首次打开 http://<NAS>:48620/?token=<token> → 设置/库管理里添加媒体库,
+#      路径弹窗直接选 /media 下的目录 (默认 KURA_BROWSE_ROOTS=/media, 不会出现“没有可浏览目录”)
 services:
   kura:
     build:
       context: ../..
       dockerfile: packages/server/Dockerfile
-    image: kura-server:local
+      args:
+        # 与 package.json / packages/server/src/version.ts 同步; 打镜像时注入
+        KURA_VERSION: ${KURA_VERSION:-0.6.76}
+    image: kura-server:${KURA_VERSION:-0.6.76}
     container_name: kura-server
     ports:
       # 容器内固定 8080; 宿主推荐与桌面内嵌默认端口同号 (48620), 方便记。
@@ -21,19 +29,31 @@ services:
     environment:
       KURA_DATA_DIR: /data
       KURA_PORT: "8080"
+      # 首次建库就能在路径弹窗里选 /media 下的目录 (不配这个, 全新安装没有库根可浏览)
+      KURA_BROWSE_ROOTS: /media
+      # entrypoint 会把 /data chown 给 PUID:PGID 后降权运行; 媒体卷不 chown。
+      # 改成 NAS 上拥有媒体目录的 uid/gid (群晖常见 1026:100; FnOS 常见 1000:1000)。
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
       # KURA_HOST: 0.0.0.0
       # KURA_TOKEN: 换成至少 24 字符的随机串; 留空则首次启动自动生成并写入 /data/config.json (0600)
       # TZ: Asia/Shanghai
     volumes:
-      # /data 放 kura.db、resources/、translations.db、config.json、logs/
+      # /data 放 kura.db、resources/、translations.db、config.json、logs/ (放本地卷, 不要放网络盘)
       - kura-data:/data
-      # 媒体卷: 首选「同路径挂载」, 库里存的绝对路径原样成立。
-      # 例: 库根是 /volume1/video, 就挂 -v /volume1/video:/volume1/video
-      - /volume1/video:/volume1/video
-    # 媒体卷权限: 容器内以 node (uid 1000) 运行。
-    # 只读卷可写 `:ro` (P0 只读播放足够); 之后 organize / nfo sync 需要宿主机可写。
-    # 若 NAS 上媒体目录属于别的 uid, 用下面这行对齐 (按需取消注释并改数字):
-    # user: "1026:100"
+      # 媒体卷 (路径映射示例): 宿主 /volume1/video 挂到容器 /media。
+      # 已把 KURA_BROWSE_ROOTS 设成 /media, 首次建库直接选它; 库里存 /media (无需 pathMappings)。
+      # 若要读「桌面/旧服务端建的、库里存着 /volume1/video」的老库, 在 /data/config.json 配
+      #   pathMappings: [{ "from": "/volume1/video", "to": "/media" }]
+      # 然后 KURA_BROWSE_ROOTS 可改成逻辑路径 /volume1/video (浏览时按映射换算)。
+      #
+      # 同路径挂载示例 (库里存宿主绝对路径, 不需要映射):
+      #   - /volume1/video:/volume1/video
+      #   # environment: KURA_BROWSE_ROOTS: /volume1/video
+      #
+      # 只读卷示例 (只读播放/刮削/预览; /api/capabilities 会报 organizeAvailable:false):
+      #   - /volume1/video:/media:ro
+      - ${KURA_MEDIA_DIR:-/volume1/video}:/media
     restart: unless-stopped
 
 volumes:

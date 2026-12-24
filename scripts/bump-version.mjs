@@ -47,4 +47,21 @@ if (serverAfter !== serverBefore) {
   touched.push("packages/server/src/version.ts");
 }
 
+// 镜像元数据默认版本 (docker-compose 也读同一个版本号)
+const dockerfile = join(root, "packages/server/Dockerfile");
+const dockerBefore = readFileSync(dockerfile, "utf8");
+const dockerAfter = dockerBefore.replace(/^ARG KURA_VERSION=.*$/m, `ARG KURA_VERSION=${version}`);
+if (dockerAfter !== dockerBefore) {
+  writeFileSync(dockerfile, dockerAfter);
+  touched.push("packages/server/Dockerfile");
+}
+
+const composeFile = join(root, "packages/server/docker-compose.yml");
+const composeBefore = readFileSync(composeFile, "utf8");
+const composeAfter = composeBefore.replace(/\$\{KURA_VERSION:-[^}]+\}/g, `\${KURA_VERSION:-${version}}`);
+if (composeAfter !== composeBefore) {
+  writeFileSync(composeFile, composeAfter);
+  touched.push("packages/server/docker-compose.yml");
+}
+
 console.log(touched.length > 0 ? `已更新到 ${version}:\n${touched.map((f) => `  ${f}`).join("\n")}` : `已经是 ${version}`);

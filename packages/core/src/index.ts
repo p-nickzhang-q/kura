@@ -6,6 +6,7 @@ export { AppError, EXIT, exitCodeName, isRetryable } from "./exit";
 export type { ExitCode } from "./exit";
 
 export { openRuntime, withRuntime } from "./runtime";
+export { SCHEMA_VERSION } from "./db/schema";
 export { reorderLibraries } from "./db/rows";
 export type { Runtime, RuntimeOptions } from "./runtime";
 export { resolvePaths } from "./paths";

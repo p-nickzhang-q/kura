@@ -285,6 +285,9 @@ const MIGRATIONS: string[] = [
   `,
 ];
 
+/** 当前 schema 版本 = MIGRATIONS 条数 (镜像标签 `kura.schema-version` 与 `/healthz` 以此为准)。 */
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
 /**
  * 迁移之后需要跑代码的步骤 (SQL 做不了的: NFKC 规范化)。
  * 键是**目标版本号**, 只在该版本刚被应用时执行一次。
@@ -314,15 +317,15 @@ export function migrate(db: Db): number {
   const from = row?.user_version ?? 0;
 
   // 降级: 装了旧版去开新版建的库。旧代码不认识新列, 继续跑会写出半残数据 —— 宁可拒绝。
-  if (from > MIGRATIONS.length) {
+  if (from > SCHEMA_VERSION) {
     throw new AppError(
-      `数据库是这个程序更新的版本建的 (schema v${from}, 当前支持到 v${MIGRATIONS.length})。请装回新版, 不要用旧版打开。`,
+      `数据库是这个程序更新的版本建的 (schema v${from}, 当前支持到 v${SCHEMA_VERSION})。请装回新版, 不要用旧版打开。`,
       EXIT.NEEDS_INPUT,
-      { schemaVersion: from, supported: MIGRATIONS.length },
+      { schemaVersion: from, supported: SCHEMA_VERSION },
     );
   }
 
-  for (let v = from; v < MIGRATIONS.length; v++) {
+  for (let v = from; v < SCHEMA_VERSION; v++) {
     db.exec("begin");
     try {
       // 只有代码动作的版本 (纯数据修复) 没有 SQL, 空串不能丢给 exec
@@ -336,5 +339,5 @@ export function migrate(db: Db): number {
       throw err;
     }
   }
-  return MIGRATIONS.length;
+  return SCHEMA_VERSION;
 }
