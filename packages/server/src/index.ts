@@ -2,6 +2,7 @@ import { EXIT, openRuntime } from "@kura/core";
 import { resolveServerToken } from "./token";
 import { startKuraServer } from "./server";
 import { SERVER_VERSION } from "./version";
+import { redactSecrets } from "./redact";
 
 /**
  * packages/server 的独立入口 (ADR 0017 P0)。
@@ -42,7 +43,8 @@ async function main(): Promise<void> {
   };
 
   const resolved = resolveServerToken(rt.paths, process.env);
-  const info = await startKuraServer(rt, { token: resolved.token, version: SERVER_VERSION, port, host });
+  const secret = resolved.token;
+  const info = await startKuraServer(rt, { token: secret, version: SERVER_VERSION, port, host });
   // 只说来源, 不打印 token / 带 token 的地址。
   const sourceLabel =
     resolved.source === "env" ? "KURA_TOKEN 环境变量" : resolved.source === "config" ? "config.json 的 serverToken" : "首次生成并写入 config.json (0600)";
@@ -52,15 +54,15 @@ async function main(): Promise<void> {
   process.once("SIGINT", () => void shutdown(0));
   process.once("SIGTERM", () => void shutdown(0));
   process.on("uncaughtException", (err) => {
-    console.error("[kura-server] uncaughtException:", err instanceof Error ? err.message : String(err));
+    console.error("[kura-server] uncaughtException:", redactSecrets(err instanceof Error ? err.message : String(err), [secret]));
   });
   process.on("unhandledRejection", (reason) => {
-    console.error("[kura-server] unhandledRejection:", reason instanceof Error ? reason.message : String(reason));
+    console.error("[kura-server] unhandledRejection:", redactSecrets(reason instanceof Error ? reason.message : String(reason), [secret]));
   });
 }
 
 main().catch((err: unknown) => {
   const message = err instanceof Error ? err.message : String(err);
-  console.error(`[kura-server] 启动失败: ${message}`);
+  console.error(`[kura-server] 启动失败: ${redactSecrets(message, [process.env.KURA_TOKEN])}`);
   process.exit(err && typeof err === "object" && "exitCode" in err ? Number((err as { exitCode?: number }).exitCode) || EXIT.INTERNAL : EXIT.INTERNAL);
 });

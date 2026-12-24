@@ -43,6 +43,7 @@ function sendHealthz(rt: Runtime, version: string, head: boolean, res: import("n
     "Content-Length": String(body.byteLength),
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
   });
   res.end(head ? undefined : body);
 }
@@ -57,6 +58,10 @@ export function createKuraServer(rt: Runtime, options: KuraServerOptions): Serve
   const hub = options.events ?? new EventHub(options.sseKeepalive);
   const webDir = resolveWebDir(options.webDir);
   return createServer((req, res) => {
+    // P4 安全头: 所有响应 (HTML/API/图片/视频/SSE/错误/静态/healthz) 统一带。
+    // Referrer-Policy: token 在 URL 里, 不外带 Referer; nosniff: 防 MIME 嗅探把资源当脚本。
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Content-Type-Options", "nosniff");
     const method = (req.method ?? "GET").toUpperCase();
     const head = method === "HEAD";
     let url: URL;

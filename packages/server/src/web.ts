@@ -72,7 +72,13 @@ function sendText(res: ServerResponse, status: number, text: string, head: boole
 async function serveIndex(webDir: string | null, req: IncomingMessage, res: ServerResponse, head: boolean): Promise<void> {
   const method = (req.method ?? "GET").toUpperCase();
   if (method !== "GET" && method !== "HEAD") {
-    res.writeHead(405, { Allow: "GET, HEAD", "Content-Length": "0", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
+    res.writeHead(405, {
+      Allow: "GET, HEAD",
+      "Content-Length": "0",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+    });
     res.end();
     return;
   }
@@ -107,7 +113,13 @@ async function serveAsset(
 ): Promise<void> {
   const method = (req.method ?? "GET").toUpperCase();
   if (method !== "GET" && method !== "HEAD") {
-    res.writeHead(405, { Allow: "GET, HEAD", "Content-Length": "0", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
+    res.writeHead(405, {
+      Allow: "GET, HEAD",
+      "Content-Length": "0",
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+    });
     res.end();
     return;
   }

@@ -67,6 +67,7 @@ import {
 } from "@kura/core";
 import type { EventHub } from "./events";
 import { hubEventSink } from "./events";
+import { redactValue } from "./redact";
 
 /**
  * P2 完整管理面路由 (ADR 0017 决策 2/4)。
@@ -233,6 +234,7 @@ function sendText(res: ServerResponse, status: number, text: string): void {
     "Content-Length": String(body.byteLength),
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
   });
   res.end(body);
 }
@@ -244,27 +246,38 @@ function sendJson(res: ServerResponse, status: number, data: unknown): void {
     "Content-Length": String(body.byteLength),
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
   });
   res.end(body);
 }
 
 function sendMethodNotAllowed(res: ServerResponse, allow: string): void {
-  res.writeHead(405, { Allow: allow, "Content-Length": "0", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
+  res.writeHead(405, {
+    Allow: allow,
+    "Content-Length": "0",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+  });
   res.end();
 }
 
-function sendError(res: ServerResponse, err: unknown): void {
+/** 错误体统一出口: 脱敏 token; 非 AppError 只回通用 500 (不带内部细节/绝对路径)。 */
+function sendError(res: ServerResponse, err: unknown, secret: string): void {
   if (err instanceof AppError) {
-    sendJson(res, httpStatusForExit(err.exitCode), {
-      error: err.message,
-      code: exitCodeName(err.exitCode),
-      exitCode: err.exitCode,
-      ...(err.details ? { details: err.details } : {}),
-    });
+    const payload = redactValue(
+      {
+        error: err.message,
+        code: exitCodeName(err.exitCode),
+        exitCode: err.exitCode,
+        ...(err.details ? { details: err.details } : {}),
+      },
+      [secret],
+    );
+    sendJson(res, httpStatusForExit(err.exitCode), payload);
     return;
   }
-  const message = err instanceof Error ? err.message : String(err);
-  sendJson(res, 500, { error: message || "internal error", code: "INTERNAL", exitCode: EXIT.INTERNAL });
+  sendJson(res, 500, { error: "internal error", code: "INTERNAL", exitCode: EXIT.INTERNAL });
 }
 
 function readBoundedBody(req: IncomingMessage, limit: number): Promise<{ body: Buffer | null; tooLarge: boolean }> {
@@ -756,6 +769,6 @@ export async function handleAdminRoute(
       res.destroy();
       return;
     }
-    sendError(res, err);
+    sendError(res, err, ctx.token);
   }
 }

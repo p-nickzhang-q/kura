@@ -24,6 +24,7 @@ import {
 } from "@kura/core";
 import type { EventHub } from "./events";
 import { hubEventSink } from "./events";
+import { redactValue } from "./redact";
 
 /**
  * 服务端的任务型写操作路由 + SSE (ADR 0017 P1)。
@@ -139,6 +140,8 @@ function sendText(res: ServerResponse, status: number, text: string, extraHeader
     "Content-Type": "text/plain; charset=utf-8",
     "Content-Length": String(body.byteLength),
     "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
     ...extraHeaders,
   });
   res.end(body);
@@ -150,28 +153,40 @@ function sendJson(res: ServerResponse, status: number, data: unknown): void {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": String(body.byteLength),
     "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
   });
   res.end(body);
 }
 
 function sendMethodNotAllowed(res: ServerResponse, allow: string): void {
-  res.writeHead(405, { Allow: allow, "Content-Length": "0", "Cache-Control": "no-store" });
+  res.writeHead(405, {
+    Allow: allow,
+    "Content-Length": "0",
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+  });
   res.end();
 }
 
-function sendError(res: ServerResponse, err: unknown): void {
+/** 错误体统一出口: 脱敏 token; 非 AppError 一律只回通用 500 (不带堆栈/绝对路径/内部细节)。 */
+function sendError(res: ServerResponse, err: unknown, secret: string): void {
   if (err instanceof AppError) {
     const status = httpStatusForExit(err.exitCode);
-    sendJson(res, status, {
-      error: err.message,
-      code: exitCodeName(err.exitCode),
-      exitCode: err.exitCode,
-      ...(err.details ? { details: err.details } : {}),
-    });
+    const payload = redactValue(
+      {
+        error: err.message,
+        code: exitCodeName(err.exitCode),
+        exitCode: err.exitCode,
+        ...(err.details ? { details: err.details } : {}),
+      },
+      [secret],
+    );
+    sendJson(res, status, payload);
     return;
   }
-  const message = err instanceof Error ? err.message : String(err);
-  sendJson(res, 500, { error: message || "internal error", code: "INTERNAL", exitCode: EXIT.INTERNAL });
+  sendJson(res, 500, { error: "internal error", code: "INTERNAL", exitCode: EXIT.INTERNAL });
 }
 
 function readBoundedBody(req: IncomingMessage, limit: number): Promise<{ body: Buffer | null; tooLarge: boolean }> {
@@ -316,6 +331,8 @@ export async function handleTaskRoute(
       "Content-Type": "text/event-stream; charset=utf-8",
       "Cache-Control": "no-store",
       Connection: "keep-alive",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
       // 反代 (nginx) 默认会缓冲整个响应, SSE 必须关掉缓冲, 否则事件要等连接结束才到
       "X-Accel-Buffering": "no",
     });
@@ -450,6 +467,6 @@ export async function handleTaskRoute(
       res.destroy();
       return;
     }
-    sendError(res, err);
+    sendError(res, err, ctx.token);
   }
 }

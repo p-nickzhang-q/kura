@@ -1795,8 +1795,11 @@ export async function handleKuraRequest(
   const token = options.token;
   const method = (req.method ?? "GET").toUpperCase();
   const head = method === "HEAD";
-  // token 在 URL 里: 服务端响应一律禁止 Referer 外带 (ADR 0017 决策 3); 桌面内嵌 LAN 保持原响应头不变。
-  if (options.host === "server") res.setHeader("Referrer-Policy", "no-referrer");
+  // token 在 URL 里: 服务端响应一律禁止 Referer 外带 + nosniff (ADR 0017 P4); 桌面内嵌 LAN 保持原响应头不变。
+  if (options.host === "server") {
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+  }
   let url: URL;
   try {
     url = new URL(req.url ?? "/", "http://localhost");
