@@ -310,6 +310,45 @@ export {
 } from "./api/media";
 export type { LanImageKind, LanTranscodeCapabilities, MediaProbeInfo } from "./api/media";
 export { RESOURCE_NAME_PATTERN, resolveResourceFile } from "./api/resource";
+export {
+  API_EVENT_CHANNELS,
+  emitApiEvent,
+  isApiEventChannel,
+} from "./api/events";
+export type { ApiEvent, ApiEventChannel, ApiEventSink } from "./api/events";
+export {
+  LOCK_HEARTBEAT_MS,
+  LOCK_TTL_MS,
+  LONG_TASK_LOCK,
+  activeLongTask,
+  cancelActiveLongTask,
+  readLongTaskLock,
+  releaseStaleLocks,
+  withLongTaskLock,
+} from "./api/locks";
+export type { LongTaskLockRow } from "./api/locks";
+export {
+  getTaskDetailApi,
+  listTasksApi,
+  nfoSyncApi,
+  organizeApplyApi,
+  organizePreviewApi,
+  requireLibrary,
+  retryTaskApi,
+  scanStartApi,
+  scrapeCancelApi,
+  scrapePendingApi,
+  stopTaskApi,
+  translateCancelApi,
+  translatePendingApi,
+} from "./api/tasks";
+export type {
+  NfoSyncApiInput,
+  ScrapePendingApiInput,
+  ScanStartInput,
+  TaskServiceDeps,
+  TranslatePendingApiInput,
+} from "./api/tasks";
 export { handleKuraRequest } from "./lan";
 export type { ApiHost, JsonValue, KuraRequestOptions } from "./api/types";
 export type { MediaDescriptor } from "./api/resource";

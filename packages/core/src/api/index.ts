@@ -12,3 +12,6 @@ export * from "./facets";
 export * from "./capabilities";
 export * from "./playback";
 export * from "./resource";
+export * from "./events";
+export * from "./locks";
+export * from "./tasks";
