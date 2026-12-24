@@ -7,12 +7,12 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { stat } from "node:fs/promises";
-import { dirname, extname, join, resolve, sep } from "node:path";
+import { dirname, extname, join } from "node:path";
 import type { Runtime } from "../runtime";
 import { listLibraries } from "../db/rows";
 import { getItem } from "../tasks/scrape";
 import { cachedPanorama, cachedPoster, cachedWideThumb, findSidecarImagesAsync, resourceDir } from "../tasks/resources";
-import { resolveRealPath } from "../path-map";
+import { normalizePathForMatch, pathCompareKey, resolveRealPath } from "../path-map";
 const MIME_BY_EXTENSION: Record<string, string> = {
   ".mp4": "video/mp4",
   ".m4v": "video/mp4",
@@ -44,15 +44,13 @@ function isImagePath(path: string): boolean {
 
 /** 本机非 internal IPv4 地址; 可能为空 (没连局域网)。 */
 
-/** target 是否在 root 内 (或就是 root 本身)。resolve 归一化后再比, 防 `..` 穿越。 */
+/** target 是否在 root 内 (或就是 root 本身)。归一化后再比, 防 `..` 穿越; 跨宿主支持 Windows 逻辑路径。 */
 export function isPathWithinRoot(root: string, target: string): boolean {
   if (!root || !target || target.includes("\0")) return false;
-  const rootResolved = resolve(root);
-  const targetResolved = resolve(target);
-  const rootKey = process.platform === "win32" ? rootResolved.toLowerCase() : rootResolved;
-  const targetKey = process.platform === "win32" ? targetResolved.toLowerCase() : targetResolved;
+  const rootKey = pathCompareKey(root);
+  const targetKey = pathCompareKey(target);
   if (targetKey === rootKey) return true;
-  const prefix = rootKey.endsWith(sep) ? rootKey : `${rootKey}${sep}`;
+  const prefix = rootKey.endsWith("/") ? rootKey : `${rootKey}/`;
   return targetKey.startsWith(prefix);
 }
 
@@ -97,7 +95,7 @@ export function resolveRegisteredVideoPath(rt: Runtime, fileId: unknown): string
     [id],
   );
   if (!row?.path || !row.number) return null;
-  const logical = resolve(row.path);
+  const logical = normalizePathForMatch(row.path);
   if (!isWithinLibraryRoot(rt, logical)) return null;
   const real = resolveRealPath(rt, logical);
   // 映射后仍要过库根校验 (映射目标不能把白名单文件带出库根)
@@ -108,7 +106,7 @@ export function resolveRegisteredVideoPath(rt: Runtime, fileId: unknown): string
 export type LanImageKind = "cover" | "panorama";
 
 async function validateImagePath(rt: Runtime, path: string): Promise<{ path: string; size: number; mtimeMs: number; contentType: string } | null> {
-  const logical = resolve(path);
+  const logical = normalizePathForMatch(path);
   if (!isAllowedImagePath(rt, logical)) return null;
   const target = isPathWithinRoot(resourceDir(rt), logical) ? logical : resolveRealPath(rt, logical);
   if (!isAllowedImagePath(rt, target)) return null;

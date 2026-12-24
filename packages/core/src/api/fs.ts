@@ -8,9 +8,21 @@ import { readdir, realpath, stat } from "node:fs/promises";
 import { delimiter, join, resolve } from "node:path";
 import type { Runtime } from "../runtime";
 import { AppError, EXIT } from "../exit";
-import { resolveRealPath } from "../path-map";
+import { isWindowsStylePath, normalizePathForMatch, pathCompareKey, resolveRealPath } from "../path-map";
 import { isPathWithinRoot } from "./media";
 import type { JsonValue } from "./types";
+
+/** 逻辑路径按自身风格归一 (Windows 用反斜杠形态, POSIX 沿用宿主 resolve)。 */
+function normalizeLogical(path: string): string {
+  if (!isWindowsStylePath(path)) return resolve(path);
+  return normalizePathForMatch(path).replace(/\//g, "\\");
+}
+
+/** 在逻辑目录后接一段名字, 分隔符跟随目录风格。 */
+function joinLogical(dir: string, name: string): string {
+  if (!isWindowsStylePath(dir)) return join(dir, name);
+  return dir.endsWith("\\") ? `${dir}${name}` : `${dir}\\${name}`;
+}
 
 /** 解析 `KURA_BROWSE_ROOTS` (按平台路径分隔符分隔, 去空去重)。纯函数。 */
 export function parseBrowseRoots(raw: string | undefined | null, delimiterChar: string = delimiter): string[] {
@@ -20,8 +32,8 @@ export function parseBrowseRoots(raw: string | undefined | null, delimiterChar: 
   for (const part of raw.split(delimiterChar)) {
     const trimmed = part.trim();
     if (!trimmed) continue;
-    const resolved = resolve(trimmed);
-    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    const resolved = normalizeLogical(trimmed);
+    const key = pathCompareKey(trimmed);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(resolved);
@@ -45,14 +57,14 @@ interface Entry {
 
 /** 列目录 (服务端 HTTP `GET /api/fs/list`)。越界一律 400, 不存在 404。 */
 export async function fsListApi(rt: Runtime, input: FsListInput): Promise<JsonValue> {
-  const roots = (input.roots ?? []).map((root) => resolve(root)).filter(Boolean);
+  const roots = (input.roots ?? []).map((root) => normalizeLogical(root)).filter(Boolean);
   if (roots.length === 0) {
     throw new AppError("没有允许浏览的根目录: 请配置 KURA_BROWSE_ROOTS 或先建库", EXIT.USAGE, {
       hint: "KURA_BROWSE_ROOTS=/volume1/video:/volume2/movies (默认取已配置的媒体库根)",
     });
   }
   const requestedRaw = (input.path ?? "").trim();
-  const requested = resolve(requestedRaw || roots[0]!);
+  const requested = normalizeLogical(requestedRaw || roots[0]!);
 
   // 允许的根展开成逻辑路径与真实路径两种形态, 请求路径必须落在其中之一。
   const candidates = roots.flatMap((root) => {
@@ -105,7 +117,7 @@ export async function fsListApi(rt: Runtime, input: FsListInput): Promise<JsonVa
   const files: Entry[] = [];
   for (const entry of names) {
     if (entry.name.startsWith(".")) continue;
-    const childReport = join(reportDir, entry.name);
+    const childReport = joinLogical(reportDir, entry.name);
     const childReal = join(realDir, entry.name);
     if (entry.isDirectory()) {
       dirs.push({ name: entry.name, path: childReport, isDirectory: true, size: null });

@@ -375,7 +375,8 @@ export function findSidecarImages(
   // 一个都找不到。真机症状: 盘上明明有 poster.jpg / fanart.jpg, 详情页却说「未缓存 · 下载」。
   const realVideo = resolvePath(videoPath);
   const dir = dirname(realVideo);
-  const showDir = resolvePath(showDirOf(videoPath));
+  // 先换算再推剧目录: Windows 逻辑路径在 Linux 上不能直接喂 dirname/basename
+  const showDir = showDirOf(realVideo);
   for (const directory of sidecarDirsToTry(dir, showDir)) {
     const found = findInDirectory(directory, realVideo);
     if (found.poster || found.thumb) return found;
@@ -407,7 +408,7 @@ export async function findSidecarImagesAsync(
   const resolvePath = options.resolvePath ?? ((path: string) => path);
   const realVideo = resolvePath(videoPath);
   const dir = dirname(realVideo);
-  for (const directory of sidecarDirsToTry(dir, resolvePath(showDirOf(videoPath)))) {
+  for (const directory of sidecarDirsToTry(dir, showDirOf(realVideo))) {
     const names = await readDirNamesAsync(directory, timeoutMs);
     if (!names) continue;
     const found = pickInDirectory(names, directory, realVideo);

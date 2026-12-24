@@ -6,6 +6,7 @@
  */
 import type { Runtime } from "../runtime";
 import { basename } from "node:path";
+import { normalizePathForMatch } from "../path-map";
 import { AppError, EXIT } from "../exit";
 import { CONTENT_TYPES, CONTENT_TYPE_LABEL, DOMAIN_LABEL } from "../domain/types";
 import { countItems, getItem, listItems, type ListItemOptions } from "../tasks/scrape";
@@ -159,7 +160,7 @@ async function itemApi(rt: Runtime, key: string) {
       const progress = progressMap.get(row.id) ?? null;
       return {
         id: row.id,
-        name: basename(row.path),
+        name: basename(normalizePathForMatch(row.path)),
         size: row.size,
         season: row.season ?? null,
         episode: row.episode ?? null,
