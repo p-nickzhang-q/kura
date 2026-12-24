@@ -85,8 +85,11 @@ TMDB、图片下载）都按**同一套**代理解析：
   `/data/config.json` 是用户自己查看 token 的唯一地方（`docker exec kura-server cat /data/config.json`）。
 - 轮换：改 `KURA_TOKEN` 或改 `config.json` 的 `serverToken` 后重启即可，旧链接/Android 配置立即失效。
 - **浏览器网页版 token 处理**：
-  - 打开 `http://<NAS>:48620/?token=<访问 token>`：页面把 token 存进 **sessionStorage**（键 `kura.token`，
-    刷新/同标签页继续可用），并立刻用 `history.replaceState` 把 query 里的 token 从地址栏抹掉；
+  - 打开 `http://<NAS>:48620/?token=<访问 token>`：页面把 token 存进 **localStorage**（键 `kura.token`，
+    关掉浏览器重开仍有效；旧版本 sessionStorage 里的 token 会在首次读取时自动提升迁移并清掉旧值），
+    并立刻用 `history.replaceState` 把 query 里的 token 从地址栏抹掉；
+  - 安全提示：token 等同密码，持久化在该浏览器的 profile 里。共用电脑、换设备或怀疑泄露时，清除该站点的
+    浏览器数据，或改 `config.json` 的 `serverToken` / `KURA_TOKEN` 后重启轮换；
   - 之后的 API 用 `Authorization: Bearer <token>`（服务端已支持），图片 URL（`imageUrl()`）与 SSE `/api/events`
     只能走查询参数 `?token=` 时由客户端自动拼接；全程日志/错误信息不打印 token；
   - 无 token / 无效 token：`/` 仍是公开的 Vue 应用外壳，页面会向 `/api/capabilities` 探测并显示
@@ -135,7 +138,7 @@ JS/CSS 是公开代码，不含 DB/token/密钥。Vue 构建用相对 `base: "./
 
 ### 浏览器里的网页版（P3）
 
-- 入口 `http://<NAS>:48620/?token=<访问 token>`（或已在 sessionStorage 里有 token 时直接打开 `/`）。
+- 入口 `http://<NAS>:48620/?token=<访问 token>`（或已在 localStorage 里有 token 时直接打开 `/`）。
 - 完整管理面可用：条目列表/筛选/详情/收藏/锁定/改类型、扫描（含进度）、刮削、翻译（含进度）、NFO 同步/恢复、
   整理 preview → 确认 apply、库管理（增/删/改名/排序/换库根/模板/整理开关/清空目录/修路径）、设置、
   待办、影视域绑定/找建议/改绑/合并/解绑、任务列表/取消/重跑/失败项、目录浏览 `/api/fs/list`、图片/播放。
@@ -526,7 +529,7 @@ docker exec kura-server cat /data/config.json
   再经脱敏，非 `AppError` 意外错误一律只回通用 500 `{error:"internal error",code:"INTERNAL"}`，
   不把堆栈/绝对内部路径/凭据带出去。
 - 网页版 `/` 与 `/assets/*` 公开（应用外壳，不含库数据）；数据/图片/视频/SSE 与 `/lan` 一律要求 token，
-  无/错 token 404。浏览器 token 存 sessionStorage 并从地址栏抹掉 query；仍建议脚本用 `Authorization: Bearer`。
+  无/错 token 404。浏览器 token 存 localStorage（旧 sessionStorage 自动迁移）并从地址栏抹掉 query；仍建议脚本用 `Authorization: Bearer`。
 
 ## 验证
 

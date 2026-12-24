@@ -1,17 +1,55 @@
 /**
  * 浏览器访问 token 的落地 (ADR 0028 P3)。
  *
- * 用户用 `http://<nas>:<port>/?token=<token>` 首次打开: 把 token 存进 sessionStorage
- * (刷新/同标签页继续可用), 然后把 query 里的 token 从地址栏抹掉 —— 浏览器历史与
- * 屏幕分享里不再留着它。全程不打印 token, 也不把它放进任何日志/错误信息。
+ * 用户用 `http://<nas>:<port>/?token=<token>` 首次打开: 把 token 存进 localStorage
+ * (关掉浏览器重开仍可用, 等同密码存在这个浏览器 profile 里), 然后把 query 里的 token 从
+ * 地址栏抹掉 —— 浏览器历史与屏幕分享里不再留着它。全程不打印 token, 也不把它放进任何日志/错误信息。
+ *
+ * 旧版本存在 sessionStorage: 读取时若 localStorage 没有而旧会话里还有 token, 就提升保存到
+ * localStorage 并清掉旧值, 避免已登录用户升级后掉线。
  */
 export const TOKEN_STORAGE_KEY = "kura.token";
 
-function storageOrNull(): Storage | null {
+function localOrNull(): Storage | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function sessionOrNull(): Storage | null {
   try {
     return typeof sessionStorage !== "undefined" ? sessionStorage : null;
   } catch {
     return null;
+  }
+}
+
+function safeGet(storage: Storage | null): string | null {
+  try {
+    return normalizeToken(storage?.getItem(TOKEN_STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+/** 返回是否真的写进去了: 迁移时写失败就保留旧 sessionStorage, 不把唯一副本清掉。 */
+function safeSet(storage: Storage | null, token: string): boolean {
+  if (!storage) return false;
+  try {
+    storage.setItem(TOKEN_STORAGE_KEY, token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeRemove(storage: Storage | null): void {
+  try {
+    storage?.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // 隐私模式 / 存储被禁: 内存里仍可用
   }
 }
 
@@ -31,28 +69,34 @@ export function tokenFromSearch(search: string): string | null {
   }
 }
 
-export function readStoredToken(storage: Storage | null = storageOrNull()): string | null {
-  try {
-    return normalizeToken(storage?.getItem(TOKEN_STORAGE_KEY));
-  } catch {
-    return null;
-  }
+export function readStoredToken(
+  storage: Storage | null = localOrNull(),
+  legacy: Storage | null = sessionOrNull(),
+): string | null {
+  const current = safeGet(storage);
+  if (current) return current;
+  const old = safeGet(legacy);
+  if (!old) return null;
+  // 旧 sessionStorage 里的登录态升级: 先写进 localStorage, 成功了才清旧值。
+  if (safeSet(storage, old) && legacy !== storage) safeRemove(legacy);
+  return old;
 }
 
-export function setStoredToken(token: string, storage: Storage | null = storageOrNull()): string | null {
+export function setStoredToken(
+  token: string,
+  storage: Storage | null = localOrNull(),
+  legacy: Storage | null = sessionOrNull(),
+): string | null {
   const normalized = normalizeToken(token);
-  try {
-    if (normalized) storage?.setItem(TOKEN_STORAGE_KEY, normalized);
-    else storage?.removeItem(TOKEN_STORAGE_KEY);
-  } catch {
-    // 隐私模式 / 存储被禁: 仍返回本次 token, 内存里可用
-  }
+  if (normalized) safeSet(storage, normalized);
+  else safeRemove(storage);
+  if (legacy !== storage) safeRemove(legacy);
   return normalized;
 }
 
 /**
- * 首屏入口: `?token=` 优先 (并写进 sessionStorage + 从地址栏抹掉), 否则读 sessionStorage。
- * 只在浏览器里调用 (main.ts); 没有 window 时返回 null。
+ * 首屏入口: `?token=` 优先 (并写进 localStorage + 从地址栏抹掉), 否则读 localStorage
+ * (兼容迁移旧 sessionStorage)。只在浏览器里调用 (main.ts); 没有 window 时返回 null。
  */
 export function bootstrapTokenFromLocation(): string | null {
   if (typeof window === "undefined") return null;
@@ -65,7 +109,7 @@ export function bootstrapTokenFromLocation(): string | null {
       const qs = params.toString();
       window.history.replaceState(null, "", `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`);
     } catch {
-      // 改不了地址栏也不影响访问, token 已入 sessionStorage
+      // 改不了地址栏也不影响访问, token 已入 localStorage
     }
     return fromQuery;
   }

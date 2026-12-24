@@ -124,6 +124,7 @@ docker exec kura-server cat /data/config.json   # 看 serverToken；日志与 /h
 #    Android App：baseUrl = http://<地址>:48620 + 同一个 token
 ```
 
+- 网页版把访问 token 存在当前浏览器的 `localStorage`（关掉重开仍有效；旧 `sessionStorage` 会自动迁移），`?token=` 会立刻从地址栏抹掉。token 等同密码：共用电脑、换设备或怀疑泄露时清除站点数据，或改 `serverToken` / `KURA_TOKEN` 轮换。
 - `/data` 放 `kura.db`、`resources/`、`translations.db`、`config.json`（0600）、`logs/`，用本地卷，不要放网络盘。
 - `PUID`/`PGID` 决定媒体卷读写权限（只读卷可挂 `:ro`，服务端会报 `organizeAvailable:false`、仍可预览与播放）。
 - `KURA_BROWSE_ROOTS` 限定网页建库/目录浏览的可浏览根（Docker 样例默认 `/media`）。

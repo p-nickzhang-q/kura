@@ -271,6 +271,7 @@ docker exec kura-server cat /data/config.json   # serverToken; logs and /healthz
 #    Android app: baseUrl = http://<host>:48620 + the same token
 ```
 
+- The web UI stores the access token in the browser's `localStorage` (it survives closing and reopening the browser; a legacy `sessionStorage` token is migrated automatically), and immediately removes `?token=` from the address bar. The token is a password: on a shared computer, when switching devices, or if you suspect a leak, clear site data or rotate `serverToken` / `KURA_TOKEN`.
 - `/data` holds `kura.db`, `resources/`, `translations.db`, `config.json` (0600) and `logs/`; use a local volume, not a network share.
 - `PUID`/`PGID` decide media-volume permissions (a read-only volume can be mounted `:ro`; the server then reports `organizeAvailable:false` and still allows preview and playback).
 - `KURA_BROWSE_ROOTS` bounds the directories the web UI may browse when adding libraries (the Docker sample defaults to `/media`).

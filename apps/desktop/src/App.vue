@@ -721,7 +721,7 @@ async function onPathPicked(path: string): Promise<void> {
 function applyToken(token: string): void {
   const saved = setStoredToken(token);
   if (!saved) return;
-  // token 已落到 sessionStorage; 重新加载让 API 客户端用新 token 建起来
+  // token 已落到 localStorage; 重新加载让 API 客户端用新 token 建起来
   window.location.reload();
 }
 

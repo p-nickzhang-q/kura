@@ -42,12 +42,13 @@ docker run -d --name kura-server \
 ### 1.1 首次打开
 
 1. 浏览器打开 `http://<NAS 地址>:48620/?token=<访问 token>`。
-   - 页面读到 `?token=` 后会存进本标签页的 `sessionStorage`，并用 `history.replaceState` 把它
-     **从地址栏抹掉**；刷新仍可用（token 不落 console、不进日志）。
+   - 页面读到 `?token=` 后会存进当前浏览器的 `localStorage`（键 `kura.token`），并用 `history.replaceState` 把它
+     **从地址栏抹掉**；关掉浏览器重开仍有效（旧版本 `sessionStorage` 里的 token 会自动迁移；token 不落 console、不进日志）。
    - token 来源优先级：`KURA_TOKEN` 环境变量（可在 compose 里取消注释）> `/data/config.json` 里
      自动生成的 `serverToken`。首次启动没有两者时会生成随机 token 并写入 0600 的 `config.json`。
-   - token 等同密码：拿到 token 就有完整管理权限。不要发到聊天/截图里；改 `KURA_TOKEN` 或
-     `config.json` 的 `serverToken` 后重启容器即可轮换（旧链接与旧 Android 配置立刻失效）。
+   - token 等同密码：拿到 token 就有完整管理权限，且持久化在该浏览器的 profile 里。不要发到聊天/截图里；
+     共用电脑、换设备或怀疑泄露时，清除该站点的浏览器数据，或改 `KURA_TOKEN` / `config.json` 的
+     `serverToken` 后重启容器即可轮换（旧链接与旧 Android 配置立刻失效）。
 2. 网页版就是完整管理面：库管理、扫描、刮削、翻译、影视域绑定、待办、整理（预览 → 确认 apply）、
    设置、目录浏览、播放与进度。
 3. 手机播放页 / PWA：`http://<NAS 地址>:48620/lan?token=<访问 token>`（manifest 的 `start_url`

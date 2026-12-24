@@ -34,7 +34,9 @@ function submit(): void {
           <input v-model="draft" type="password" placeholder="访问 token" aria-label="访问 token" autocomplete="off" />
           <button type="submit" class="primary" :disabled="!draft.trim()">进入</button>
         </form>
-        <p class="muted hint">token 只存在本标签页的 sessionStorage 里；刷新不用重填。</p>
+        <p class="muted hint">
+          token 保存在本浏览器里；关掉重开仍有效，清除站点数据或更换 token 后需重填。
+        </p>
       </template>
     </div>
   </div>
