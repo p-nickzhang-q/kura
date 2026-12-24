@@ -5,7 +5,8 @@
 > **P2**（完整管理面：库管理、设置、影视域绑定、条目/待办、目录浏览、路径映射表、能力位、
 > CLI 长任务锁）、**P3**（Vue 双传输 `KuraApi`：一份构建产物同时给 Electron 与服务端；
 > 浏览器完整管理面走 `fetch` + SSE；服务端 `/` 托管 Vue 构建产物，内联 LAN 播放页迁到 `/lan`）。
-> 为什么这样做见 [ADR 0017](../ADR/0017-服务端与网页版.md)。
+> 为什么这样做见 [ADR 0017](../ADR/0017-服务端与网页版.md)；面向普通 NAS 用户的部署/升级步骤见
+> [`deploy-nas.md`](deploy-nas.md)。
 
 ## 它是什么
 
@@ -433,31 +434,61 @@ service 函数在 `packages/core/src/api/`，桌面 IPC handler 与服务端 HTT
 `organize:progress` / `suggest:progress` / `bind:progress` 走服务端 SSE `/api/events`；
 `window:state` 是桌面窗口状态，桌面专属、不进 SSE。
 
-## Docker
+## Docker（P4：NAS 打磨）
+
+> 面向普通用户的逐步部署文档在 [`deploy-nas.md`](deploy-nas.md)（群晖 Container Manager / FnOS /
+> 路径映射 / 只读卷 / 反代 / 备份升级）。这里只记镜像本身的约定。
 
 ```bash
-# 在仓库根构建 (需要 Docker daemon)
-docker build -f packages/server/Dockerfile -t kura-server:local .
-# 冒烟
-docker run --rm -p 48620:8080 -v kura-data:/data kura-server:local
+# 在仓库根构建 (需要 Docker daemon); 版本号注入镜像元数据
+docker build -f packages/server/Dockerfile \
+  --build-arg KURA_VERSION=$(node -p "require('./package.json').version") \
+  -t kura-server:local .
+# 冒烟 (PUID/PGID 对齐媒体目录属主; 只读卷加 :ro)
+docker run --rm -p 48620:8080 -e PUID=1001 -e PGID=1001 \
+  -v kura-data:/data -v /volume1/video:/media kura-server:local
 curl http://127.0.0.1:48620/healthz
-# 取第一次启动生成的 token (用户自己看)
-docker run --rm -v kura-data:/data kura-server:local cat /data/config.json
+# 取第一次启动生成的 token (用户自己看; 日志不打印 token)
+docker exec kura-server cat /data/config.json
 ```
 
 - 基础镜像 `node:22-bookworm-slim`；构建阶段用 bun 打包服务端单文件 `dist/index.js` 并用 Vite 构建桌面渲染层
   （`apps/desktop/dist`），运行期只需要 Node + ffmpeg/ffprobe + `/app/web` 静态产物 (`KURA_WEB_DIR=/app/web`)。
   用的是**同一份 UI 构建产物**（同一份 `dist/index.html` 与 hash 后的 `/assets/*`），不是第二套页面。
 - 镜像内含 ffmpeg/ffprobe（apt `ffmpeg`）；缺 ffmpeg 时 `/api/capabilities` 报 `transcode:false`，直连不受影响。
-- 以非 root 用户 `node`（uid 1000）运行；`/data` 已 chown。媒体卷推荐按宿主 uid 对齐（compose 里 `user:` 或宿主 `chown`）。
-- 媒体卷可以只读挂载 `:ro`：只读时 `/api/capabilities` 报 `organizeAvailable:false` + 原因；扫描/刮削/播放照常，
-  配合库的「只索引 (`organizeEnabled:false`)」是合法组合。
+- **入口脚本 `/usr/local/bin/kura-entrypoint`（`packages/server/entrypoint.sh`）**：
+  - 以 root 启动时先 `chown -R $PUID:$PGID /data`（只处理数据目录，**绝不 chown 媒体卷**），
+    再用 `setpriv` 以 `PUID:PGID` 降权并 `exec node`（信号直接到进程，PID 1 不留 shell）；
+  - 默认 `PUID=1000` / `PGID=1000`；`PUID`/`PGID` 必须是正整数（拒绝 0/非数字）；
+  - 已用 `user:` / `--user` 非 root 启动时跳过 chown 直接 exec；
+  - `config.json` 仍由应用写成 **0600**（chown 不改模式）。
+- **只读卷**：挂 `:ro` 时启动后 `/api/capabilities` 探测出 `organizeAvailable:false` + 原因
+  （只读 / 未挂载 / 全部只索引库）；整理预览仍可用、确认应用被禁用；扫描/刮削/播放照常。
+  「只索引（`organizeEnabled:false`）」+ 只读卷是合法组合。
+- **首建库默认可用**：compose 样例默认 `KURA_BROWSE_ROOTS=/media`，与新示例卷 `- ...:/media` 一致，
+  全新安装首次在路径弹窗里就能选 `/media` 下目录（不再出现「没有可浏览根目录」死胡同）。
+  `KURA_BROWSE_ROOTS` 可填逻辑路径，列表与建库按 `pathMappings` 换算。
+- **镜像元数据与 schema 绑定**：
+  - `LABEL org.opencontainers.image.version="${KURA_VERSION}"`（构建参数注入，默认与
+    `packages/server/src/version.ts` 同步；`scripts/bump-version.mjs` 会一起改）；
+  - `LABEL kura.schema-version="${KURA_SCHEMA_VERSION}"`（当前 `21`，与 `packages/core/src/db/schema.ts`
+    的 `SCHEMA_VERSION` 绑定，有测试校验）；
+  - `HEALTHCHECK` 调 `http://127.0.0.1:$KURA_PORT/healthz`（只回 `{ok, version, schemaVersion}`，
+    不鉴权、不含库信息/密钥/token）。
+- **升级前备份 `/data`、桌面/CLI 一起升级**：服务端启动会自动 `migrate()` 把 `kura.db` 升到新 schema；
+  旧版桌面/CLI 打开被升级过的库会被 `migrate()` 拒绝（`schema vN > 支持的 vM`）。升级顺序：
+  停容器 → 备份 `/data` → 换镜像 → 看 `/healthz` 的 `version`/`schemaVersion` → 桌面/CLI 同步升级。
+  SQLite 的 `/data` 必须放本地卷，不要放 SMB/NFS 网络盘直接跑。
+- **备份范围**：`/data`（`kura.db` + `resources/` + `translations.db` + `config.json` + `logs/`）；
+  `resources/` 与 `translations.db` 是派生缓存，删了可重建。
 - 使用 `pathMappings` 时在 `/data/config.json` 里配置 `{from,to}`（不要在容器里 `library relocate` 改库）；
-  `KURA_BROWSE_ROOTS` 可填逻辑路径，列表与建库都按映射换算。
-- compose 样例见 [`packages/server/docker-compose.yml`](../../packages/server/docker-compose.yml)：`/data` 卷 + 同路径媒体卷挂载；
-  宿主端口示例 `48620:8080`。启动后：网页版 `http://<NAS>:48620/?token=<访问 token>`；
-  旧 LAN 播放页 / 手机 PWA `http://<NAS>:48620/lan?token=<访问 token>`；`/healthz` 不鉴权。
-- 数据目录 `/data` 里是 `kura.db`、`resources/`、`translations.db`、`config.json`(0600)、`logs/`。
+- compose 样例见 [`packages/server/docker-compose.yml`](../../packages/server/docker-compose.yml)：
+  `PUID/PGID`、`KURA_BROWSE_ROOTS=/media`、`48620:8080`、`/data` 卷、同路径挂载/路径映射/只读卷示例、`restart`。
+  启动后：网页版 `http://<NAS>:48620/?token=<访问 token>`；旧 LAN 播放页 / 手机 PWA
+  `http://<NAS>:48620/lan?token=<访问 token>`；`/healthz` 不鉴权。
+- 反代（Nginx / Traefik / Caddy）只做 HTTPS 终止与转发：SSE 必须 `proxy_buffering off`
+  （响应已带 `X-Accel-Buffering: no`），access log 必须丢掉 query（token 在 URL 里）。
+  公网不做；远程请 VPN（WireGuard / Tailscale）。
 
 ## 安全边界（须知）
 
@@ -467,6 +498,12 @@ docker run --rm -v kura-data:/data kura-server:local cat /data/config.json
 - token 在 URL 里：浏览器历史/书签/反代日志/屏幕分享都可能泄露；脚本优先用 `Authorization: Bearer`，
   反代不记 query，响应已带 `Referrer-Policy: no-referrer`。
 - `dataDir/config.json` 仍是 0600；`config:get` / `config:set` 与任何日志只给脱敏值；密钥不写日志/错误体/SSE。
+- **响应安全头（P4）**：所有响应（HTML / API / 图片 / 视频 / SSE / 错误 / 静态资产 / `/healthz`）统一带
+  `Referrer-Policy: no-referrer` 与 `X-Content-Type-Options: nosniff`（server 层统一 setHeader，处理器再各自兜底）。
+- **日志与错误脱敏**：服务端不打印访问日志（URL query 里有 token）；启动日志只说 token 来源，不打印明文 token 或
+  带 token 的 URL；异常日志走 `redactSecrets`（替换 token / `?token=` / `Bearer`）；HTTP 错误 JSON
+  再经脱敏，非 `AppError` 意外错误一律只回通用 500 `{error:"internal error",code:"INTERNAL"}`，
+  不把堆栈/绝对内部路径/凭据带出去。
 - 网页版 `/` 与 `/assets/*` 公开（应用外壳，不含库数据）；数据/图片/视频/SSE 与 `/lan` 一律要求 token，
   无/错 token 404。浏览器 token 存 sessionStorage 并从地址栏抹掉 query；仍建议脚本用 `Authorization: Bearer`。
 
@@ -474,7 +511,7 @@ docker run --rm -v kura-data:/data kura-server:local cat /data/config.json
 
 ```bash
 bun test packages/core/tests/api.test.ts packages/core/tests/tasks-api.test.ts packages/core/tests/path-map.test.ts
-bun test packages/server/tests packages/cli/tests
+bun test packages/server/tests packages/cli/tests   # 含 P4 security.test.ts / docker-metadata.test.ts
 bun test tests/kura-api-guard.test.ts tests/kura-api-ipc.test.ts tests/kura-api-http.test.ts tests/kura-api-http-e2e.test.ts tests/kura-api-routes.test.ts
 bun test                                    # 全量离线 (含迁移 v21 / 锁 / SSE / 路径映射 / 管理面 / KuraApi 双传输与静态托管)
 pnpm typecheck                              # 含 packages/server/src
