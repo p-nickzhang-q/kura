@@ -3,7 +3,8 @@
 <h1 align="center">Kura</h1>
 
 <p align="center">本地影片库管理器。<b>影视</b>（电影 / 剧集 / 动画 / 综艺）与<b>番号制</b>两种库。<br>
-Electron 桌面应用 + 面向 agent 的 CLI，共享一份 TypeScript core 和一个 SQLite 文件。</p>
+Windows 桌面应用 + 面向 agent 的 CLI + 可选自托管服务端/网页版（Docker，ADR 0028）+ 原生 Android 客户端，<br>
+共享一份 TypeScript core 和同一个 SQLite 库。</p>
 
 <p align="center">
   <a href="https://github.com/p-nickzhang-q/kura/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/p-nickzhang-q/kura?color=blue"></a>
@@ -14,12 +15,13 @@ Electron 桌面应用 + 面向 agent 的 CLI，共享一份 TypeScript core 和�
 
 ---
 
-- **没有服务端、没有常驻进程**：打开软件才运行，关了就退出。
+- **默认没有常驻进程**：桌面与 CLI 打开才运行，关了就退出；**另提供可选的自托管服务端 + 网页版**（Docker，仅局域网，[ADR 0028](docs/ADR/0028-服务端与网页版.md)）作为常驻宿主。
+- **服务端是单用户、仅局域网的**：访问 token 门槛（等同密码），不做公网直接暴露（远程用 VPN 或反代 + HTTPS），不做多用户/账号体系、不做媒体服务器。
 - **CLI 是单文件二进制**，冷启动 ~40ms，零依赖。
-- GUI 与 CLI 不通过端口通信，只共享同一个库文件。
+- **三个宿主（桌面 / CLI / 服务端）共享同一个库文件**：桌面与 CLI 不通过端口通信，只读写同一个库。
 - **三个动作互不触发**：`scan`（只读磁盘）→ `scrape`（只读网络）→ `organize`（默认 dry-run）。
 
-领域词汇见 [CONTEXT.md](CONTEXT.md)，产品边界见 [ADR 0002](docs/ADR/0002-产品边界.md)，技术选型见 [ADR 0001](docs/ADR/0001-栈选择.md)。
+领域词汇见 [CONTEXT.md](CONTEXT.md)，产品边界见 [ADR 0002](docs/ADR/0002-产品边界.md) 与 [ADR 0028](docs/ADR/0028-服务端与网页版.md)（服务端/网页版已接受；仍不做多用户、公网直接暴露、媒体服务器、自动下载内容），技术选型见 [ADR 0001](docs/ADR/0001-栈选择.md)。
 
 > **适用范围**：Kura 是**元数据与文件整理工具**，不提供、不托管、不下载任何内容。
 > 它只读你本地已有的文件，并为它们抓取公开可查的信息（标题、发行日期、演员等）。
@@ -77,6 +79,9 @@ Electron 桌面应用 + 面向 agent 的 CLI，共享一份 TypeScript core 和�
 | `Kura-x.y.z-setup-cli.exe` | ~125MB | 同上，**另带命令行工具**，装完就能敲 `kura` |
 | `Kura-x.y.z-portable.exe` | ~90MB | 免安装，双击即用 |
 | `kura-x.y.z-win-x64.exe` | ~110MB | 单文件 CLI，不装 GUI 也能用 |
+| `Kura-x.y.z-android.apk` | ~51MB | 原生 Android 客户端（libVLC 直连优先、兼容转码回退；可覆盖安装），另见 [apps/android/README.md](apps/android/README.md) |
+
+> Docker 服务端镜像不在 Release 资产里，见下面的[服务端 / 网页版](#服务端--网页版docker可选)章节。
 
 **想让终端里直接敲 `kura`，就选 `-setup-cli`。** 它会装到
 `%LOCALAPPDATA%\Programs\Kura\cli\` 并加进用户 PATH（卸载时还原）。
@@ -90,6 +95,41 @@ Electron 桌面应用 + 面向 agent 的 CLI，共享一份 TypeScript core 和�
 
 > 均**未签名**，Windows 会提示「未知发布者」，点「更多信息 → 仍要运行」。
 > 卸载**不会删除** `%APPDATA%\kura`（媒体库索引与配置）。
+
+## 服务端 / 网页版（Docker，可选）
+
+除桌面与 CLI 外，Kura 还有一个**可选的自托管服务端**（[ADR 0028](docs/ADR/0028-服务端与网页版.md)）：常驻在 NAS 或任意装了 Docker 的 Linux 上，电脑不开着也能扫描、刮削、整理、播放。
+
+- **完整管理面**：建库、扫描、刮削、NFO 同步、翻译、整理（预览 → 显式 `confirm:true` 才 apply）、设置、库管理、影视域绑定、待办、任务与 SSE 进度、播放与进度写回。
+- **一份界面**：网页版与桌面端是同一份 Vue 构建产物（`KuraApi` 的 `ipc` / `http` 双传输）；`/lan?token=...` 是手机播放页。
+- **Android 零改动**：App 只需填 baseUrl + token；CLI 也能连同一个库（跨进程长任务租约锁，冲突返回可重试的退出码 `3` / HTTP 409）。
+- **迁移旧库**：`pathMappings` 把旧 Windows/桌面的逻辑路径映射到 Linux/NAS 挂载路径（库里永远存逻辑路径，不改数据库）；同路径挂载则零配置。
+- **镜像**：`registry.cn-hangzhou.aliyuncs.com/nickzhang/kura-server:0.6.83`（`latest` 同标签），AMD64，内置 `ffmpeg`/`ffprobe`；也可在仓库根自建：`docker build -f packages/server/Dockerfile -t kura-server:0.6.83 .`。
+
+**三步跑起来**：
+
+```bash
+# 1) 拉镜像并映射端口与卷（或直接用仓库里的 packages/server/docker-compose.yml）
+docker run -d --name kura-server -p 48620:8080 \
+  -e PUID=1000 -e PGID=1000 -e KURA_BROWSE_ROOTS=/media \
+  -v kura-data:/data -v /volume1/video:/media \
+  --restart unless-stopped \
+  registry.cn-hangzhou.aliyuncs.com/nickzhang/kura-server:0.6.83
+
+# 2) 取访问 token：首次启动未设 KURA_TOKEN 时自动生成并写入 /data/config.json（0600）
+docker exec kura-server cat /data/config.json   # 看 serverToken；日志与 /healthz 不打印 token
+
+# 3) 打开网页版：http://<地址>:48620/?token=<token>
+#    手机播放页：http://<地址>:48620/lan?token=<token>
+#    Android App：baseUrl = http://<地址>:48620 + 同一个 token
+```
+
+- `/data` 放 `kura.db`、`resources/`、`translations.db`、`config.json`（0600）、`logs/`，用本地卷，不要放网络盘。
+- `PUID`/`PGID` 决定媒体卷读写权限（只读卷可挂 `:ro`，服务端会报 `organizeAvailable:false`、仍可预览与播放）。
+- `KURA_BROWSE_ROOTS` 限定网页建库/目录浏览的可浏览根（Docker 样例默认 `/media`）。
+- 群晖 / FnOS、路径映射、只读卷、反代与 TLS、备份与升级细节见 [docs/dev/deploy-nas.md](docs/dev/deploy-nas.md)；路由、环境变量与鉴权细节见 [docs/dev/server.md](docs/dev/server.md)。
+
+> **安全边界**：单用户、仅局域网；访问 token 等同密码，拿到就能管整个库。**不做公网直接暴露**，远程请走 VPN 或你自己的反代 + HTTPS；不做多用户/账号体系，也不做媒体服务器。升级镜像会自动迁移数据库 schema，**先备份 `/data`**，并把共用同一份 `kura.db` 的桌面版/CLI 一起升级。
 
 ## CLI 命令
 
@@ -274,6 +314,8 @@ WSL 里指向宿主机 Clash 要用网关地址，`auto` 会自动探测。
 
 ## 界面
 
+桌面端与网页版（Docker 服务端）共用同一份 Vue 界面：渲染层只认 `KuraApi`，Electron 里走 IPC、浏览器里走 HTTP + SSE；桌面专属的「定位文件 / 打开文件夹 / 窗口控制 / 内嵌 LAN 开关」在网页里按能力位隐藏。
+
 三个页签：**待办 / 条目 / 任务**。侧栏只有库列表和一个按状态推导的主按钮：
 
 - 有待刮削 → `刮削 «库名» (N)`，否则有待翻译 → `翻译`，否则 → `扫描`
@@ -295,12 +337,16 @@ WSL 里指向宿主机 Clash 要用网关地址，`auto` 会自动探测。
 
 ## 手机播放（局域网）
 
-设置页可选开启，默认关闭；只在桌面主进程内嵌一个只读 HTTP 播放服务（局域网 + 随机 token 鉴权）。
-端口**只使用固定的 48620–48639**（尽量从 48620 起，手机保存的地址不会因重启换端口）：
-不分配系统随机/临时端口，也不把端口写进配置。启动时遇到端口占用会做有界只读诊断；
-**只有确认占用者是旧 Kura 进程**（排除当前/父祖先进程与系统 PID，且非调试/仅诊断模式）才会先优雅、
-必要时再强制结束旧 Kura，然后从 48620 重试并验证监听。非 Kura 程序、未知进程与 Windows 保留端口
-不会被结束，只给 PID/进程名或 `netsh` 保留端口提示。关闭开关、退出或关窗会释放监听，启停串行不遗留连接。
+手机播放页是 `/lan?token=<token>`，桌面端内嵌与 Docker 服务端都有；Android 客户端则填 baseUrl + token（见 [apps/android/README.md](apps/android/README.md)）。
+
+- **桌面端内嵌**：设置页可选开启，**默认关闭**；只在桌面主进程内嵌一个只读 HTTP 播放服务（局域网 + 随机 token 鉴权），关闭开关、退出或关窗即停止监听。
+  端口**只使用固定的 48620–48639**（尽量从 48620 起，手机保存的地址不会因重启换端口）：
+  不分配系统随机/临时端口，也不把端口写进配置。启动时遇到端口占用会做有界只读诊断；
+  **只有确认占用者是旧 Kura 进程**（排除当前/父祖先进程与系统 PID，且非调试/仅诊断模式）才会先优雅、
+  必要时再强制结束旧 Kura，然后从 48620 重试并验证监听。非 Kura 程序、未知进程与 Windows 保留端口
+  不会被结束，只给 PID/进程名或 `netsh` 保留端口提示。启停串行不遗留连接。
+- **Docker 服务端**：常驻 HTTP 服务，无需开关；容器内监听 `8080`，推荐宿主端口同为 `48620`，手机/浏览器打开 `http://<地址>:48620/lan?token=<token>`（完整管理面是 `/`，见[服务端 / 网页版](#服务端--网页版docker可选)）。
+
 细节见 [ADR 0012](docs/ADR/0012-手机局域网播放.md) 与 [ADR 0022](docs/ADR/0022-局域网播放端口固定范围与旧进程清理.md)。
 
 ## 任务与日志
@@ -352,6 +398,12 @@ bun run build:cli:win            # -> dist/kura.exe
 pnpm --filter @kura/desktop package:win         # Windows portable
 pnpm --filter @kura/desktop package:installer   # NSIS 安装包（Linux 上需 wine）
 pnpm --filter @kura/desktop package:installer:cli  # 同上 + 命令行工具（+27MB）
+
+# 服务端（Node 22+）+ Docker 镜像 / compose
+pnpm --filter @kura/server build                # -> packages/server/dist/index.js
+KURA_DATA_DIR=/tmp/kura-data KURA_PORT=8080 node packages/server/dist/index.js
+docker build -f packages/server/Dockerfile -t kura-server:0.6.83 .
+docker compose -f packages/server/docker-compose.yml up -d --build
 ```
 
 打包细节（含无 sudo 时的 Windows 侧构建、离线缓存）见 [docs/dev/packaging.md](docs/dev/packaging.md)；
@@ -365,9 +417,12 @@ packages/core      业务逻辑 + SQLite（唯一有状态的一层）
   sources/         来源接口、路由、dmm / javbus / javdb / tmdb / fixture
   llm/             翻译客户端与缓存
   tasks/           scan / scrape / organize / nfo / translate / resources / todo
+  api/             传输无关的 service 层（桌面 IPC 与 HTTP 共用）
   db/              schema 迁移、行映射、演员索引、卷指纹
 packages/cli       面向 agent 的 CLI（契约见 docs/dev/cli-contract.md）
-apps/desktop       Electron 主进程 + Vue3 界面
+packages/server    可选服务端：Node + node:sqlite、HTTP + SSE、静态托管、Dockerfile/compose
+apps/desktop       Electron 主进程 + Vue3 界面（KuraApi ipc/http 双传输）
+apps/android       原生 Android 客户端（Kotlin + Compose + libVLC）
 docs/dev           给 agent 的架构与契约
 ```
 
@@ -375,10 +430,17 @@ docs/dev           给 agent 的架构与契约
 
 | 变量 | 作用 |
 |---|---|
-| `KURA_DATA_DIR` | 覆盖数据目录（默认 `%APPDATA%\kura`） |
-| `KURA_PROXY` | 覆盖代理配置 |
+| `KURA_DATA_DIR` | 覆盖数据目录（默认 `%APPDATA%\kura`；服务端/Docker 里是 `/data`） |
+| `KURA_PROXY` | 覆盖代理配置（服务端同样生效；容器里留空即直连） |
+| `KURA_TOKEN` | 服务端访问 token（优先于 `/data/config.json` 的 `serverToken`；日志不打印） |
+| `KURA_PORT` | 服务端监听端口（默认 `8080`；Docker 推荐映射宿主 `48620:8080`） |
+| `KURA_BROWSE_ROOTS` | 服务端网页建库/目录浏览的允许根（默认已配置库根；Docker 样例 `/media`） |
+| `KURA_FFMPEG` | 指定 ffmpeg 绝对路径（服务端未装时转码能力关闭，直连播放不受影响） |
+| `KURA_WEB_DIR` | 服务端托管的 Vue 构建产物目录（镜像内 `/app/web`） |
 | `KURA_DEBUG` | 打印异常栈到 stderr |
-| `KURA_LAN_NO_KILL` | 设为 `1` 时手机播放只诊断端口占用，不自动结束旧 Kura 进程（调试/排查用） |
+| `KURA_LAN_NO_KILL` | 设为 `1` 时桌面内嵌手机播放只诊断端口占用，不自动结束旧 Kura 进程（调试/排查用） |
+
+服务端完整变量（含 `KURA_HOST`）见 [docs/dev/server.md](docs/dev/server.md)。
 
 ## 许可证
 
