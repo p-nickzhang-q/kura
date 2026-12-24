@@ -26,7 +26,7 @@ export {
   resolveRegisteredVideoPath,
   startLanServer,
 } from "./lan";
-export type { LanImageKind, LanRoute, LanServerInfo, RangeParseResult } from "./lan";
+export type { LanRoute, LanServerInfo, RangeParseResult } from "./lan";
 export {
   MAX_PLAYBACK_BODY_BYTES,
   PLAYBACK_FINISHED_RATIO,
@@ -243,3 +243,73 @@ export { hasOrganizeWork, organize } from "./tasks/organize";
 export { cleanupEmptyDirs, episodeBaseName, folderName, hasCleanupWork, hasOrganizeVideoWork, organizeVideo } from "./tasks/organize-video";
 export type { CleanupReport, VideoOrganizeReport } from "./tasks/organize-video";
 export type { OrganizeOptions, OrganizeReport } from "./tasks/organize";
+
+// ---- 传输无关 service 层 (ADR 0017) ----
+export {
+  LAN_FACETS_DEFAULT_LIMIT,
+  LAN_FACETS_MAX_LIMIT,
+  LAN_FILTER_MULTI_LIMIT,
+  LAN_FILTER_VALUE_MAX,
+  LAN_UNTYPED_FILTER,
+  LAN_UNTYPED_LABEL,
+  getItemApi,
+  listItemsApi,
+  listItemsApiFromQuery,
+  listLanItems,
+  parseLanFilters,
+} from "./api/items";
+export { facetsApi, facetsApiFromQuery, listLanFacets } from "./api/facets";
+export type { FacetsApiInput } from "./api/facets";
+export type { ListItemsApiInput } from "./api/items";
+export { capabilitiesApi } from "./api/capabilities";
+export type { CapabilitiesInput, ServerCapabilities } from "./api/capabilities";
+export { parseLanPlaybackPayload, recordPlaybackApi } from "./api/playback";
+export type { LanPlaybackPayload, PlaybackApiResult } from "./api/playback";
+export {
+  MAX_CONCURRENT_TRANSCODES,
+  TRANSCODE_MAX_BUFFER_SEC,
+  LAN_TRANSCODE_HEADERS,
+  buildCopyArgs,
+  buildTranscodeArgs,
+  clampTranscodeStart,
+  parseLanStreamMode,
+} from "./api/transcode";
+export {
+  HLS_PLAYLIST_PREFETCH_SEGMENTS,
+  HLS_PREFETCH_AHEAD,
+  HLS_PREFETCH_CONCURRENCY,
+  HLS_SEGMENT_CACHE_MAX_BYTES,
+  HLS_SEGMENT_CACHE_MAX_ENTRIES,
+  HLS_SEGMENT_SEC,
+  HLS_TS_BASE_OFFSET_SEC,
+  LAN_HLS_PLAYLIST_HEADERS,
+  LAN_HLS_SEGMENT_HEADERS,
+  MAX_CONCURRENT_HLS_SEGMENTS,
+  buildHlsPlaylist,
+  buildHlsSegmentArgs,
+  hlsSegmentCount,
+  hlsSegmentTsOffset,
+  parseHlsSegmentIndex,
+} from "./api/hls";
+export {
+  LAN_FILE_CACHE_CONTROL,
+  buildLanEtag,
+  ifRangeMatches,
+  isNotModified,
+  lanResourceValidators,
+  matchesIfNoneMatch,
+  parseHttpDateSeconds,
+  planLanFileResponse,
+} from "./api/file-response";
+export {
+  classifyDirectPlay,
+  detectTranscodeTools,
+  probeMedia,
+  resetMediaTranscodeCache,
+  transcodeCapabilities,
+} from "./api/media";
+export type { LanImageKind, LanTranscodeCapabilities, MediaProbeInfo } from "./api/media";
+export { RESOURCE_NAME_PATTERN, resolveResourceFile } from "./api/resource";
+export { handleKuraRequest } from "./lan";
+export type { ApiHost, JsonValue, KuraRequestOptions } from "./api/types";
+export type { MediaDescriptor } from "./api/resource";

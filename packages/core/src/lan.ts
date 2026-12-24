@@ -1,9 +1,8 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
-import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { networkInterfaces } from "node:os";
 import { pipeline } from "node:stream/promises";
 import { AppError, EXIT } from "./exit";
@@ -15,24 +14,159 @@ import {
   lanManifestHref,
 } from "./lan-pwa";
 import type { Runtime } from "./runtime";
-import { listLibraries } from "./db/rows";
-import { CONTENT_TYPES, CONTENT_TYPE_LABEL, DOMAIN_LABEL } from "./domain/types";
-import { countItems, getItem, itemFacets, listItems, type ListItemOptions } from "./tasks/scrape";
+import { MAX_PLAYBACK_BODY_BYTES } from "./playback";
 import {
-  MAX_PLAYBACK_BODY_BYTES,
-  getPlaybackMap,
-  recordPlayback,
-  summarizeItemPlayback,
-  summarizeItemsPlayback,
-  type PlaybackFileEntry,
-} from "./playback";
-import {
-  cachedPanorama,
-  cachedPoster,
-  cachedWideThumb,
-  findSidecarImagesAsync,
-  resourceDir,
-} from "./tasks/resources";
+  HLS_PLAYLIST_PREFETCH_SEGMENTS,
+  HLS_PREFETCH_AHEAD,
+  HLS_PREFETCH_CONCURRENCY,
+  HLS_SEGMENT_CACHE_MAX_BYTES,
+  HLS_SEGMENT_CACHE_MAX_ENTRIES,
+  HLS_SEGMENT_SEC,
+  HLS_TS_BASE_OFFSET_SEC,
+  LAN_FACETS_DEFAULT_LIMIT,
+  LAN_FACETS_MAX_LIMIT,
+  LAN_FILE_CACHE_CONTROL,
+  LAN_FILTER_MULTI_LIMIT,
+  LAN_FILTER_VALUE_MAX,
+  LAN_HLS_PLAYLIST_HEADERS,
+  LAN_HLS_SEGMENT_HEADERS,
+  LAN_TRANSCODE_HEADERS,
+  LAN_UNTYPED_FILTER,
+  LAN_UNTYPED_LABEL,
+  MAX_CONCURRENT_HLS_SEGMENTS,
+  MAX_CONCURRENT_TRANSCODES,
+  TRANSCODE_MAX_BUFFER_SEC,
+  buildCopyArgs,
+  buildCopyCodecs,
+  buildHlsPlaylist,
+  buildHlsSegmentArgs,
+  buildLanEtag,
+  buildTranscodeArgs,
+  clampTranscodeStart,
+  classifyDirectPlay,
+  contentTypeForPath,
+  detectTranscodeTools,
+  formatStreamOffset,
+  getKeyframeIndex,
+  hlsSegmentCount,
+  hlsSegmentTsOffset,
+  ifRangeMatches,
+  isNotModified,
+  isPathWithinRoot,
+  lanResourceValidators,
+  matchesIfNoneMatch,
+  parseFfprobeJson,
+  parseFileId,
+  parseHlsSegmentIndex,
+  parseHttpDateSeconds,
+  parseKeyframePtsCsv,
+  parseLanFilters,
+  parseLanPlaybackPayload,
+  parseLanStreamMode,
+  parseRangeHeader,
+  pickKeyframe,
+  planLanFileResponse,
+  probeMedia,
+  resetMediaTranscodeCache,
+  resolveItemImagePath,
+  resolveRegisteredVideoPath,
+  siblingProbeBinary,
+  transcodeCapabilities,
+  listLanItems,
+  listLanFacets,
+  getItemApi,
+  listItemsApiFromQuery,
+  facetsApiFromQuery,
+  capabilitiesApi,
+  recordPlaybackApi,
+  resolveResourceFile,
+  type CopyStreamArgsInput,
+  type HlsSegmentArgsInput,
+  type KuraRequestOptions,
+  type LanConditionalHeaders,
+  type LanFilePlan,
+  type LanImageKind,
+  type LanItemFilters,
+  type LanPlaybackPayload,
+  type LanResourceValidators,
+  type LanStreamMode,
+  type LanTranscodeCapabilities,
+  type MediaProbeInfo,
+  type RangeParseResult,
+  type TranscodeArgsInput,
+} from "./api/index";
+
+// 既有调用方 (桌面主进程 / 测试 / 文档) 继续从 lan.ts 拿到与之前同一组符号。
+export {
+  HLS_PLAYLIST_PREFETCH_SEGMENTS,
+  HLS_PREFETCH_AHEAD,
+  HLS_PREFETCH_CONCURRENCY,
+  HLS_SEGMENT_CACHE_MAX_BYTES,
+  HLS_SEGMENT_CACHE_MAX_ENTRIES,
+  HLS_SEGMENT_SEC,
+  HLS_TS_BASE_OFFSET_SEC,
+  LAN_FACETS_DEFAULT_LIMIT,
+  LAN_FACETS_MAX_LIMIT,
+  LAN_FILE_CACHE_CONTROL,
+  LAN_FILTER_MULTI_LIMIT,
+  LAN_FILTER_VALUE_MAX,
+  LAN_HLS_PLAYLIST_HEADERS,
+  LAN_HLS_SEGMENT_HEADERS,
+  LAN_TRANSCODE_HEADERS,
+  LAN_UNTYPED_FILTER,
+  LAN_UNTYPED_LABEL,
+  MAX_CONCURRENT_HLS_SEGMENTS,
+  MAX_CONCURRENT_TRANSCODES,
+  TRANSCODE_MAX_BUFFER_SEC,
+  buildCopyArgs,
+  buildCopyCodecs,
+  buildHlsPlaylist,
+  buildHlsSegmentArgs,
+  buildLanEtag,
+  buildTranscodeArgs,
+  clampTranscodeStart,
+  classifyDirectPlay,
+  contentTypeForPath,
+  formatStreamOffset,
+  hlsSegmentCount,
+  hlsSegmentTsOffset,
+  ifRangeMatches,
+  isNotModified,
+  isPathWithinRoot,
+  lanResourceValidators,
+  listLanFacets,
+  listLanItems,
+  matchesIfNoneMatch,
+  parseFfprobeJson,
+  parseFileId,
+  parseHlsSegmentIndex,
+  parseHttpDateSeconds,
+  parseKeyframePtsCsv,
+  parseLanFilters,
+  parseLanPlaybackPayload,
+  parseLanStreamMode,
+  parseRangeHeader,
+  pickKeyframe,
+  planLanFileResponse,
+  resolveItemImagePath,
+  resolveRegisteredVideoPath,
+  siblingProbeBinary,
+  transcodeCapabilities,
+  type CopyStreamArgsInput,
+  type HlsSegmentArgsInput,
+  type KuraRequestOptions,
+  type LanConditionalHeaders,
+  type LanFilePlan,
+  type LanImageKind,
+  type LanItemFilters,
+  type LanPlaybackPayload,
+  type LanResourceValidators,
+  type LanStreamMode,
+  type LanTranscodeCapabilities,
+  type MediaProbeInfo,
+  type RangeParseResult,
+  type TranscodeArgsInput,
+};
 
 /**
  * 手机局域网播放 (ADR 0012) 的内嵌只读 HTTP 服务。
@@ -48,11 +182,6 @@ import {
 
 export const DEFAULT_LAN_PORT = 48620;
 export const LAN_PORT_ATTEMPTS = 20;
-
-export type RangeParseResult =
-  | { kind: "full" }
-  | { kind: "range"; start: number; end: number }
-  | { kind: "invalid" };
 
 /** 密码学随机 token (base64url, 32 字符)。 */
 export function generateLanToken(): string {
@@ -78,250 +207,7 @@ export function authorizeLanRequest(requestUrl: URL | string, expectedToken: str
   return isValidLanToken(url.searchParams.get("token"), expectedToken);
 }
 
-/**
- * 解析单区间 `Range: bytes=...`。
- *
- * 只支持单区间: 多区间返回 invalid (416), 不做 multipart; `HEAD` 与无 Range 走 full。
- */
-export function parseRangeHeader(header: string | undefined, size: number): RangeParseResult {
-  if (header === undefined) return { kind: "full" };
-  const trimmed = header.trim();
-  if (trimmed === "") return { kind: "full" };
-  const match = /^bytes=(\d*)-(\d*)$/i.exec(trimmed);
-  if (!match) return { kind: "invalid" };
-  const [, rawStart, rawEnd] = match;
-  if (!rawStart && !rawEnd) return { kind: "invalid" };
-  if (!Number.isSafeInteger(size) || size <= 0) return { kind: "invalid" };
 
-  if (!rawStart) {
-    const suffix = Number(rawEnd);
-    if (!Number.isSafeInteger(suffix) || suffix <= 0) return { kind: "invalid" };
-    const start = Math.max(0, size - suffix);
-    return { kind: "range", start, end: size - 1 };
-  }
-
-  const start = Number(rawStart);
-  if (!Number.isSafeInteger(start) || start < 0 || start >= size) return { kind: "invalid" };
-  if (!rawEnd) return { kind: "range", start, end: size - 1 };
-  const end = Number(rawEnd);
-  if (!Number.isSafeInteger(end) || end < start) return { kind: "invalid" };
-  return { kind: "range", start, end: Math.min(end, size - 1) };
-}
-
-/** 文件响应缓存策略: 私有缓存 1 小时。token 在 query 里, 所以禁止共享代理缓存。 */
-export const LAN_FILE_CACHE_CONTROL = "private, max-age=3600";
-
-export interface LanResourceValidators {
-  size: number;
-  mtimeMs: number;
-  etag: string;
-  lastModified: string;
-}
-
-export interface LanConditionalHeaders {
-  ifNoneMatch?: string;
-  ifModifiedSince?: string;
-  ifRange?: string;
-  range?: string;
-}
-
-function nonNegativeInt(value: number): number {
-  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
-}
-
-/** 强 ETag: `"<size hex>-<mtimeMs hex>"`。只依赖 stat 结果, 每次请求现算。 */
-export function buildLanEtag(size: number, mtimeMs: number): string {
-  return `"${nonNegativeInt(size).toString(16)}-${nonNegativeInt(mtimeMs).toString(16)}"`;
-}
-
-export function lanResourceValidators(size: number, mtimeMs: number): LanResourceValidators {
-  const normalizedSize = nonNegativeInt(size);
-  const normalizedMtime = nonNegativeInt(mtimeMs);
-  return {
-    size: normalizedSize,
-    mtimeMs: normalizedMtime,
-    etag: buildLanEtag(normalizedSize, normalizedMtime),
-    lastModified: new Date(normalizedMtime).toUTCString(),
-  };
-}
-
-/** 按逗号拆 If-None-Match, 尊重引号内的逗号。 */
-function splitEntityTagList(header: string): string[] {
-  const tokens: string[] = [];
-  let index = 0;
-  while (index < header.length) {
-    while (index < header.length && (header[index] === " " || header[index] === "\t" || header[index] === ",")) index++;
-    if (index >= header.length) break;
-    const start = index;
-    let inQuote = false;
-    while (index < header.length) {
-      const ch = header[index];
-      if (ch === '"') inQuote = !inQuote;
-      if (ch === "," && !inQuote) break;
-      index++;
-    }
-    const token = header.slice(start, index).trim();
-    if (token) tokens.push(token);
-    if (header[index] === ",") index++;
-  }
-  return tokens;
-}
-
-function weakTagValue(tag: string): string {
-  const trimmed = tag.trim();
-  if (trimmed.startsWith("W/") || trimmed.startsWith("w/")) return trimmed.slice(2).trim();
-  return trimmed;
-}
-
-/** If-None-Match 用弱比较; 支持 `*` 与逗号列表。 */
-export function matchesIfNoneMatch(header: string | undefined, etag: string): boolean {
-  if (!header || !header.trim()) return false;
-  const current = weakTagValue(etag);
-  for (const token of splitEntityTagList(header)) {
-    if (token === "*") return true;
-    if (weakTagValue(token) === current) return true;
-  }
-  return false;
-}
-
-/** 解析 HTTP-date 到秒; 非法值返回 null (条件头非法时按不匹配处理, 不报错)。 */
-export function parseHttpDateSeconds(value: string | undefined): number | null {
-  if (!value) return null;
-  const parsed = Date.parse(value.trim());
-  if (Number.isNaN(parsed)) return null;
-  return Math.floor(parsed / 1000);
-}
-
-/**
- * GET/HEAD 的条件判断: If-None-Match 优先 (弱比较), 仅在其缺席时看 If-Modified-Since。
- * If-Modified-Since 按秒级比较, 资源 mtime <= 客户端时间则视为未修改。
- */
-export function isNotModified(
-  validators: LanResourceValidators,
-  headers: Pick<LanConditionalHeaders, "ifNoneMatch" | "ifModifiedSince">,
-): boolean {
-  const ifNoneMatch = headers.ifNoneMatch?.trim();
-  if (ifNoneMatch) return matchesIfNoneMatch(ifNoneMatch, validators.etag);
-  const sinceSeconds = parseHttpDateSeconds(headers.ifModifiedSince);
-  if (sinceSeconds === null) return false;
-  return Math.floor(validators.mtimeMs / 1000) <= sinceSeconds;
-}
-
-/** If-Range: entity-tag 用强比较 (弱标签不匹配), 日期与 Last-Modified 秒级相等才算匹配。 */
-export function ifRangeMatches(
-  validators: LanResourceValidators,
-  ifRange: string | undefined,
-): boolean {
-  if (!ifRange) return false;
-  const trimmed = ifRange.trim();
-  if (!trimmed) return false;
-  if (trimmed.startsWith("W/") || trimmed.startsWith("w/")) return false;
-  if (trimmed.startsWith('"')) return trimmed === validators.etag;
-  const dateSeconds = parseHttpDateSeconds(trimmed);
-  if (dateSeconds === null) return false;
-  return Math.floor(validators.mtimeMs / 1000) === dateSeconds;
-}
-
-export interface LanFilePlan {
-  status: 200 | 206 | 304 | 416;
-  headers: Record<string, string>;
-  range?: { start: number; end: number };
-}
-
-/**
- * 文件响应规划 (纯函数): 条件请求 → Range/If-Range → 200/206/304/416。
- * 顺序: 304 优先于 Range; If-Range 不匹配时忽略 Range 返回完整 200。
- * 图片 (allowRanges=false) 不处理 Range/If-Range, 但仍支持 304。
- */
-export function planLanFileResponse(input: {
-  size: number;
-  mtimeMs: number;
-  contentType: string;
-  headers: LanConditionalHeaders;
-  allowRanges: boolean;
-}): LanFilePlan {
-  const validators = lanResourceValidators(input.size, input.mtimeMs);
-  const baseHeaders: Record<string, string> = {
-    "Cache-Control": LAN_FILE_CACHE_CONTROL,
-    "ETag": validators.etag,
-    "Last-Modified": validators.lastModified,
-    "Accept-Ranges": input.allowRanges ? "bytes" : "none",
-  };
-  if (isNotModified(validators, input.headers)) {
-    return { status: 304, headers: baseHeaders };
-  }
-  const fullHeaders = (): Record<string, string> => ({
-    ...baseHeaders,
-    "Content-Type": input.contentType,
-    "Content-Length": String(validators.size),
-  });
-  if (!input.allowRanges) {
-    return { status: 200, headers: fullHeaders() };
-  }
-  const rangeHeader = input.headers.range;
-  if (rangeHeader !== undefined && rangeHeader.trim() !== "") {
-    const ifRange = input.headers.ifRange?.trim();
-    const skipRange = Boolean(ifRange) && !ifRangeMatches(validators, ifRange);
-    if (!skipRange) {
-      const range = parseRangeHeader(rangeHeader, validators.size);
-      if (range.kind === "invalid") {
-        return {
-          status: 416,
-          headers: {
-            ...baseHeaders,
-            "Content-Range": `bytes */${validators.size}`,
-            "Content-Length": "0",
-          },
-        };
-      }
-      if (range.kind === "range") {
-        const length = range.end - range.start + 1;
-        return {
-          status: 206,
-          headers: {
-            ...baseHeaders,
-            "Content-Type": input.contentType,
-            "Content-Length": String(length),
-            "Content-Range": `bytes ${range.start}-${range.end}/${validators.size}`,
-          },
-          range: { start: range.start, end: range.end },
-        };
-      }
-    }
-  }
-  return { status: 200, headers: fullHeaders() };
-}
-
-const MIME_BY_EXTENSION: Record<string, string> = {
-  ".mp4": "video/mp4",
-  ".m4v": "video/mp4",
-  ".mkv": "video/x-matroska",
-  ".webm": "video/webm",
-  ".avi": "video/x-msvideo",
-  ".wmv": "video/x-ms-wmv",
-  ".mov": "video/quicktime",
-  ".ts": "video/mp2t",
-  ".m2ts": "video/mp2t",
-  ".flv": "video/x-flv",
-  ".rmvb": "application/vnd.rn-realmedia-vbr",
-  ".rm": "application/vnd.rn-realmedia",
-  ".iso": "application/octet-stream",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".png": "image/png",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-};
-
-export function contentTypeForPath(path: string): string {
-  return MIME_BY_EXTENSION[extname(path).toLowerCase()] ?? "application/octet-stream";
-}
-
-function isImagePath(path: string): boolean {
-  return contentTypeForPath(path).startsWith("image/");
-}
-
-/** 本机非 internal IPv4 地址; 可能为空 (没连局域网)。 */
 export function localIPv4Addresses(
   interfaces: ReturnType<typeof networkInterfaces> = networkInterfaces(),
 ): string[] {
@@ -346,133 +232,8 @@ export function buildLanUrls(port: number, token: string, addresses: string[]): 
   };
 }
 
-/** target 是否在 root 内 (或就是 root 本身)。resolve 归一化后再比, 防 `..` 穿越。 */
-export function isPathWithinRoot(root: string, target: string): boolean {
-  if (!root || !target || target.includes("\0")) return false;
-  const rootResolved = resolve(root);
-  const targetResolved = resolve(target);
-  const rootKey = process.platform === "win32" ? rootResolved.toLowerCase() : rootResolved;
-  const targetKey = process.platform === "win32" ? targetResolved.toLowerCase() : targetResolved;
-  if (targetKey === rootKey) return true;
-  const prefix = rootKey.endsWith(sep) ? rootKey : `${rootKey}${sep}`;
-  return targetKey.startsWith(prefix);
-}
-
-function isWithinLibraryRoot(rt: Runtime, target: string): boolean {
-  return listLibraries(rt.db).some((library) => isPathWithinRoot(library.root, target));
-}
-
-function isAllowedImagePath(rt: Runtime, target: string): boolean {
-  if (!isImagePath(target)) return false;
-  if (isPathWithinRoot(resourceDir(rt), target)) return true;
-  return isWithinLibraryRoot(rt, target);
-}
-
-export function parseFileId(value: unknown): number | null {
-  const text = typeof value === "number" ? String(value) : typeof value === "string" ? value.trim() : "";
-  if (!/^\d+$/.test(text)) return null;
-  const id = Number(text);
-  return Number.isSafeInteger(id) && id > 0 ? id : null;
-}
-
-/**
- * 按文件 id (media_files 的 rowid) 定位到磁盘绝对路径。
- *
- * 只认库里已登记且已绑定条目的文件, 并校验仍在某个库根内 —— 接口不接受任意路径,
- * 也就不存在目录穿越。/video/<id> 就是靠这一层白名单。
- */
-export function resolveRegisteredVideoPath(rt: Runtime, fileId: unknown): string | null {
-  const id = parseFileId(fileId);
-  if (id === null) return null;
-  const row = rt.db.get<{ path: string; number: string | null }>(
-    "select path, number from media_files where rowid = ?",
-    [id],
-  );
-  if (!row?.path || !row.number) return null;
-  const target = resolve(row.path);
-  if (!isWithinLibraryRoot(rt, target)) return null;
-  return target;
-}
-
-export type LanImageKind = "cover" | "panorama";
-
-async function validateImagePath(rt: Runtime, path: string): Promise<{ path: string; size: number; mtimeMs: number; contentType: string } | null> {
-  const target = resolve(path);
-  if (!isAllowedImagePath(rt, target)) return null;
-  try {
-    const info = await stat(target);
-    if (!info.isFile()) return null;
-    return { path: target, size: info.size, mtimeMs: info.mtimeMs, contentType: contentTypeForPath(target) };
-  } catch {
-    return null;
-  }
-}
-
-/** 复用现有封面查找: 裁好的/原图缓存 → 视频旁现成图; 展开图按域取。 */
-export async function resolveItemImagePath(rt: Runtime, key: string, kind: LanImageKind): Promise<{ path: string; size: number; mtimeMs: number; contentType: string } | null> {
-  const item = getItem(rt, key);
-  if (!item) return null;
-  let path: string | null = null;
-  if (kind === "cover") {
-    const cached = cachedPoster(rt, item);
-    if (cached) path = cached.path;
-    if (!path) {
-      const video = rt.db.get<{ path: string }>(
-        "select path from media_files where number = ? order by path limit 1",
-        [key],
-      );
-      if (video?.path) {
-        const found = await findSidecarImagesAsync(video.path, { timeoutMs: 400 }).catch(() => ({ poster: null, thumb: null }));
-        if (found.poster) path = found.poster;
-      }
-    }
-  } else {
-    const wide = item.domain && item.domain !== "av" ? cachedWideThumb(rt, item) : cachedPanorama(rt, item);
-    if (wide) path = wide.path;
-  }
-  return path ? validateImagePath(rt, path) : null;
-}
-
 /* ---------------- 浏览器按需转码 (ADR 0013) ---------------- */
 
-/** 探测 ffmpeg/ffprobe 是否存在的超时; 正常机器上 `-version` 几十毫秒就返回。 */
-const BINARY_PROBE_TIMEOUT_MS = 4000;
-const FFPROBE_TIMEOUT_MS = 8000;
-/** 探测结果缓存条数上限 (按 path|size|mtimeMs 区分, 防大库无限增长)。 */
-const PROBE_CACHE_MAX = 400;
-/** 关键帧索引缓存条数上限 (按 path|size|mtimeMs 区分)。 */
-const KEYFRAME_CACHE_MAX = 200;
-/** 关键帧扫描超时: 2h 25fps 文件实测 ~2.5s, 留足余量但绝不无限卡住详情页/播放请求。 */
-const KEYFRAME_SCAN_TIMEOUT_MS = 15000;
-/** 关键帧扫描输出上限: 每行一个时间戳, 2h/1s GOP 约 7200 行 (~80KB), 8MB 足够且防爆内存。 */
-const KEYFRAME_OUTPUT_MAX_BYTES = 8 * 1024 * 1024;
-/** 同时活着的转码/重封装会话上限: 每个 x264 veryfast 吃 1~2 核, 桌面机留点余量。 */
-export const MAX_CONCURRENT_TRANSCODES = 3;
-/** HLS 分片转码单独计数: 播放器可能并发拉几段, 不能把 /transcode 的名额占满卡死其它会话。 */
-export const MAX_CONCURRENT_HLS_SEGMENTS = 4;
-/** 客户端侧建议的预读上限 (秒), 也用于服务端参数之外的可读文档。 */
-export const TRANSCODE_MAX_BUFFER_SEC = 30;
-
-/** HLS 分片长度 (秒): 4s 一段 (ADR 0016)。 */
-export const HLS_SEGMENT_SEC = 4;
-/**
- * HLS 输出时间戳的固定基准 (秒), 与 ffmpeg 自带 hls 复用器默认基准同一量级。
- * 每段 `-output_ts_offset = 基准 + index*segSec`: 基准必须为正, 否则 mpegts 复用器会把
- * 「首包 DTS 为负」的那一段单独整体平移 (avoid_negative_ts), 段与段的 PTS 就不连续了。
- */
-export const HLS_TS_BASE_OFFSET_SEC = 1.4;
-/** HLS 分片内存 LRU: 最多 24 段 (约 96s 内容) 且不超过 64MB, 不落盘、不缓存整部片。 */
-export const HLS_SEGMENT_CACHE_MAX_ENTRIES = 24;
-export const HLS_SEGMENT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
-/**
- * 预取窗口: 当前请求段之后提前生成的段数 (8 段 ≈ 32s)。
- * ExoPlayer HLS 逐段顺序拉取, 单段现转要 1~2s 而 4s 内容只够播 4s, 必须让服务端跑在播放器前面。
- */
-export const HLS_PREFETCH_AHEAD = 8;
-/** 后台预取同时最多跑几个 ffmpeg; 前台请求优先, 且总名额仍受 MAX_CONCURRENT_HLS_SEGMENTS 约束。 */
-export const HLS_PREFETCH_CONCURRENCY = 2;
-/** playlist 请求时先预取开头几段 (0..3), 让起播尽快建立领先。 */
-export const HLS_PLAYLIST_PREFETCH_SEGMENTS = 4;
 /** 没有任何 segment/playlist 请求超过这么久, 就取消预取并 kill 预取 ffmpeg。 */
 export const HLS_IDLE_CLEANUP_MS = (() => {
   // 允许测试/手工验证把空闲窗口调短; 生产默认 25s。
@@ -486,52 +247,6 @@ export function configureHlsIdleCleanup(ms: number | null): void {
   hlsIdleCleanupMs = typeof ms === "number" && Number.isFinite(ms) && ms >= 50 ? ms : HLS_IDLE_CLEANUP_MS;
 }
 
-export const LAN_TRANSCODE_HEADERS: Record<string, string> = {
-  "Content-Type": "video/mp4",
-  "Cache-Control": "no-store",
-  "Accept-Ranges": "none",
-};
-
-export const LAN_HLS_PLAYLIST_HEADERS: Record<string, string> = {
-  "Content-Type": "application/vnd.apple.mpegurl",
-  "Cache-Control": "no-store",
-};
-
-// token 在 URL query 里, 所以分片只允许私有缓存 (手机浏览器/ExoPlayer 自己缓存), 不允许共享代理缓存。
-export const LAN_HLS_SEGMENT_HEADERS: Record<string, string> = {
-  "Content-Type": "video/mp2t",
-  "Cache-Control": "private, max-age=3600",
-};
-
-export interface LanTranscodeCapabilities {
-  ffmpeg: boolean;
-  ffprobe: boolean;
-  transcode: boolean;
-}
-
-export interface MediaProbeInfo {
-  durationSec: number | null;
-  videoCodec: string | null;
-  pixFmt: string | null;
-  width: number | null;
-  height: number | null;
-  audioCodec: string | null;
-  /** ffprobe `profile` (如 High / Main / Baseline / Constrained Baseline / LC / HE-AAC)。 */
-  profile: string | null;
-  /** ffprobe `level` 数值 (如 40/41/30; 用于 H.264 codec 串末尾的 level hex)。 */
-  level: number | null;
-  /** 音频流 `profile` (如 AAC 的 LC)。 */
-  audioProfile: string | null;
-}
-
-interface TranscodeTools {
-  ffmpeg: string | null;
-  ffprobe: string | null;
-}
-
-let cachedTranscodeTools: TranscodeTools | null = null;
-const probeCache = new Map<string, MediaProbeInfo | null>();
-const keyframeCache = new Map<string, number[] | null>();
 let activeTranscodes = 0;
 let activeHlsSegments = 0;
 const hlsSegmentCache = new Map<string, Buffer>();
@@ -548,408 +263,15 @@ const hlsPrefetchQueue: HlsJob[] = [];
 /** 每个文件的 HLS 活跃度: 超过 HLS_IDLE_CLEANUP_MS 没请求就清掉该文件的预取。 */
 const hlsFileActivity = new Map<string, HlsFileActivity>();
 
-/** ffmpeg 同目录下的 ffprobe (Windows 上是 ffmpeg.exe → ffprobe.exe)。 */
-export function siblingProbeBinary(ffmpegPath: string): string {
-  return join(dirname(ffmpegPath), `ffprobe${extname(ffmpegPath)}`);
-}
-
-function binaryWorks(bin: string): boolean {
-  try {
-    const result = spawnSync(bin, ["-version"], {
-      timeout: BINARY_PROBE_TIMEOUT_MS,
-      windowsHide: true,
-      stdio: "ignore",
-    });
-    return !result.error && result.status === 0;
-  } catch {
-    return false;
-  }
-}
-
-function looksLikePath(bin: string): boolean {
-  return bin.includes("/") || bin.includes("\\") || /^[A-Za-z]:/.test(bin);
-}
-
-/**
- * 解析 ffmpeg / ffprobe 路径 (结果缓存一次)。
- * `KURA_FFMPEG` 可指定 ffmpeg 绝对路径, ffprobe 优先在它同目录找; 否则都走 PATH。
- * 不新增 npm 依赖: 编解码能力全交给系统 ffmpeg。
- */
-function detectTranscodeTools(): TranscodeTools {
-  if (cachedTranscodeTools) return cachedTranscodeTools;
-  const override = (process.env.KURA_FFMPEG ?? "").trim();
-  let ffmpeg: string | null = null;
-  if (override && binaryWorks(override)) ffmpeg = override;
-  if (!ffmpeg && binaryWorks("ffmpeg")) ffmpeg = "ffmpeg";
-
-  const candidates: string[] = [];
-  if (override) candidates.push(siblingProbeBinary(override));
-  if (ffmpeg && looksLikePath(ffmpeg)) candidates.push(siblingProbeBinary(ffmpeg));
-  candidates.push("ffprobe");
-  let ffprobe: string | null = null;
-  const seen = new Set<string>();
-  for (const candidate of candidates) {
-    if (seen.has(candidate)) continue;
-    seen.add(candidate);
-    if (binaryWorks(candidate)) {
-      ffprobe = candidate;
-      break;
-    }
-  }
-
-  cachedTranscodeTools = { ffmpeg, ffprobe };
-  return cachedTranscodeTools;
-}
-
-/** 清掉二进制探测、ffprobe 结果与 HLS 分片缓存 (测试/手动验证用)。 */
+/** 清掉二进制探测、ffprobe 结果与 HLS 分片缓存/调度 (测试/手动验证用)。 */
 export function resetLanTranscodeCache(): void {
-  cachedTranscodeTools = null;
-  probeCache.clear();
-  keyframeCache.clear();
+  resetMediaTranscodeCache();
   cancelAllHlsWork();
   hlsSegmentCache.clear();
   hlsSegmentCacheBytes = 0;
   hlsIdleCleanupMs = HLS_IDLE_CLEANUP_MS;
 }
 
-/** 只告诉调用方 ffmpeg/ffprobe 在不在, 不泄露具体路径。 */
-export function transcodeCapabilities(): LanTranscodeCapabilities {
-  const tools = detectTranscodeTools();
-  return {
-    ffmpeg: tools.ffmpeg !== null,
-    ffprobe: tools.ffprobe !== null,
-    transcode: tools.ffmpeg !== null,
-  };
-}
-
-function toPositiveInt(value: unknown): number | null {
-  const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
-  return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
-}
-
-/** 解析 `ffprobe -print_format json -show_format -show_streams` 的输出 (纯函数)。 */
-export function parseFfprobeJson(text: string): MediaProbeInfo | null {
-  let data: unknown;
-  try {
-    data = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  if (!data || typeof data !== "object") return null;
-  const root = data as { format?: { duration?: unknown }; streams?: unknown };
-  const streams = Array.isArray(root.streams) ? (root.streams as Array<Record<string, unknown>>) : [];
-  let video: Record<string, unknown> | undefined;
-  let audio: Record<string, unknown> | undefined;
-  for (const stream of streams) {
-    if (!stream || typeof stream !== "object") continue;
-    const type = typeof stream.codec_type === "string" ? stream.codec_type : "";
-    if (type === "video" && !video) {
-      // mp4 里的封面图也是一条 video 流 (attached_pic), 不能当主视频编码
-      const disposition = stream.disposition as Record<string, unknown> | undefined;
-      if (disposition && disposition.attached_pic === 1) continue;
-      video = stream;
-    } else if (type === "audio" && !audio) {
-      audio = stream;
-    }
-  }
-  const durationRaw = Number(root.format?.duration ?? video?.duration);
-  const durationSec = Number.isFinite(durationRaw) && durationRaw > 0 ? Number(durationRaw.toFixed(3)) : null;
-  if (!video && !audio && durationSec === null) return null;
-  return {
-    durationSec,
-    videoCodec: typeof video?.codec_name === "string" ? video.codec_name.toLowerCase() : null,
-    pixFmt: typeof video?.pix_fmt === "string" ? video.pix_fmt.toLowerCase() : null,
-    width: toPositiveInt(video?.width),
-    height: toPositiveInt(video?.height),
-    audioCodec: typeof audio?.codec_name === "string" ? audio.codec_name.toLowerCase() : null,
-    profile: typeof video?.profile === "string" ? video.profile : null,
-    level: toPositiveInt(video?.level),
-    audioProfile: typeof audio?.profile === "string" ? audio.profile : null,
-  };
-}
-
-/**
- * 是否让浏览器直连原文件 (不转码)。
- * 只有 `.mp4`/`.m4v` + H.264 8-bit + AAC/MP3/无音频 才是各浏览器都能硬解的形态;
- * hevc(尤其 Main10)、mkv/rmvb/avi/flv 等一律需要转码。
- * ffprobe 不可用/失败时退回旧行为: `.mp4`/`.m4v` 默认直连, 其它一律转码。
- */
-export function classifyDirectPlay(probe: MediaProbeInfo | null, path: string): boolean {
-  const ext = extname(path).toLowerCase();
-  if (ext !== ".mp4" && ext !== ".m4v") return false;
-  if (!probe) return true;
-  if (probe.videoCodec !== "h264") return false;
-  if (probe.pixFmt !== "yuv420p" && probe.pixFmt !== "yuvj420p") return false;
-  const audio = probe.audioCodec;
-  if (audio && audio !== "aac" && audio !== "mp3") return false;
-  return true;
-}
-
-/**
- * 构造直连片走 MSE 重封装 (mode=copy) 用的 MIME codecs 串 (纯函数, 不支持返回 null)。
- * 只认 H.264 8-bit 的 High/Main/Baseline 与 AAC-LC (或无音频/不支持 MP3);
- * profile/level 或音频不支持时返回 null, 客户端退回浏览器原生直连。
- * 格式 `avc1.<profileHex><00><levelHex>[, mp4a.40.2]`, 例如 High 4.0 → `avc1.640028`。
- */
-export function buildCopyCodecs(probe: MediaProbeInfo | null, path: string): string | null {
-  if (!probe) return null;
-  if (!classifyDirectPlay(probe, path)) return null;
-  if (probe.videoCodec !== "h264") return null;
-  const profile = (probe.profile ?? "").trim().toLowerCase();
-  let profileHex: string | null = null;
-  if (profile === "high") profileHex = "64";
-  else if (profile === "main") profileHex = "4d";
-  else if (profile === "baseline" || profile === "constrained baseline") profileHex = "42";
-  if (!profileHex) return null;
-  const level = probe.level;
-  if (typeof level !== "number" || !Number.isFinite(level) || level <= 0 || level > 63) return null;
-  const levelHex = Math.round(level).toString(16).padStart(2, "0");
-  const video = `avc1.${profileHex}00${levelHex}`;
-  const audio = probe.audioCodec;
-  if (!audio) return video;
-  if (audio !== "aac") return null;
-  const audioProfile = (probe.audioProfile ?? "").trim().toLowerCase();
-  if (audioProfile !== "lc") return null;
-  return `${video}, mp4a.40.2`;
-}
-
-/**
- * 解析 ffprobe 关键帧时间戳 CSV (`-show_entries frame=pts_time -of csv=p=0`): 每行取第一列
- * (某些版本首行会带尾逗号), 过滤非法/负数, 升序去重。纯函数便于测试。
- */
-export function parseKeyframePtsCsv(text: string): number[] {
-  const values: number[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    const first = line.split(",")[0]?.trim() ?? "";
-    if (!first) continue;
-    const n = Number(first);
-    if (!Number.isFinite(n) || n < 0) continue;
-    values.push(Number(n.toFixed(3)));
-  }
-  values.sort((a, b) => a - b);
-  const unique: number[] = [];
-  for (const value of values) {
-    if (unique.length === 0 || value - unique[unique.length - 1]! > 0.0005) unique.push(value);
-  }
-  return unique;
-}
-
-/**
- * 在升序关键帧时间戳里选 `<= startSec` 的最大者 (纯函数)。
- * 空/非法/目标 <=0/所有关键帧都在目标之后时返回 0 (从文件头开始永远有效)。
- */
-export function pickKeyframe(keyframes: readonly number[] | null | undefined, startSec: number): number {
-  if (!keyframes || keyframes.length === 0) return 0;
-  if (!Number.isFinite(startSec) || startSec <= 0) return 0;
-  let best = 0;
-  for (let i = 0; i < keyframes.length; i++) {
-    const value = keyframes[i]!;
-    if (!Number.isFinite(value) || value < 0) continue;
-    if (value > startSec + 0.0005) break;
-    if (value > best) best = value;
-  }
-  if (best > startSec) return 0;
-  return best;
-}
-
-/** 服务端响应头 `X-Kura-Stream-Offset` 的十进制秒格式 (最多 3 位小数, 0 输出 "0")。 */
-export function formatStreamOffset(sec: number): string {
-  if (!Number.isFinite(sec) || sec <= 0) return "0";
-  return String(Number(sec.toFixed(3)));
-}
-
-function rememberProbe(key: string, value: MediaProbeInfo | null): void {
-  if (probeCache.size >= PROBE_CACHE_MAX) {
-    const oldest = probeCache.keys().next();
-    if (!oldest.done) probeCache.delete(oldest.value);
-  }
-  probeCache.set(key, value);
-}
-
-function runFfprobe(bin: string, path: string): Promise<MediaProbeInfo | null> {
-  return new Promise((resolveProbe) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const finish = (value: MediaProbeInfo | null): void => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      resolveProbe(value);
-    };
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawn(
-        bin,
-        ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
-        { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
-      );
-    } catch {
-      finish(null);
-      return;
-    }
-    const chunks: Buffer[] = [];
-    let total = 0;
-    timer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // 已退出
-      }
-      finish(null);
-    }, FFPROBE_TIMEOUT_MS);
-    child.stdout?.on("data", (chunk: Buffer) => {
-      total += chunk.byteLength;
-      if (total > 4 * 1024 * 1024) {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // 已退出
-        }
-        finish(null);
-        return;
-      }
-      chunks.push(chunk);
-    });
-    child.on("error", () => finish(null));
-    child.on("close", (code) => {
-      if (code !== 0) {
-        finish(null);
-        return;
-      }
-      finish(parseFfprobeJson(Buffer.concat(chunks).toString("utf8")));
-    });
-  });
-}
-
-/**
- * 探测一个本地媒体的真实编码 (仅用于详情页与转码起点, 列表页不调)。
- * 失败/超时/没 ffprobe 一律返回 null, 不抛; 结果按 path|size|mtimeMs 缓存。
- * 只吃本地路径, 不含 token, 日志里也不会出现任何 URL。
- */
-export async function probeMedia(path: string): Promise<MediaProbeInfo | null> {
-  const tools = detectTranscodeTools();
-  if (!tools.ffprobe) return null;
-  let size: number;
-  let mtimeMs: number;
-  try {
-    const info = await stat(path);
-    if (!info.isFile()) return null;
-    size = info.size;
-    mtimeMs = info.mtimeMs;
-  } catch {
-    return null;
-  }
-  const key = `${path}|${size}|${Math.round(mtimeMs)}`;
-  if (probeCache.has(key)) return probeCache.get(key) ?? null;
-  const value = await runFfprobe(tools.ffprobe, path);
-  rememberProbe(key, value);
-  return value;
-}
-
-function rememberKeyframes(key: string, value: number[] | null): void {
-  if (keyframeCache.size >= KEYFRAME_CACHE_MAX) {
-    const oldest = keyframeCache.keys().next();
-    if (!oldest.done) keyframeCache.delete(oldest.value);
-  }
-  keyframeCache.set(key, value);
-}
-
-/**
- * 用 ffprobe `-skip_frame nokey` 扫描关键帧时间戳。
- * 超时/SIGKILL/输出过大/退出码非 0 一律返回 null (客户端退回原生直连);
- * 结果可能是空数组 (无有效帧), 交给 pickKeyframe 回退 0。
- */
-function runFfprobeKeyframes(bin: string, path: string): Promise<number[] | null> {
-  return new Promise((resolveScan) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const finish = (value: number[] | null): void => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      resolveScan(value);
-    };
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawn(
-        bin,
-        [
-          "-v",
-          "error",
-          "-select_streams",
-          "v:0",
-          "-skip_frame",
-          "nokey",
-          "-show_entries",
-          "frame=pts_time",
-          "-of",
-          "csv=p=0",
-          path,
-        ],
-        { stdio: ["ignore", "pipe", "ignore"], windowsHide: true },
-      );
-    } catch {
-      finish(null);
-      return;
-    }
-    const chunks: Buffer[] = [];
-    let total = 0;
-    timer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // 已退出
-      }
-      finish(null);
-    }, KEYFRAME_SCAN_TIMEOUT_MS);
-    child.stdout?.on("data", (chunk: Buffer) => {
-      total += chunk.byteLength;
-      if (total > KEYFRAME_OUTPUT_MAX_BYTES) {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // 已退出
-        }
-        finish(null);
-        return;
-      }
-      chunks.push(chunk);
-    });
-    child.on("error", () => finish(null));
-    child.on("close", (code) => {
-      if (code !== 0) {
-        finish(null);
-        return;
-      }
-      finish(parseKeyframePtsCsv(Buffer.concat(chunks).toString("utf8")));
-    });
-  });
-}
-
-/**
- * 读取视频关键帧索引 (升序秒): 按 path|size|mtimeMs 缓存, 失败/超时返回 null。
- * 仅直连 H.264 MP4 需要; 一次扫描 180s 测试片约 60ms, 2h 约 2~3s, 之后命中缓存。
- */
-async function getKeyframeIndex(bin: string, path: string, size: number, mtimeMs: number): Promise<number[] | null> {
-  const key = `${path}|${size}|${Math.round(mtimeMs)}`;
-  if (keyframeCache.has(key)) return keyframeCache.get(key) ?? null;
-  const value = await runFfprobeKeyframes(bin, path);
-  rememberKeyframes(key, value);
-  return value;
-}
-
-/** 解析请求里的 `start=<seconds>`: 非负有限数, 钳制到 [0, duration-0.5]; 非法回退 0。 */
-export function clampTranscodeStart(value: unknown, durationSec: number | null): number {
-  const text = typeof value === "number" ? String(value) : typeof value === "string" ? value.trim() : "";
-  if (!text) return 0;
-  const n = Number(text);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  // 服务端认不得真实时长时只拦一个离谱上界, 避免传进 ffmpeg 的垃圾参数
-  const maxStart = durationSec !== null && Number.isFinite(durationSec) && durationSec > 0
-    ? Math.max(0, durationSec - 0.5)
-    : 24 * 3600;
-  return Number(Math.min(n, maxStart).toFixed(3));
-}
 
 export interface BufferedRange {
   start: number;
@@ -1100,231 +422,6 @@ export function degradeBufferAhead(
   return Math.max(floor, Math.floor(next));
 }
 
-export interface TranscodeArgsInput {
-  inputPath: string;
-  startSec: number;
-  width?: number | null;
-  maxWidth?: number;
-}
-
-/**
- * 构建 ffmpeg 转码参数 (数组传参, 不经 shell, 参数里可能出现任意文件名)。
- * `-ss` 放在 `-i` 前: 转码输出时间戳从 ~0 开始, MSE 可以直接 append。
- * 输出 fMP4 (frag_keyframe+empty_moov+default_base_moof) → 可流式 pipe。
- */
-export function buildTranscodeArgs(input: TranscodeArgsInput): string[] {
-  const start = Number.isFinite(input.startSec) && input.startSec > 0 ? input.startSec : 0;
-  const args: string[] = ["-hide_banner", "-loglevel", "error", "-nostdin"];
-  args.push("-ss", start.toFixed(3), "-i", input.inputPath);
-  const maxWidth = input.maxWidth ?? 1920;
-  // 4K 源降到 1080p 能明显减负; 用探测到的宽度, 没探测结果就不加滤镜
-  if (typeof input.width === "number" && input.width > maxWidth) args.push("-vf", `scale=${maxWidth}:-2`);
-  args.push(
-    "-map", "0:v:0?",
-    "-map", "0:a:0?",
-    "-c:v", "libx264",
-    "-preset", "veryfast",
-    "-crf", "23",
-    "-pix_fmt", "yuv420p",
-    "-profile:v", "high",
-    "-level:v", "4.2",
-    "-g", "48",
-    "-keyint_min", "48",
-    "-sc_threshold", "0",
-    "-c:a", "aac",
-    "-b:a", "128k",
-    "-ac", "2",
-    "-movflags", "frag_keyframe+empty_moov+default_base_moof",
-    "-f", "mp4",
-    "pipe:1",
-  );
-  return args;
-}
-
-export type LanStreamMode = "transcode" | "copy" | "invalid";
-
-/** 解析 `/transcode/:id?mode=` 的查询参数: 空/transcode 走转码, copy 走原文件重封装, 其它非法。 */
-export function parseLanStreamMode(value: unknown): LanStreamMode {
-  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
-  if (!raw || raw === "transcode") return "transcode";
-  if (raw === "copy") return "copy";
-  return "invalid";
-}
-
-export interface CopyStreamArgsInput {
-  inputPath: string;
-  startSec: number;
-}
-
-/**
- * 构建直连 MP4 的「只重封装不重编码」ffmpeg 参数 (数组传参, 不经 shell)。
- * 起点必须是关键帧 (调用方用 pickKeyframe 选出): `-ss` 在 `-i` 前 + `-c:v copy -c:a copy`,
- * 输出 fMP4 且时间戳从 ~0 开始, 0 秒内容对应原文件第 startSec 秒 (响应头 X-Kura-Stream-Offset)。
- * 不写任何 `-c:v libx264`/滤镜: 画质与源完全一致, CPU 只花在 demux/mux 上。
- */
-export function buildCopyArgs(input: CopyStreamArgsInput): string[] {
-  const start = Number.isFinite(input.startSec) && input.startSec > 0 ? input.startSec : 0;
-  return [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-nostdin",
-    "-ss",
-    start.toFixed(3),
-    "-i",
-    input.inputPath,
-    "-map",
-    "0:v:0",
-    "-map",
-    "0:a:0?",
-    "-c:v",
-    "copy",
-    "-c:a",
-    "copy",
-    "-movflags",
-    "frag_keyframe+empty_moov+default_base_moof",
-    "-f",
-    "mp4",
-    "pipe:1",
-  ];
-}
-
-/* ---------------- 原生 App HLS 按需转码 (ADR 0016) ---------------- */
-
-/** 解析 HLS 分片序号: 非负整数 (0 合法), 非法返回 null。 */
-export function parseHlsSegmentIndex(value: unknown): number | null {
-  const text = typeof value === "number" ? String(value) : typeof value === "string" ? value.trim() : "";
-  if (!/^\d+$/.test(text)) return null;
-  const index = Number(text);
-  return Number.isSafeInteger(index) && index >= 0 ? index : null;
-}
-
-/** 按总时长算分片数: ceil(duration / segSec), 至少 1 段; 时长非法时当 1 段。 */
-export function hlsSegmentCount(durationSec: number | null | undefined, segSec: number = HLS_SEGMENT_SEC): number {
-  const seg = Number.isFinite(segSec) && segSec > 0 ? segSec : HLS_SEGMENT_SEC;
-  if (typeof durationSec !== "number" || !Number.isFinite(durationSec) || durationSec <= 0) return 1;
-  return Math.max(1, Math.ceil(durationSec / seg));
-}
-
-/**
- * 构建 VOD HLS 播放列表 (纯函数)。
- * 前 n-1 段固定 segSec; 最后一段用实际剩余时长 (钳到 [0.1, segSec])。
- * 分片 URL 是相对路径 `seg/<index>.ts?token=<urlencoded>` —— 播放器按 playlist URL 解析。
- */
-export function buildHlsPlaylist(
-  token: string,
-  segmentCount: number,
-  durationSec: number,
-  segSec: number = HLS_SEGMENT_SEC,
-): string {
-  const seg = Number.isFinite(segSec) && segSec > 0 ? segSec : HLS_SEGMENT_SEC;
-  const count = Number.isFinite(segmentCount) && segmentCount >= 1 ? Math.floor(segmentCount) : 1;
-  const duration = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : count * seg;
-  const encoded = encodeURIComponent(token);
-  const lines: string[] = [
-    "#EXTM3U",
-    "#EXT-X-VERSION:3",
-    `#EXT-X-TARGETDURATION:${Math.ceil(seg)}`,
-    "#EXT-X-MEDIA-SEQUENCE:0",
-    "#EXT-X-PLAYLIST-TYPE:VOD",
-  ];
-  for (let i = 0; i < count; i += 1) {
-    const isLast = i === count - 1;
-    const remaining = duration - i * seg;
-    const extinf = isLast ? Math.min(seg, Math.max(0.1, remaining)) : seg;
-    lines.push(`#EXTINF:${extinf.toFixed(3)},`);
-    lines.push(`seg/${i}.ts?token=${encoded}`);
-  }
-  lines.push("#EXT-X-ENDLIST");
-  return `${lines.join("\n")}\n`;
-}
-
-export interface HlsSegmentArgsInput {
-  inputPath: string;
-  index: number;
-  segSec?: number;
-}
-
-/**
- * 分片输出时间戳偏移 (纯函数): 基准 + index * segSec。
- * 每段独立 ffmpeg 输出 MPEG-TS, 不加偏移时每段 PTS 都从 ~0 重新开始,
- * ExoPlayer 把段拼接后会看到时间戳重叠/倒退 (进度前进后退来回跳)。
- * 加上固定基底的 index*segSec 偏移后: seg0 ≈ 1.4s, seg1 ≈ 5.4s, … 相邻段严格递增。
- */
-export function hlsSegmentTsOffset(
-  index: number,
-  segSec: number = HLS_SEGMENT_SEC,
-  baseSec: number = HLS_TS_BASE_OFFSET_SEC,
-): number {
-  const seg = Number.isFinite(segSec) && segSec > 0 ? segSec : HLS_SEGMENT_SEC;
-  const base = Number.isFinite(baseSec) && baseSec > 0 ? baseSec : HLS_TS_BASE_OFFSET_SEC;
-  const i = Number.isFinite(index) && index > 0 ? Math.floor(index) : 0;
-  return base + i * seg;
-}
-
-/**
- * 构建 HLS 分片转码参数 (数组传参, 不经 shell):
- * 编码参数与网页 /transcode 对齐 (H.264 High 4.2 + AAC 128k, `-g 48` 短 GOP),
- * 只是输出容器换成 MPEG-TS 到 pipe:1, 且不写 `-movflags` (那是 fMP4 的)。
- * `-ss` 在 `-i` 前: 每段独立从 index*segSec 开始取 4s;
- * `-output_ts_offset` 把输出时间戳抬到固定基准 + index*segSec, 保证跨段时间戳连续 (进度不倒跳);
- * `-muxdelay 0 -muxpreload 0` 让 TS 不攒缓冲、尽快吐出。
- */
-export function buildHlsSegmentArgs(input: HlsSegmentArgsInput): string[] {
-  const seg = Number.isFinite(input.segSec) && (input.segSec ?? 0) > 0 ? input.segSec! : HLS_SEGMENT_SEC;
-  const index = Number.isFinite(input.index) && input.index > 0 ? Math.floor(input.index) : 0;
-  const start = index * seg;
-  const tsOffset = hlsSegmentTsOffset(index, seg);
-  return [
-    "-hide_banner",
-    "-loglevel",
-    "error",
-    "-nostdin",
-    "-ss",
-    start.toFixed(3),
-    "-t",
-    seg.toFixed(3),
-    "-i",
-    input.inputPath,
-    "-map",
-    "0:v:0",
-    "-map",
-    "0:a:0?",
-    "-c:v",
-    "libx264",
-    "-preset",
-    "veryfast",
-    "-crf",
-    "23",
-    "-pix_fmt",
-    "yuv420p",
-    "-profile:v",
-    "high",
-    "-level:v",
-    "4.2",
-    "-g",
-    "48",
-    "-keyint_min",
-    "48",
-    "-sc_threshold",
-    "0",
-    "-c:a",
-    "aac",
-    "-b:a",
-    "128k",
-    "-ac",
-    "2",
-    "-muxdelay",
-    "0",
-    "-muxpreload",
-    "0",
-    "-output_ts_offset",
-    tsOffset.toFixed(3),
-    "-f",
-    "mpegts",
-    "pipe:1",
-  ];
-}
 
 /** 内存 LRU: 同一 fileId|size|mtime|index 重复请求/回拖直接命中, 不再起 ffmpeg。 */
 function hlsCacheKey(fileId: number, size: number, mtimeMs: number, index: number): string {
@@ -1928,136 +1025,7 @@ export function classifyLanRoute(pathname: string): LanRoute {
   return { name: "not-found" };
 }
 
-function clampInt(value: string | null, fallback: number, min: number, max: number): number {
-  if (value === null || value.trim() === "") return fallback;
-  const n = Number(value);
-  if (!Number.isFinite(n)) return fallback;
-  return Math.min(max, Math.max(min, Math.floor(n)));
-}
 
-export const LAN_FILTER_MULTI_LIMIT = 30;
-export const LAN_FILTER_VALUE_MAX = 200;
-/** /api/items 的 type 哨兵: 筛 content_type 为空的影视域条目 (facet 里的 value:"")。 */
-export const LAN_UNTYPED_FILTER = "__untyped__";
-/** 页面上这一组的显示标签。 */
-export const LAN_UNTYPED_LABEL = "影视";
-export const LAN_FACETS_DEFAULT_LIMIT = 80;
-export const LAN_FACETS_MAX_LIMIT = 200;
-
-/** 手机端 /api/items 的筛选参数: 与电脑端 listItems/countItems 同一套口径。 */
-export type LanItemFilters = Omit<ListItemOptions, "limit" | "offset">;
-
-function queryText(params: URLSearchParams, name: string): string | undefined {
-  const raw = params.get(name);
-  if (raw === null) return undefined;
-  const value = raw.trim().slice(0, LAN_FILTER_VALUE_MAX);
-  return value ? value : undefined;
-}
-
-function queryFlag(params: URLSearchParams, name: string): boolean {
-  const raw = params.get(name);
-  if (raw === null) return false;
-  const value = raw.trim().toLowerCase();
-  return value === "1" || value === "true";
-}
-
-/**
- * 多值参数用可重复 query 参数表达: `tags=a&tags=b`、`actors=x&actors=y`。
- * 逗号不拆 —— 标签/演员名里本身可能有逗号。最多 30 个值, 每个值最多 200 字符。
- */
-function queryMulti(params: URLSearchParams, name: string): string[] | undefined {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of params.getAll(name)) {
-    const value = raw.trim().slice(0, LAN_FILTER_VALUE_MAX);
-    if (!value || seen.has(value)) continue;
-    seen.add(value);
-    out.push(value);
-    if (out.length >= LAN_FILTER_MULTI_LIMIT) break;
-  }
-  return out.length > 0 ? out : undefined;
-}
-
-/**
- * 解析 /api/items 的筛选参数, 非法值忽略而不报错 (手机端筛选面板的选项可能随库变化)。
- * `favorite=1` / `cracked=1` / `missing=poster`; `tags` 多选 AND, `actors` 多选 OR。
- */
-export function parseLanFilters(params: URLSearchParams): LanItemFilters {
-  const filters: LanItemFilters = {};
-  const q = queryText(params, "q");
-  if (q) filters.q = q;
-  const type = queryText(params, "type");
-  if (type === LAN_UNTYPED_FILTER) filters.untyped = true;
-  else if (type && (CONTENT_TYPES as readonly string[]).includes(type)) filters.type = type;
-  const state = queryText(params, "state");
-  if (state === "unscraped" || state === "scraped" || state === "exhausted") filters.state = state;
-  const studio = queryText(params, "studio");
-  if (studio) filters.studio = studio;
-  const label = queryText(params, "label");
-  if (label) filters.label = label;
-  const series = queryText(params, "series");
-  if (series) filters.series = series;
-  const director = queryText(params, "director");
-  if (director) filters.director = director;
-  const tags = queryMulti(params, "tags");
-  if (tags) filters.tags = tags;
-  const actors = queryMulti(params, "actors");
-  if (actors) filters.actors = actors;
-  if (queryFlag(params, "favorite")) filters.favorite = true;
-  if (queryFlag(params, "cracked")) filters.cracked = true;
-  if ((params.get("missing") ?? "").trim() === "poster") filters.missing = "poster";
-  return filters;
-}
-
-export function listLanItems(rt: Runtime, params: URLSearchParams) {
-  const filters = parseLanFilters(params);
-  const limit = clampInt(params.get("limit"), 24, 1, 50);
-  const offset = clampInt(params.get("offset"), 0, 0, 1_000_000);
-  const items = listItems(rt, { ...filters, limit, offset });
-  const total = countItems(rt, filters);
-  return { items, total, limit, offset, filters };
-}
-
-/** 手机筛选面板的候选值; 与电脑端同一份 itemFacets(), limit 收在 1..200。 */
-export function listLanFacets(rt: Runtime, params: URLSearchParams = new URLSearchParams()) {
-  const limit = clampInt(params.get("limit"), LAN_FACETS_DEFAULT_LIMIT, 1, LAN_FACETS_MAX_LIMIT);
-  return { ...itemFacets(rt, { limit }), limit };
-}
-
-export interface LanPlaybackPayload {
-  fileId: number;
-  positionSec: number;
-  durationSec: number;
-  finished?: boolean;
-}
-
-/**
- * 解析 POST /playback 的 JSON 体。非法就返回 null (路由层统一回 400)。
- * fileId 只接受正整数 (数字或纯数字字符串); position/duration 必须是有限数字,
- * duration 必须 >0; finished 可省略, 给了必须是布尔。
- */
-export function parseLanPlaybackPayload(value: unknown): LanPlaybackPayload | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  const fileId = parseFileId(record.fileId);
-  if (fileId === null) return null;
-  if (typeof record.positionSec !== "number" || !Number.isFinite(record.positionSec)) return null;
-  if (typeof record.durationSec !== "number" || !Number.isFinite(record.durationSec) || record.durationSec <= 0) {
-    return null;
-  }
-  const payload: LanPlaybackPayload = {
-    fileId,
-    positionSec: record.positionSec,
-    durationSec: record.durationSec,
-  };
-  if (record.finished !== undefined) {
-    if (typeof record.finished !== "boolean") return null;
-    payload.finished = record.finished;
-  }
-  return payload;
-}
-
-/** 读取有长度上限的请求体; 超限后停止收集并让路由回 413。 */
 function readBoundedBody(
   req: IncomingMessage,
   limit: number,
@@ -2119,8 +1087,8 @@ async function handlePlaybackPost(rt: Runtime, req: IncomingMessage, res: Server
     return;
   }
   try {
-    const progress = recordPlayback(rt, payload);
-    sendJson(res, 200, { ok: true, progress });
+    const result = await recordPlaybackApi(rt, payload);
+    sendJson(res, 200, result);
   } catch (err) {
     if (err instanceof AppError && err.exitCode === EXIT.NOT_FOUND) {
       sendJson(res, 404, { error: err.message });
@@ -2132,127 +1100,6 @@ async function handlePlaybackPost(rt: Runtime, req: IncomingMessage, res: Server
     }
     throw err;
   }
-}
-
-function summaryOf(item: ReturnType<typeof listItems>[number]) {
-  const domain = item.domain ?? "av";
-  return {
-    key: item.key,
-    number: item.number ?? item.key,
-    title: item.title ?? item.titleOriginal ?? "",
-    contentType: item.contentType,
-    contentTypeLabel: CONTENT_TYPE_LABEL[item.contentType] ?? item.contentType,
-    domain,
-    domainLabel: DOMAIN_LABEL[domain] ?? domain,
-    release_date: item.release_date ?? "",
-    studio: item.studio ?? "",
-    actors: (item.actors ?? []).slice(0, 8),
-    tags: (item.tags ?? []).slice(0, 10),
-    cracked: item.cracked === true,
-  };
-}
-
-async function listApi(rt: Runtime, url: URL) {
-  const result = listLanItems(rt, url.searchParams);
-  // 一页条目一次聚合 (media_files left join playback_progress), 不逐条查 SQL。
-  const playback = summarizeItemsPlayback(
-    rt,
-    result.items.map((item) => item.number ?? item.key),
-  );
-  const rows = await Promise.all(
-    result.items.map(async (item) => {
-      const hasCover = Boolean(await resolveItemImagePath(rt, item.key, "cover"));
-      const summary = playback.get(item.number ?? item.key) ?? { watched: false, resume: null };
-      return {
-        ...summaryOf(item),
-        watched: summary.watched,
-        resume: summary.resume,
-        cover: hasCover ? `/image?key=${encodeURIComponent(item.key)}&kind=cover` : null,
-      };
-    }),
-  );
-  return { items: rows, total: result.total, limit: result.limit, offset: result.offset };
-}
-
-async function itemApi(rt: Runtime, url: URL) {
-  const key = (url.searchParams.get("key") ?? "").trim();
-  if (!key) return null;
-  const item = getItem(rt, key);
-  if (!item) return null;
-  const files = rt.db.all<{ id: number; path: string; size: number; season: number | null; episode: number | null }>(
-    "select rowid as id, path, size, season, episode from media_files where number = ? order by path",
-    [key],
-  );
-  const [cover, panorama] = await Promise.all([
-    resolveItemImagePath(rt, key, "cover"),
-    resolveItemImagePath(rt, key, "panorama"),
-  ]);
-  // 只在详情页探测真实编码 (列表页不探测, 避免大库首屏变慢)。
-  const caps = transcodeCapabilities();
-  const fallbackDuration =
-    typeof item.duration_min === "number" && item.duration_min > 0 ? item.duration_min * 60 : null;
-  const progressMap = getPlaybackMap(
-    rt,
-    files.map((row) => row.id),
-  );
-  const fileRows = await Promise.all(
-    files.map(async (row) => {
-      // 只探测库根内已登记的文件; 脏行不喂给 ffprobe
-      const resolved = resolveRegisteredVideoPath(rt, row.id);
-      const probe = resolved ? await probeMedia(resolved) : null;
-      const directPlay = classifyDirectPlay(probe, resolved ?? row.path);
-      // 直连 H.264/AAC 且 ffmpeg 可用时给 MSE 重封装 codecs; 否则 null 走原生直连
-      const copyCodecs = directPlay && caps.ffmpeg && resolved ? buildCopyCodecs(probe, resolved) : null;
-      const progress = progressMap.get(row.id) ?? null;
-      return {
-        id: row.id,
-        name: basename(row.path),
-        size: row.size,
-        season: row.season ?? null,
-        episode: row.episode ?? null,
-        url: `/video/${row.id}`,
-        directPlay,
-        copyCodecs,
-        transcode: !directPlay && caps.transcode,
-        durationSec: probe?.durationSec ?? fallbackDuration,
-        progress: progress
-          ? {
-              positionSec: progress.positionSec,
-              durationSec: progress.durationSec,
-              finished: progress.finished,
-              updatedAt: progress.updatedAt,
-            }
-          : null,
-      };
-    }),
-  );
-  const playbackEntries: PlaybackFileEntry[] = files.map((row) => {
-    const progress = progressMap.get(row.id) ?? null;
-    return {
-      fileId: row.id,
-      positionSec: progress?.positionSec ?? null,
-      durationSec: progress?.durationSec ?? null,
-      finished: progress?.finished ?? false,
-      updatedAt: progress?.updatedAt ?? null,
-    };
-  });
-  const playbackSummary = summarizeItemPlayback(playbackEntries);
-  return {
-    ...summaryOf(item),
-    watched: playbackSummary.watched,
-    resume: playbackSummary.resume,
-    titleOriginal: item.titleOriginal ?? "",
-    plot: item.plot ?? "",
-    duration_min: item.duration_min ?? null,
-    label: item.label ?? "",
-    series: item.series ?? "",
-    directors: item.directors ?? [],
-    actors: item.actors ?? [],
-    tags: item.tags ?? [],
-    cover: cover ? `/image?key=${encodeURIComponent(key)}&kind=cover` : null,
-    panorama: panorama ? `/image?key=${encodeURIComponent(key)}&kind=panorama` : null,
-    files: fileRows,
-  };
 }
 
 export interface LanServerInfo {
@@ -2295,7 +1142,7 @@ export async function startLanServer(
   for (let i = 0; i < attempts; i++) {
     const port = startPort + i;
     const server = createServer((req, res) => {
-      void handleLanRequest(rt, token, req, res).catch(() => {
+      void handleKuraRequest(rt, { token, host: "desktop" }, req, res).catch(() => {
         if (!res.headersSent) sendText(res, 500, "internal error", req.method === "HEAD");
         else res.destroy();
       });
@@ -2923,9 +1770,33 @@ async function handleHlsSegmentRequest(
   );
 }
 
-async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage, res: ServerResponse): Promise<void> {
+/** 取 `Authorization: Bearer <token>` 里的凭据; 没有/形式不对回 null (不报错, 当无 token)。 */
+function bearerTokenFromHeader(value: string | string[] | undefined): string | null {
+  const text = Array.isArray(value) ? value[0] : value;
+  if (!text) return null;
+  const match = /^Bearer\s+(.+)$/i.exec(text.trim());
+  const token = match?.[1]?.trim();
+  return token ? token : null;
+}
+
+/**
+ * 共享的 HTTP 请求处理器 (ADR 0012 内嵌 LAN / ADR 0017 服务端同一份路由与播放实现)。
+ *
+ * 桌面 `startLanServer` 传 `{token, host:"desktop"}` (只认 ?token=, 行为与以前逐字节一致);
+ * `packages/server` 传 `{token, host:"server", allowBearer:true, resourceRoute:true}`。
+ * 任何未知/无 token/错 token 一律 404, 不泄露路由存在性; `/healthz` 由服务端在调用本函数前处理。
+ */
+export async function handleKuraRequest(
+  rt: Runtime,
+  options: KuraRequestOptions,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const token = options.token;
   const method = (req.method ?? "GET").toUpperCase();
   const head = method === "HEAD";
+  // token 在 URL 里: 服务端响应一律禁止 Referer 外带 (ADR 0017 决策 3); 桌面内嵌 LAN 保持原响应头不变。
+  if (options.host === "server") res.setHeader("Referrer-Policy", "no-referrer");
   let url: URL;
   try {
     url = new URL(req.url ?? "/", "http://localhost");
@@ -2953,7 +1824,8 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
   }
 
   // 先鉴权再路由: 没带 token 的请求看不到任何库内容, 连路由是否存在也看不出来。
-  if (!authorizeLanRequest(url, token)) {
+  const bearer = options.allowBearer === true ? bearerTokenFromHeader(req.headers.authorization) : null;
+  if (!authorizeLanRequest(url, token) && !(bearer !== null && isValidLanToken(bearer, token))) {
     sendText(res, 404, "not found", head);
     return;
   }
@@ -2973,7 +1845,32 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
     return;
   }
 
-  const route = classifyLanRoute(url.pathname);
+  // 服务端额外开放图片缓存资源的只读路由 (ADR 0017 决策 5), 桌面内嵌 LAN 不新增路由。
+  if (options.resourceRoute === true && url.pathname === "/api/resource") {
+    const found = await resolveResourceFile(rt, (url.searchParams.get("name") ?? "").trim());
+    if (!found) {
+      sendText(res, 404, "not found", head);
+      return;
+    }
+    const plan = planLanFileResponse({
+      size: found.size,
+      mtimeMs: found.mtimeMs,
+      contentType: found.contentType,
+      headers: conditionalHeadersFromRequest(req),
+      allowRanges: false,
+    });
+    res.writeHead(plan.status, plan.headers);
+    if (head || plan.status === 304 || plan.status === 416) {
+      res.end();
+      return;
+    }
+    await streamFile(res, found.path);
+    return;
+  }
+
+  // 服务端同时认 /api/image 别名 (ADR 0017 决策 5 的 HTTP 版图片路径); 桌面内嵌保持只认 /image。
+  const routePath = options.host === "server" && url.pathname === "/api/image" ? "/image" : url.pathname;
+  const route = classifyLanRoute(routePath);
   if (route.name === "page") {
     sendHtml(res, renderLanPlayerPage(token), head);
     return;
@@ -2990,24 +1887,27 @@ async function handleLanRequest(rt: Runtime, token: string, req: IncomingMessage
     return;
   }
   if (route.name === "api-items") {
-    sendJson(res, 200, await listApi(rt, url), head);
+    sendJson(res, 200, await listItemsApiFromQuery(rt, url.searchParams), head);
     return;
   }
   if (route.name === "api-item") {
-    const detail = await itemApi(rt, url);
-    if (!detail) {
-      sendJson(res, 404, { error: "条目不存在" }, head);
-      return;
+    try {
+      sendJson(res, 200, await getItemApi(rt, { key: url.searchParams.get("key") ?? "" }), head);
+    } catch (err) {
+      if (err instanceof AppError && err.exitCode === EXIT.NOT_FOUND) {
+        sendJson(res, 404, { error: err.message }, head);
+        return;
+      }
+      throw err;
     }
-    sendJson(res, 200, detail, head);
     return;
   }
   if (route.name === "api-facets") {
-    sendJson(res, 200, listLanFacets(rt, url.searchParams), head);
+    sendJson(res, 200, facetsApiFromQuery(rt, url.searchParams), head);
     return;
   }
   if (route.name === "api-capabilities") {
-    sendJson(res, 200, transcodeCapabilities(), head);
+    sendJson(res, 200, capabilitiesApi(rt, { host: options.host }), head);
     return;
   }
   if (route.name === "image") {
