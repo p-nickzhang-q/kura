@@ -265,6 +265,24 @@ const MIGRATIONS: string[] = [
   );
   create index if not exists idx_playback_progress_number on playback_progress(number);
   `,
+
+  // v21 — 跨进程长任务锁 (ADR 0017 决策 4): 桌面 / 服务端 / CLI 可以同时开同一个库,
+  // 而 organize 是唯一不可逆的动作 —— 进程内的 exclusive() 变量拦不住另一个进程。
+  //
+  // 一张租约表, 一把全局锁 (name 只有 'long-task'):
+  //  - 抢不到 → 调用方回 EXIT.RETRYABLE (退出码 3), 不排队不阻塞;
+  //  - 持有者每 15s 写一次 heartbeat_at, 超过 60s 没心跳视为过期, 别人可接管;
+  //  - 同一台机器上 owner_pid 已经不在时也算过期 (不用等 60 秒), 与
+  //    tasks.owner_pid / recoverInterrupted 的兜底口径一致。
+  `
+  create table if not exists locks (
+    name         text primary key,
+    owner_pid    integer not null,
+    host         text not null,
+    acquired_at  integer not null,
+    heartbeat_at integer not null
+  );
+  `,
 ];
 
 /**
