@@ -182,12 +182,38 @@ GUI 与 CLI 都走 `*Task` 版本 —— 早先 GUI 的「刮削选中」直接�
 
 ## 无守护进程的并发规则
 
-GUI 与 CLI 是两个独立进程,共享一个库文件:
+GUI / CLI / 服务端 (`packages/server`) 是独立进程,共享一个库文件:
 
 1. 连接参数固定为 `journal_mode=wal` + `busy_timeout=5000` + `foreign_keys=on`(在 driver 里,不在业务代码)。
 2. 写操作必须在事务里(`begin` / `commit` / `rollback`),见 `core/src/tasks/scan.ts`。
 3. 长事务是禁止的:它会把 `busy_timeout` 吃光,让另一个进程的写失败。
 4. 遇到 `SQLITE_BUSY` / `SQLITE_LOCKED` 一律映射为退出码 3(可重试),不要包装成"内部错误"。
+5. **长任务互斥靠 `locks` 租约表**(schema v21,`packages/core/src/api/locks.ts`):桌面 / 服务端
+   同时开一个库时,`scan` / `organize` / `nfo sync` / `translate` / `scrape` 共用一把全局锁。
+   抢不到立刻 `EXIT.RETRYABLE`(退出码 3,HTTP 409);持有者每 15s 写 `heartbeat_at`,
+   60s 过期可接管(同机上 `owner_pid` 已不在则立刻可接管)。`openRuntime()` 里
+   `recoverInterrupted()` 之后跟一次 `releaseStaleLocks()` 兜底。为什么不用 `flock`:库常在
+   SMB/NFS 挂载上。
+
+## 传输无关的 service 层 (`packages/core/src/api/`)
+
+宿主只有三种:桌面 Electron 主进程、CLI、`packages/server`(ADR 0017)。业务只写一份:
+
+| 文件 | 内容 |
+|---|---|
+| `api/items.ts` `facets.ts` `capabilities.ts` `playback.ts` `media.ts` `transcode.ts` `hls.ts` `file-response.ts` `resource.ts` | 只读/播放 (P0),桌面内嵌 LAN 与服务端共用同一份 HTTP 处理器 |
+| `api/tasks.ts` | 任务型写操作 (P1):`scanStartApi` / `scrapePendingApi` / `scrapeCancelApi` / `translatePendingApi` / `translateCancelApi` / `nfoSyncApi` / `organizePreviewApi` / `organizeApplyApi` / `listTasksApi` / `getTaskDetailApi` / `stopTaskApi` / `retryTaskApi` |
+| `api/locks.ts` | 跨进程长任务租约 (`withLongTaskLock` / `cancelActiveLongTask` / `releaseStaleLocks`) |
+| `api/events.ts` | 7 个业务事件通道的 `{channel, payload}` 契约 + `ApiEventSink` |
+
+分层规矩:
+
+- service 只依赖 core, 只抛 `AppError`(退出码语义不变), 不出现 req/res。
+- 宿主差异通过 `TaskServiceDeps` 注入: 桌面的刮削/翻译走 Chromium 的 `browserFetch` + cookie 仓
+  (JavDB 302 会丢手工 Cookie 头), 服务端用 core 默认的 Node `HttpClient`;
+  事件出口 sink 桌面接 `webContents.send`(通道名在 `main.ts` 里字面出现,`tests/ipc-channels.test.ts` 守), 服务端接 SSE。
+- 桌面 IPC handler 只是薄壳: 参数解包 + 调 service + 原样返回; 通道名 / 入参 / 返回形状不变。
+- `packages/server` 不 import `apps/desktop`, `apps/desktop` 也不 import `packages/server`。
 
 ## 数据目录
 

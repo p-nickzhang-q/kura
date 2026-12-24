@@ -1,7 +1,8 @@
-# 服务端 (`packages/server`) — P0: 服务端骨架 + 只读播放
+# 服务端 (`packages/server`) — P0 只读播放 + P1 任务型写操作 / SSE / 租约
 
-> ADR 0017 的分期落地中的 **P0**：服务端常驻宿主 + 只读浏览/播放 + 访问 token 门槛。
-> 管理面（建库/扫描/刮削/整理/设置）、`/api/tasks`、SSE、跨进程租约在 P1/P2；Vue 双传输在 P3。
+> ADR 0017 的分期落地进度：**P0**（服务端骨头 + 只读浏览/播放 + token 门槛）与
+> **P1**（任务型写操作 + `/api/tasks` + SSE `/api/events` + 跨进程长任务锁 schema v21）。
+> 库管理/设置/映射表/影视域绑定等 P2 管理面、Vue 双传输 P3 还没做。
 > 为什么这样做见 [ADR 0017](../ADR/0017-服务端与网页版.md)。
 
 ## 它是什么
@@ -11,6 +12,9 @@
 - 传输无关的只读/播放能力在 `packages/core/src/api/`（service 层），桌面内嵌 LAN
   (`startLanServer`) 与 `packages/server` 共用同一份 HTTP 处理器 (`handleKuraRequest`)：
   路由、token 校验、Range/ETag、转码/HLS 参数、播放进度口径**只有一份实现**，桌面端行为不变。
+- 任务型写操作（scan / scrape / nfo sync / translate / organize / tasks）也在同一目录的
+  `api/tasks.ts`，桌面 IPC 与服务端路由都是它的薄壳；事件通过宿主注入的 sink 走
+  （桌面 `webContents.send`、服务端 SSE）；长任务互斥走 `api/locks.ts` 的跨进程租约。
 - 网页就是现有的内联 LAN 播放页（`LAN_PLAYER_PAGE`），含 PWA manifest / sw.js / 图标路由。
 - **Android App 零改动**：填 `http://<NAS>:48620` + token 即可（App 只认 baseUrl + token）。
 
@@ -49,7 +53,7 @@ KURA_DATA_DIR=/tmp/kura-data KURA_PORT=8080 node packages/server/dist/index.js
 - **公网明确不做**：仅局域网（含 Docker 网桥）；远程请套 VPN 或你自己的反代 + HTTPS。
   反代请配置 access log 不记 query（token 在 URL 里），页面响应已带 `Referrer-Policy: no-referrer`。
 
-## 路由（P0）
+## 路由（P0 只读播放）
 
 沿用现有 LAN 路径（`?token=` 或 Bearer 鉴权；未知/无 token 一律 404）：
 
@@ -70,8 +74,87 @@ KURA_DATA_DIR=/tmp/kura-data KURA_PORT=8080 node packages/server/dist/index.js
 | GET/HEAD | `/api/resource?name=<sha1>.<ext>` | 图片缓存资源（仅服务端；白名单 `^[a-f0-9]{8,64}\.(jpg\|jpeg\|png\|webp\|gif)$`，限定在 `dataDir/resources` 内） |
 | GET/HEAD | `/healthz` | **不鉴权**，只回 `{ok, version, schemaVersion}`，不含库内容/密钥/token |
 
-P0 没有的（后续期）：任何 GET 都不改库（唯一写入口 `POST /playback`）；没有 `/api/tasks`、SSE、
-租约、库/扫描/刮削/整理/设置等管理面写操作。
+P0 没有的（后续期）：任何 GET 都不改库（唯一写入口 `POST /playback`）；库/刮削来源/设置/影视域
+绑定等 P2 管理面写操作。
+
+## 路由（P1 任务型写操作 + SSE）
+
+全部是**服务端专属**（桌面内嵌 LAN 不新增这些路由，只读 + `POST /playback` 不变）。
+同样先鉴权再路由：无/错 token 一律 **404**（不泄露路由存在）。只接受 POST 的端点对
+`GET/HEAD` 回 **405 + `Allow: POST`**；`/api/tasks` 系列对 `POST` 回 405。任何 GET 都不改库。
+
+### 任务
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/tasks?limit=20` | 任务列表（最近 `limit` 条，1..200，默认 20）→ `{ tasks: TaskRow[] }` |
+| GET | `/api/tasks/:id?failureLimit=200` | 任务详情 + 失败项 → `{ task, failures }`（失败项来自任务 jsonl 日志，`limit` 1..1000） |
+| POST | `/api/tasks/:id/cancel` | 停止任务（= IPC `tasks:stop`）→ `{ stopped, reason }`；`queued` 直接改状态，`running` 只能中断**本进程**发起的那一个（别的宿主发起的回 400 并说明） |
+| POST | `/api/tasks/:id/retry` | 重跑历史任务（= IPC `tasks:retry`，body `{ onlyFailed?: boolean }`）→ `{ taskId, type, count }`。`onlyFailed` 读原任务 jsonl 里的失败番号只重跑那些；支持 `scrape.pending` / `scrape.keys` / `translate.pending` / `translate.items` / `nfo.sync`，其它类型回 400 |
+
+### 任务写入口
+
+返回形状与桌面同名 IPC handler 一致（同一份 service 函数）：
+
+| 方法 | 路径 | body | 对应 IPC / service |
+|---|---|---|---|
+| POST | `/api/scan` | `{ libraryId, force? }` | `scan:start` / `scanStartApi` → `ScanReport`（长任务锁「扫描」） |
+| POST | `/api/scrape` | `{ limit? }` | `scrape:pending` / `scrapePendingApi` → `ScrapePendingResult`（写一条 `scrape.pending` 任务行） |
+| POST | `/api/scrape/cancel` | — | `scrape:cancel` → `{ cancelled }` |
+| POST | `/api/nfo-sync` | `{ libraryId?, number?, numbers?, apply?, includeUnscraped?, writeOnly? }` | `nfo:sync` / `nfoSyncApi`（`apply` 不为 true 时干跑、不建任务行） |
+| POST | `/api/translate` | `{ limit? }` | `translate:pending` / `translatePendingApi`（未配置 LLM/未开翻译回 400 `NEEDS_INPUT`） |
+| POST | `/api/translate/cancel` | — | `translate:cancel` → `{ cancelled }` |
+| POST | `/api/organize/preview` | `{ libraryId }` | `organize:preview` / `organizePreviewApi`（只算计划，不改任何东西，不占锁） |
+| POST | `/api/organize/apply` | `{ libraryId, confirm: true }` | `organize:apply` / `organizeApplyApi` → `{ ...report, taskId }` |
+
+**`organize/apply` 必须显式 `confirm: true`**（HTTP 不弹窗；对应桌面那个确认弹窗，ADR 0002 决策 5）。
+缺 `confirm`、`confirm:false` 或 `confirm:"true"`（字符串）一律 **400**，不建任务行、不动磁盘。
+`preview` 与 `apply` 的计划出自同一份 `organize` / `organizeVideo`（同一个 `Plan`），不是两套算法。
+
+### 错误码映射
+
+所有错误体是 `{ error, code, exitCode, details? }`（`code` 是 `EXIT` 的名字，`exitCode` 是数值）：
+
+| `AppError` 退出码 | HTTP | 典型场景 |
+|---|---|---|
+| `USAGE` (2) | 400 | 参数非法、`confirm` 缺失、任务已结束还取消/重跑、任务类型不支持重跑 |
+| `NEEDS_INPUT` (4) | 400 | 未配置 LLM / 未开启翻译 |
+| `RETRYABLE` (3) | **409** | 另一个宿主（桌面版或另一个请求）正持有长任务锁 |
+| `NOT_FOUND` (5) | 404 | 库 / 任务不存在 |
+| `INTERNAL` (10) | 500 | bug |
+
+### SSE：`GET /api/events`
+
+- **一个流**，`text/event-stream`；每条业务事件是 `data: {"channel":"<通道>","payload":<原 payload>}\n\n`。
+- `channel` 沿用桌面现有的 **7 个业务推送通道**：`scan:event`、`scrape:progress`、
+  `translate:progress`、`nfo:progress`、`organize:progress`、`suggest:progress`、`bind:progress`。
+  `window:state` 是窗口状态、桌面专属，**不进 SSE**。
+- 鉴权：**EventSource 只能把 token 放 query**（`?token=`），所以这条路由按 query token 校验；
+  脚本也可以用 `Authorization: Bearer`。无/错 token 仍是 404。
+- 心跳：每 15s 一行注释 `: keepalive`（连上时先发 `: connected`）。
+  响应头带 `X-Accel-Buffering: no`（避免反代缓冲整条流）、`Cache-Control: no-store`、
+  `Referrer-Policy: no-referrer`。
+- 断连清理：客户端断开（socket close）时从订阅表里摘掉并清掉心跳定时器；服务关停时结束所有 SSE 连接。
+- **SSE 不靠内存补状态**：进度事件不落库；任务状态的真源是 `tasks` 表，重连后客户端调
+  `GET /api/tasks`（和 `GET /api/tasks/:id`）取快照即可补齐。
+- 事件 payload 里不含 token；服务端也不打印请求日志（URL 里带 token）。
+
+## 跨进程长任务锁（schema v21）
+
+桌面版与服务端（以后还有 CLI）可以同时开同一个 `kura.db`，而 `organize` 是唯一不可逆的动作。
+互斥靠 `locks(name pk, owner_pid, host, acquired_at, heartbeat_at)` 一张租约表（只在迁移里追加，v20→v21 幂等）：
+
+- **一把全局锁**：`name = 'long-task'`，`scan` / `organize` / `nfo sync` / `translate` / `scrape`
+  共用（与桌面原来那个进程内的 `exclusive()` 同语义，现在收进 `packages/core/src/api/locks.ts`）。
+- 抢不到立刻失败：`AppError(..., EXIT.RETRYABLE)`（退出码 3，HTTP 409）—— 不排队、不阻塞；
+  进程内第二个长任务沿用桌面原本文案 `已有任务在进行: <标签>` 与 `{ busy }`。
+- **心跳/过期**：持有者每 15s 写一次 `heartbeat_at`，超过 60s 没心跳可被别的进程接管；
+  同一台机器上 `owner_pid` 已经不在了也立刻算过期（崩了重启不用等 60 秒）。
+- 与 `tasks.owner_pid` / `recoverInterrupted` 协调：`openRuntime()` 迁移后先
+  `recoverInterrupted()`（把死进程的 `running` 任务行改成 `interrupted`），再
+  `releaseStaleLocks()` 清掉过期/死进程的租约。
+- 停止按钮：`cancelActiveLongTask` 中断本进程那个 `AbortController`；跨进程的任务停不了，
+  取消/停止接口会明说（400 `USAGE`）而不是假装成功。
 
 ## Docker
 
@@ -94,7 +177,8 @@ docker run --rm -v kura-data:/data kura-server:local cat /data/config.json
 
 ## 安全边界（须知）
 
-- 访问控制只有一把 token：拿到 token 的人拥有**完整权限**（P0 是只读 + 写播放进度；P1/P2 之后是完整管理权）。
+- 访问控制只有一把 token：拿到 token 的人拥有**完整权限**（P1 起：扫描/刮削/翻译/NFO 同步/
+  整理/取消与重跑任务；P2 之后是完整管理权）。
   没有账号、没有权限分级、没有审计追踪；**仅局域网**，不要把 48620 直接映射到公网。
 - token 在 URL 里：浏览器历史/书签/反代日志/屏幕分享都可能泄露；脚本优先用 `Authorization: Bearer`，
   反代不记 query，响应已带 `Referrer-Policy: no-referrer`。
@@ -103,7 +187,7 @@ docker run --rm -v kura-data:/data kura-server:local cat /data/config.json
 ## 验证
 
 ```bash
-bun test packages/core/tests/api.test.ts packages/server/tests
-bun test                                    # 全量离线
+bun test packages/core/tests/api.test.ts packages/core/tests/tasks-api.test.ts packages/server/tests
+bun test                                    # 全量离线 (含迁移 v21 / 锁 / SSE)
 pnpm typecheck                              # 含 packages/server/src
 ```
