@@ -1,4 +1,4 @@
-# Docker 构建只需要 workspace 清单 + packages/core/src + packages/server/src
+# Docker 构建需要 workspace 清单 + packages/core/src + packages/server/src + apps/desktop (渲染层产物)
 .git
 node_modules
 **/node_modules
@@ -8,7 +8,6 @@ dist-electron
 release
 **/release
 apps/android
-apps/desktop/src
 apps/desktop/build
 apps/desktop/release
 artifacts

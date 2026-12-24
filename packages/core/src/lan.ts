@@ -1871,13 +1871,23 @@ export async function handleKuraRequest(
   // 服务端同时认 /api/image 别名 (ADR 0017 决策 5 的 HTTP 版图片路径); 桌面内嵌保持只认 /image。
   const routePath = options.host === "server" && url.pathname === "/api/image" ? "/image" : url.pathname;
   const route = classifyLanRoute(routePath);
-  if (route.name === "page") {
+  const lanPagePath = (options.lanPagePath ?? "/").replace(/\/+$/, "") || "/";
+  const isLanPage =
+    lanPagePath === "/"
+      ? route.name === "page"
+      : url.pathname === lanPagePath || url.pathname === `${lanPagePath}/`;
+  if (isLanPage) {
     sendHtml(res, renderLanPlayerPage(token), head);
+    return;
+  }
+  if (route.name === "page") {
+    // 服务端把 `/` 让给 Vue 后, 旧的 `/` / `/index.html` 不再回 LAN 页
+    sendText(res, 404, "not found", head);
     return;
   }
   if (route.name === "manifest") {
     // manifest 里带当前 token 的 start_url, 所以和页面一样要求 token 且禁止缓存
-    const body = Buffer.from(JSON.stringify(buildLanManifest(token)), "utf8");
+    const body = Buffer.from(JSON.stringify(buildLanManifest(token, lanPagePath)), "utf8");
     res.writeHead(200, {
       "Content-Type": LAN_MANIFEST_CONTENT_TYPE,
       "Content-Length": String(body.byteLength),

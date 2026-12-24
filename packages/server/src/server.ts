@@ -3,12 +3,14 @@ import { AppError, EXIT, handleKuraRequest, type Runtime, type TaskServiceDeps }
 import { EventHub, type EventHubOptions } from "./events";
 import { classifyTaskRoute, handleTaskRoute } from "./routes";
 import { classifyAdminRoute, handleAdminRoute } from "./admin-routes";
+import { resolveWebDir, serveWebRequest } from "./web";
 
 /**
- * packages/server 的 HTTP 宿主 (ADR 0017 P0: 服务端骨架 + 只读播放)。
+ * packages/server 的 HTTP 宿主 (ADR 0017 P0–P3)。
  *
  * 路由能力全部来自 core 的传输无关 service + 共享 HTTP 处理器 (handleKuraRequest);
- * 这里只负责: 不鉴权的 /healthz、监听、以及把宿主身份/鉴权选项传给共享处理器。
+ * 这里只负责: 不鉴权的 /healthz、Vue 应用外壳静态托管 (`/`、`/assets/*`)、监听,
+ * 以及把宿主身份/鉴权选项传给共享处理器。
  * 不打印任何请求日志: URL 的 query 里带 token, 打印出来就是明文泄漏。
  */
 export interface KuraServerOptions {
@@ -20,6 +22,8 @@ export interface KuraServerOptions {
   events?: EventHub;
   /** 任务写操作的宿主依赖 (服务端默认: core 自建 Node HttpClient, sink 走 SSE)。 */
   taskDeps?: TaskServiceDeps;
+  /** Vue 构建产物目录 (默认 KURA_WEB_DIR / 仓库 apps/desktop/dist / 运行目录 web)。 */
+  webDir?: string | null;
 }
 
 export interface KuraServerInfo {
@@ -51,6 +55,7 @@ function sendHealthz(rt: Runtime, version: string, head: boolean, res: import("n
 export function createKuraServer(rt: Runtime, options: KuraServerOptions): Server {
   if (!options.token) throw new AppError("服务端缺少访问 token", EXIT.INTERNAL);
   const hub = options.events ?? new EventHub(options.sseKeepalive);
+  const webDir = resolveWebDir(options.webDir);
   return createServer((req, res) => {
     const method = (req.method ?? "GET").toUpperCase();
     const head = method === "HEAD";
@@ -62,60 +67,52 @@ export function createKuraServer(rt: Runtime, options: KuraServerOptions): Serve
       res.end();
       return;
     }
-    if (url.pathname === "/healthz") {
-      if (method !== "GET" && method !== "HEAD") {
-        res.writeHead(405, { Allow: "GET, HEAD", "Content-Length": "0" });
-        res.end();
-        return;
-      }
-      sendHealthz(rt, options.version, head, res);
-      return;
-    }
-    // ADR 0017 P1: 任务型写操作 + SSE (服务端专属, 桌面内嵌 LAN 不新增这些路由)。
-    const taskRoute = classifyTaskRoute(url.pathname);
-    if (taskRoute) {
-      void handleTaskRoute({ rt, token: options.token, hub, deps: options.taskDeps }, req, res, url, taskRoute).catch(() => {
-        if (!res.headersSent) {
-          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
-          res.end("internal error");
-        } else {
-          res.destroy();
-        }
-      });
-      return;
-    }
-    // ADR 0017 P2: 完整管理面 (库/设置/影视绑定/条目/待办/目录浏览)。
-    const adminRoute = classifyAdminRoute(url.pathname);
-    if (adminRoute) {
-      void handleAdminRoute(
-        { rt, token: options.token, version: options.version, hub, ...(options.taskDeps ? { deps: options.taskDeps } : {}) },
-        req,
-        res,
-        url,
-        adminRoute,
-      ).catch(() => {
-        if (!res.headersSent) {
-          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
-          res.end("internal error");
-        } else {
-          res.destroy();
-        }
-      });
-      return;
-    }
-    void handleKuraRequest(
-      rt,
-      { token: options.token, host: "server", allowBearer: true, resourceRoute: true },
-      req,
-      res,
-    ).catch(() => {
+    const fail = (): void => {
       if (!res.headersSent) {
         res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
         res.end("internal error");
       } else {
         res.destroy();
       }
-    });
+    };
+    void (async () => {
+      if (url.pathname === "/healthz") {
+        if (method !== "GET" && method !== "HEAD") {
+          res.writeHead(405, { Allow: "GET, HEAD", "Content-Length": "0" });
+          res.end();
+          return;
+        }
+        sendHealthz(rt, options.version, head, res);
+        return;
+      }
+      // ADR 0017 P3: Vue 构建产物托管在 `/` 与 `/assets/*` (应用外壳公开, 数据仍鉴权)。
+      if (await serveWebRequest(webDir, req, res, url)) return;
+      // ADR 0017 P1: 任务型写操作 + SSE (服务端专属, 桌面内嵌 LAN 不新增这些路由)。
+      const taskRoute = classifyTaskRoute(url.pathname);
+      if (taskRoute) {
+        await handleTaskRoute({ rt, token: options.token, hub, deps: options.taskDeps }, req, res, url, taskRoute);
+        return;
+      }
+      // ADR 0017 P2: 完整管理面 (库/设置/影视绑定/条目/待办/目录浏览)。
+      const adminRoute = classifyAdminRoute(url.pathname);
+      if (adminRoute) {
+        await handleAdminRoute(
+          { rt, token: options.token, version: options.version, hub, ...(options.taskDeps ? { deps: options.taskDeps } : {}) },
+          req,
+          res,
+          url,
+          adminRoute,
+        );
+        return;
+      }
+      // 旧 LAN / 只读播放路由保持原样, 只是 LAN 播放页让位到 `/lan`; manifest 随之指向它。
+      await handleKuraRequest(
+        rt,
+        { token: options.token, host: "server", allowBearer: true, resourceRoute: true, lanPagePath: "/lan" },
+        req,
+        res,
+      );
+    })().catch(fail);
   });
 }
 

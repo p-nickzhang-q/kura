@@ -509,14 +509,15 @@ export function lanManifestHref(token: string): string {
  * 动态 manifest (纯函数): start_url 必须把 token 带上, 否则从桌面图标启动后页面拿不到库。
  * token 是 base64url, 仍然 encodeURIComponent 兜底, 不手工拼字符串。
  */
-export function buildLanManifest(token: string): LanWebManifest {
+export function buildLanManifest(token: string, pagePath: string = "/"): LanWebManifest {
+  const base = pagePath === "/" ? "/" : pagePath.replace(/\/+$/, "");
   return {
     name: "Kura",
     short_name: "Kura",
     description: "Kura 局域网远程播放",
     lang: "zh-CN",
     dir: "ltr",
-    start_url: `/?token=${encodeURIComponent(token)}`,
+    start_url: `${base}?token=${encodeURIComponent(token)}`,
     scope: "/",
     id: "/",
     display: "standalone",

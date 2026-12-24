@@ -61,7 +61,15 @@ describe("服务端 HTTP: /healthz / token 门槛 / 只读播放", () => {
       [videoPath, library.id, "ABC-001", videoBytes.byteLength, 1],
     );
     fileId = rt.db.get<{ id: number }>("select rowid as id from media_files where number = 'ABC-001'")!.id;
-    info = await startKuraServer(rt, { token: TOKEN, version: VERSION, port: 0, host: "127.0.0.1" });
+    // P3: 服务端 `/` 托管 Vue 构建产物, LAN 播放页迁到 `/lan`; 测试放一份最小 dist 壳
+    const webDir = join(root, "web");
+    await mkdir(join(webDir, "assets"), { recursive: true });
+    await writeFile(
+      join(webDir, "index.html"),
+      '<!doctype html><html><head><script type="module" crossorigin src="./assets/index-test.js"></script></head><body><div id="app"></div></body></html>',
+    );
+    await writeFile(join(webDir, "assets", "index-test.js"), 'console.log("kura-shell");');
+    info = await startKuraServer(rt, { token: TOKEN, version: VERSION, port: 0, host: "127.0.0.1", webDir });
     base = `http://127.0.0.1:${info.port}`;
   });
 
@@ -97,8 +105,8 @@ describe("服务端 HTTP: /healthz / token 门槛 / 只读播放", () => {
 
   test("无 token / 错 token 对非 healthz 一律 404 (含 /playback 与写方法)", async () => {
     const routes: [string, RequestInit?][] = [
-      ["/"],
-      ["/index.html"],
+      ["/lan"],
+      ["/lan/"],
       ["/manifest.webmanifest"],
       ["/api/items"],
       ["/api/item?key=ABC-001"],
@@ -302,8 +310,17 @@ describe("服务端 HTTP: /healthz / token 门槛 / 只读播放", () => {
     expect(watched.resume).toBeNull();
   });
 
-  test("LAN 页 / manifest / PWA 资产可取; 转码与 HLS 路由鉴权后按预期报错", async () => {
-    const page = await fetch(`${base}${auth("/")}`);
+  test("LAN 页 / manifest / PWA 资产可取; Vue 壳在 `/` 公开; 转码与 HLS 路由鉴权后按预期报错", async () => {
+    const shell = await fetch(`${base}/`);
+    expect(shell.status).toBe(200);
+    expect(shell.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(shell.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(await shell.text()).toContain("./assets/index-test.js");
+    const shellAsset = await fetch(`${base}/assets/index-test.js`);
+    expect(shellAsset.status).toBe(200);
+    expect(await shellAsset.text()).toContain("kura-shell");
+
+    const page = await fetch(`${base}${auth("/lan")}`);
     expect(page.status).toBe(200);
     expect(page.headers.get("content-type")).toBe("text/html; charset=utf-8");
     expect(page.headers.get("content-security-policy")).toContain("worker-src 'self'");
@@ -317,7 +334,7 @@ describe("服务端 HTTP: /healthz / token 门槛 / 只读播放", () => {
     expect(manifestRes.headers.get("content-type")).toBe("application/manifest+json; charset=utf-8");
     const manifest = (await manifestRes.json()) as { name: string; start_url: string };
     expect(manifest.name).toBe("Kura");
-    expect(manifest.start_url).toBe(`/?token=${encodeURIComponent(TOKEN)}`);
+    expect(manifest.start_url).toBe(`/lan?token=${encodeURIComponent(TOKEN)}`);
 
     // 非法 mode / 非法分片序号在路由层直接 400; 未登记 id 404 (不依赖 ffmpeg)
     expect((await fetch(`${base}${auth(`/transcode/${fileId}?mode=weird`)}`)).status).toBe(400);
@@ -374,7 +391,7 @@ describe("服务端 HTTP: /healthz / token 门槛 / 只读播放", () => {
 
     // 页面 HTML: 同一 token 下逐字节一致 (各自 URL 里的 token 替换成同一串后比较)
     const desktopPage = await (await fetch(`${lanBase}${auth("/", lanToken)}`)).text();
-    const serverPage = await (await fetch(`${base}${auth("/")}`)).text();
+    const serverPage = await (await fetch(`${base}${auth("/lan")}`)).text();
     expect(serverPage.replaceAll(encodeURIComponent(TOKEN), "TOKEN")).toBe(
       desktopPage.replaceAll(encodeURIComponent(lanToken), "TOKEN"),
     );

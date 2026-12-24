@@ -3,7 +3,8 @@
 #   docker compose -f packages/server/docker-compose.yml up -d --build
 #   curl http://127.0.0.1:48620/healthz
 #
-# 访问地址: http://<NAS 地址>:48620/?token=<访问 token>
+# 访问地址 (网页版, P3): http://<NAS 地址>:48620/?token=<访问 token>
+# 旧内联 LAN 播放页 / 手机 PWA: http://<NAS 地址>:48620/lan?token=<访问 token>
 # token 读取方式 (用户自己看, 不是程序回显):
 #   查看生成的 token: docker exec kura-server cat /data/config.json
 #   (或取消下面 KURA_TOKEN 的注释, 由环境变量提供; 环境变量优先于 config.json)

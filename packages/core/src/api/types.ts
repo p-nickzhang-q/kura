@@ -23,4 +23,9 @@ export interface KuraRequestOptions {
   allowBearer?: boolean;
   /** 是否额外开放 `GET /api/resource?name=` (服务端; 桌面内嵌 LAN 路由保持原样)。 */
   resourceRoute?: boolean;
+  /**
+   * 播放页路径 (ADR 0017 P3): 桌面内嵌 LAN 仍在 `/`, 服务端把 LAN 页挂到 `/lan`
+   * 以让出 `/` 给 Vue 构建产物; manifest 的 start_url 随之使用同一路径。
+   */
+  lanPagePath?: string;
 }
