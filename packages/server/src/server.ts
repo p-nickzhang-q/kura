@@ -2,6 +2,7 @@ import { createServer, type Server } from "node:http";
 import { AppError, EXIT, handleKuraRequest, type Runtime, type TaskServiceDeps } from "@kura/core";
 import { EventHub, type EventHubOptions } from "./events";
 import { classifyTaskRoute, handleTaskRoute } from "./routes";
+import { classifyAdminRoute, handleAdminRoute } from "./admin-routes";
 
 /**
  * packages/server 的 HTTP 宿主 (ADR 0017 P0: 服务端骨架 + 只读播放)。
@@ -74,6 +75,25 @@ export function createKuraServer(rt: Runtime, options: KuraServerOptions): Serve
     const taskRoute = classifyTaskRoute(url.pathname);
     if (taskRoute) {
       void handleTaskRoute({ rt, token: options.token, hub, deps: options.taskDeps }, req, res, url, taskRoute).catch(() => {
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
+          res.end("internal error");
+        } else {
+          res.destroy();
+        }
+      });
+      return;
+    }
+    // ADR 0017 P2: 完整管理面 (库/设置/影视绑定/条目/待办/目录浏览)。
+    const adminRoute = classifyAdminRoute(url.pathname);
+    if (adminRoute) {
+      void handleAdminRoute(
+        { rt, token: options.token, version: options.version, hub, ...(options.taskDeps ? { deps: options.taskDeps } : {}) },
+        req,
+        res,
+        url,
+        adminRoute,
+      ).catch(() => {
         if (!res.headersSent) {
           res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" });
           res.end("internal error");

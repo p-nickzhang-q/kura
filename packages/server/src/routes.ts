@@ -6,6 +6,7 @@ import {
   exitCodeName,
   getTaskDetailApi,
   isValidLanToken,
+  taskFailuresApi,
   listTasksApi,
   nfoSyncApi,
   organizeApplyApi,
@@ -40,6 +41,7 @@ export type TaskRoute =
   | { name: "events" }
   | { name: "tasks-list" }
   | { name: "tasks-detail"; id: number | null }
+  | { name: "tasks-failures"; id: number | null }
   | { name: "tasks-cancel"; id: number | null }
   | { name: "tasks-retry"; id: number | null }
   | { name: "scan" }
@@ -57,6 +59,8 @@ export function classifyTaskRoute(pathname: string): TaskRoute | null {
   if (pathname === "/api/tasks") return { name: "tasks-list" };
   const detail = /^\/api\/tasks\/([^/]+)$/.exec(pathname);
   if (detail) return { name: "tasks-detail", id: parseTaskId(detail[1]!) };
+  const failures = /^\/api\/tasks\/([^/]+)\/failures$/.exec(pathname);
+  if (failures) return { name: "tasks-failures", id: parseTaskId(failures[1]!) };
   const cancel = /^\/api\/tasks\/([^/]+)\/cancel$/.exec(pathname);
   if (cancel) return { name: "tasks-cancel", id: parseTaskId(cancel[1]!) };
   const retry = /^\/api\/tasks\/([^/]+)\/retry$/.exec(pathname);
@@ -339,6 +343,17 @@ export async function handleTaskRoute(
       const id = requireTaskId(route.id);
       const failureLimit = clampInt(url.searchParams.get("failureLimit"), 200, 1, 1000);
       sendJson(res, 200, getTaskDetailApi(ctx.rt, { id, failureLimit }));
+      return;
+    }
+
+    if (route.name === "tasks-failures") {
+      if (method !== "GET" && method !== "HEAD") {
+        sendMethodNotAllowed(res, "GET, HEAD");
+        return;
+      }
+      const id = requireTaskId(route.id);
+      const limit = clampInt(url.searchParams.get("limit"), 200, 1, 1000);
+      sendJson(res, 200, taskFailuresApi(ctx.rt, { id, limit }));
       return;
     }
 
