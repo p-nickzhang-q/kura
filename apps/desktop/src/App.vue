@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { refreshCapabilities } from "./api/capabilities";
 import { KURA_API_KEY } from "./api/context";
 import type { KuraCapabilities } from "./api/types";
 import { setStoredToken } from "./api/token";
@@ -834,13 +835,16 @@ async function refreshAll(): Promise<void> {
   errors.value = [];
   // 这几个互不依赖, 一起发。原来是一条一条 await: 切库要排队走完 7 个 IPC,
   // 每个几十毫秒, 累计起来就是"点了没反应"的那半秒。
-  const [nextInfo, nextConfig, nextLibraries, nextTasks, nextLanPlay] = await Promise.all([
+  const [nextInfo, nextConfig, nextLibraries, nextTasks, nextLanPlay, nextCaps] = await Promise.all([
     step("读取状态", () => api.info()),
     step("读取配置", () => api.configGet()),
     step("读取媒体库", () => api.libraries()),
     step("读取任务", () => api.tasks(20)),
     step("读取手机播放状态", () => api.lanPlayStatus()),
+    // 库新增/移除/改名/重定位/只索引开关都会改变服务端能否整理, 不能只在启动时拉一次。
+    refreshCapabilities(api),
   ]);
+  if (nextCaps) caps.value = nextCaps;
   info.value = nextInfo ?? info.value;
   config.value = nextConfig ?? config.value;
   lanPlay.value = nextLanPlay ?? lanPlay.value;

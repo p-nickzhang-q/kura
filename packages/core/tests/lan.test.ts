@@ -1869,6 +1869,17 @@ describe("PWA: 图标、manifest 与公开静态路由", () => {
     expect(classifyLanRoute("/icons/icon-192.png")).toEqual({ name: "not-found" });
   });
 
+  test("服务端宿主页面用服务端口径说明; 桌面内嵌保持电脑端原文", () => {
+    const desktop = renderLanPlayerPage("tok");
+    expect(desktop).toContain("只读访问电脑端 Kura 媒体库，退出电脑端即断开。");
+
+    const server = renderLanPlayerPage("tok", "server");
+    expect(server).toContain("只读访问 Kura 媒体库，服务端关闭即断开。");
+    expect(server).not.toContain("电脑端");
+    expect(server).not.toContain("__MANIFEST_HREF__");
+    expect(server).toContain(`<link rel="manifest" href="/manifest.webmanifest?token=tok">`);
+  });
+
   test("页头含 manifest/meta/图标, 且只在安全上下文注册 Service Worker", () => {
     const token = generateLanToken();
     const html = renderLanPlayerPage(token);

@@ -80,6 +80,7 @@ import {
   capabilitiesApi,
   recordPlaybackApi,
   resolveResourceFile,
+  type ApiHost,
   type CopyStreamArgsInput,
   type HlsSegmentArgsInput,
   type KuraRequestOptions,
@@ -1880,7 +1881,7 @@ export async function handleKuraRequest(
       ? route.name === "page"
       : url.pathname === lanPagePath || url.pathname === `${lanPagePath}/`;
   if (isLanPage) {
-    sendHtml(res, renderLanPlayerPage(token), head);
+    sendHtml(res, renderLanPlayerPage(token, options.host ?? "desktop"), head);
     return;
   }
   if (route.name === "page") {
@@ -2007,11 +2008,33 @@ function escapeHtmlAttr(value: string): string {
 }
 
 /**
+ * 服务端宿主下的页面文案: 服务端是常驻服务, 不是随桌面退出的「电脑端」。
+ * 桌面内嵌 LAN 保留原文; 只替换说明/报错措辞, 页面结构、脚本与路由行为完全一致。
+ */
+const SERVER_PAGE_COPY: ReadonlyArray<readonly [string, string]> = [
+  ["只读访问电脑端 Kura 媒体库，退出电脑端即断开。", "只读访问 Kura 媒体库，服务端关闭即断开。"],
+  ["请先在电脑端的 Kura 里扫描、刮削，再回来刷新。", "请先在 Kura 服务端里扫描、刮削，再回来刷新。"],
+  [
+    "请确认电脑端 Kura 还开着、手机和电脑在同一 Wi-Fi。",
+    "请确认 Kura 服务端还开着、手机和 Kura 在同一网络。",
+  ],
+  [
+    "电脑端未找到 ffmpeg，无法转码播放；可复制直链用 VLC / MX。",
+    "服务端未找到 ffmpeg，无法转码播放；可复制直链用 VLC / MX。",
+  ],
+  ["检查电脑端 Kura 是否还开着。", "检查 Kura 服务端是否还开着。"],
+];
+
+/**
  * 渲染播放页: 把 manifest 占位符替换成带当前 token 的地址 (纯函数, 便于单测)。
  * 页面本身只由这里产出, 缓存的是静态模板, 不把 token 拼进任何缓存键。
  */
-export function renderLanPlayerPage(token: string): string {
-  return LAN_PLAYER_PAGE.replace("__MANIFEST_HREF__", escapeHtmlAttr(lanManifestHref(token)));
+export function renderLanPlayerPage(token: string, host: ApiHost = "desktop"): string {
+  let page = LAN_PLAYER_PAGE;
+  if (host === "server") {
+    for (const [from, to] of SERVER_PAGE_COPY) page = page.replaceAll(from, to);
+  }
+  return page.replace("__MANIFEST_HREF__", escapeHtmlAttr(lanManifestHref(token)));
 }
 
 const LAN_PLAYER_PAGE = `<!doctype html>

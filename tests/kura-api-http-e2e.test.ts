@@ -60,6 +60,11 @@ describe("KuraApi http 端到端 (真 listener)", () => {
     expect(library!.root).toBe(mediaRoot);
     expect((await api.libraries()).map((row) => row.id)).toEqual([library!.id]);
 
+    // 建库后重新拉能力位: 不再停在启动时的「还没有媒体库」。
+    const capsAfterAdd = await api.capabilities();
+    expect(capsAfterAdd.organizeAvailable).toBe(true);
+    expect(capsAfterAdd.organizeReason).toBeNull();
+
     const listing = await api.fsList(mediaRoot);
     expect(listing.path).toBe(mediaRoot);
     expect(listing.dirs.map((entry) => entry.name)).toEqual(["ABC-001"]);

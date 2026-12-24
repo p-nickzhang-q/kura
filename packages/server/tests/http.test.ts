@@ -389,12 +389,24 @@ describe("服务端 HTTP: /healthz / token 门槛 / 只读播放", () => {
     expect(serverImage.headers.get("etag")).toBe(desktopImage.headers.get("etag"));
     expect(Buffer.from(await serverImage.arrayBuffer()).equals(Buffer.from(await desktopImage.arrayBuffer()))).toBe(true);
 
-    // 页面 HTML: 同一 token 下逐字节一致 (各自 URL 里的 token 替换成同一串后比较)
+    // 页面 HTML: 同一套模板, 只有宿主专属文案不同; 桌面内嵌保持原「电脑端」说明,
+    // 服务端 /lan 用服务端口径且不出现「电脑端」。
     const desktopPage = await (await fetch(`${lanBase}${auth("/", lanToken)}`)).text();
     const serverPage = await (await fetch(`${base}${auth("/lan")}`)).text();
-    expect(serverPage.replaceAll(encodeURIComponent(TOKEN), "TOKEN")).toBe(
-      desktopPage.replaceAll(encodeURIComponent(lanToken), "TOKEN"),
-    );
+    expect(desktopPage).toContain("只读访问电脑端 Kura 媒体库，退出电脑端即断开。");
+    expect(serverPage).toContain("只读访问 Kura 媒体库，服务端关闭即断开。");
+    expect(serverPage).not.toContain("电脑端");
+    const serverAsDesktop = serverPage
+      .replaceAll(encodeURIComponent(TOKEN), "TOKEN")
+      .replaceAll("只读访问 Kura 媒体库，服务端关闭即断开。", "只读访问电脑端 Kura 媒体库，退出电脑端即断开。")
+      .replaceAll("请先在 Kura 服务端里扫描、刮削，再回来刷新。", "请先在电脑端的 Kura 里扫描、刮削，再回来刷新。")
+      .replaceAll("请确认 Kura 服务端还开着、手机和 Kura 在同一网络。", "请确认电脑端 Kura 还开着、手机和电脑在同一 Wi-Fi。")
+      .replaceAll(
+        "服务端未找到 ffmpeg，无法转码播放；可复制直链用 VLC / MX。",
+        "电脑端未找到 ffmpeg，无法转码播放；可复制直链用 VLC / MX。",
+      )
+      .replaceAll("检查 Kura 服务端是否还开着。", "检查电脑端 Kura 是否还开着。");
+    expect(serverAsDesktop).toBe(desktopPage.replaceAll(encodeURIComponent(lanToken), "TOKEN"));
   });
 
   test("有 ffmpeg/ffprobe 时: 服务端 HLS playlist 与分片可直接播放 (与桌面同一套实现)", async () => {
