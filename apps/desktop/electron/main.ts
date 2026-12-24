@@ -31,6 +31,7 @@ import {
   openTranslator,
   proxyCandidates,
   resolveProxy,
+  resolveRealPath,
   probeTranslator,
   resolveLlm,
   translateEnabled,
@@ -117,9 +118,63 @@ import {
   type Runtime,
   type ApiEvent,
   type ApiEventChannel,
-  type ApiEventSink,
   type JsonValue,
   type TaskServiceDeps,
+  type ApiEventSink,
+  appInfoApi,
+  configGetApi,
+  configSetApi,
+  dmmTestApi,
+  fileBindApi,
+  fileBindLocalApi,
+  fileBindManyApi,
+  fileDirsApi,
+  fileSetSeasonApi,
+  fileUnrecognizedApi,
+  filesUnparsedApi,
+  itemDirsApi,
+  itemEpisodesApi,
+  itemFacetsApi,
+  itemFavoriteApi,
+  itemFilesApi,
+  itemGetApi,
+  itemKeysApi,
+  itemListApi,
+  itemMergeApi,
+  itemRebindApi,
+  itemRetypeApi,
+  itemRetypeDetectApi,
+  itemSpreadSeasonsApi,
+  itemUnbindApi,
+  itemUpdateApi,
+  libraryAddApi,
+  libraryCleanupApi,
+  libraryListApi,
+  libraryRelocateApi,
+  libraryRemoveApi,
+  libraryRenameApi,
+  libraryReorderApi,
+  libraryRepairPathsApi,
+  librarySetOrganizeApi,
+  librarySetTemplateApi,
+  llmTestApi,
+  nfoRecoverApi,
+  proxyTestApi,
+  resourceFetchApi,
+  scrapeKeysApi,
+  scrapeShowApi,
+  taskFailuresApi,
+  todoCleanupApi,
+  todoCountsApi,
+  todoFlagsApi,
+  todoRecoverApi,
+  tmdbSearchApi,
+  tmdbSuggestApi,
+  tmdbTestApi,
+  translateItemsApi,
+  updateCheckApi,
+  type CoverTarget,
+  type ItemAdminDeps,
   cancelActiveLongTask,
   listTasksApi,
   nfoSyncApi,
@@ -167,6 +222,7 @@ let settings: Settings = {
   lanPlay: false,
   lanToken: "",
   serverToken: "",
+  pathMappings: [],
 };
 
 /** 手机局域网播放: 只在主进程里跑的只读 HTTP 服务 (ADR 0012)。 */
@@ -746,8 +802,9 @@ function registerProtocols(): void {
   // 库目录里的现成图片 (不是 Kura 下载的): 只允许读库根目录下的图片文件。
   protocol.handle("kura-file", async (request) => {
     const raw = decodeURIComponent(new URL(request.url).pathname.replace(/^\//, ""));
-    const target = resolve(raw);
-    const roots = listLibraries(mustRuntime().db).map((library) => resolve(library.root));
+    const rt = mustRuntime();
+    const target = resolveRealPath(rt, resolve(raw));
+    const roots = listLibraries(rt.db).flatMap((library) => [resolve(library.root), resolve(resolveRealPath(rt, library.root))]);
     const inside = roots.some((root) => target === root || target.startsWith(root + sep));
     const isImage = /\.(jpe?g|png|webp|gif)$/i.test(target);
     if (!inside || !isImage) return new Response("forbidden", { status: 403 });
@@ -835,7 +892,17 @@ const desktopTaskDeps = (): TaskServiceDeps => ({
   translator: buildTranslator,
   fixturesDir,
   sink: desktopSink,
+  http: createHttp,
+  tmdb: async () => tmdbClient(mustRuntime()),
 });
+
+/** 条目列表/详情的图片 URL 仍走桌面自定义协议 (与改动前逐字一致)。 */
+function desktopImageUrl(target: CoverTarget): string {
+  if (target.source === "resource") return versioned("kura-res", target.path, target.mtime);
+  return versioned("kura-file", target.path, target.mtime ?? statMtime(target.path));
+}
+
+const desktopItemDeps = (): ItemAdminDeps => ({ ...desktopTaskDeps(), imageUrl: desktopImageUrl });
 
 /**
  * 同一时刻只允许一个长任务: 扫描与整理并发只会互相拖慢, 进度条也没法用。
@@ -939,32 +1006,9 @@ function registerIpc(): void {
     });
   };
 
-  handle("app:info", () => {
-    const rt = mustRuntime();
-    const counts = rt.db.get<{ items: number; files: number; libraries: number }>(
-      "select (select count(*) from items) as items, (select count(*) from media_files) as files, (select count(*) from libraries) as libraries",
-    );
-    return {
-      version: app.getVersion(),
-      dataDir: rt.paths.dataDir,
-      dbRuntime: rt.dbInfo.runtime,
-      schemaVersion: rt.schemaVersion,
-      libraries: counts?.libraries ?? 0,
-      items: counts?.items ?? 0,
-      mediaFiles: counts?.files ?? 0,
-      fixturesDir,
-      dmmConfigured: isDmmConfigured(resolveDmmEnv(settings)),
-      tmdbConfigured: Boolean(resolveTmdbEnv(settings).apiKey),
-      llmConfigured: Boolean(resolveLlm(settings)),
-      translate: translateEnabled(settings),
-      pendingTranslation: translateEnabled(settings) ? countPendingTranslation(rt) : 0,
-      translation: translateEnabled(settings) ? translationStats(rt) : null,
-      dimensions: DIMENSIONS,
-      sources: sourceRegistry()
-        .list()
-        .map((source) => ({ id: source.id, label: source.label, ...sourceAvailability(source) })),
-    };
-  });
+  handle("app:info", () =>
+    appInfoApi(mustRuntime(), { version: app.getVersion(), fixturesDir, deps: desktopTaskDeps() }),
+  );
 
   // 顺带告诉界面"库根还在不在": 移动硬盘拔了/换了盘时, 侧栏能立刻显示出来,
   // 而不是等人点了扫描才看到"文件全消失"。
@@ -974,7 +1018,7 @@ function registerIpc(): void {
    * 产物未签名, 自动更新在 Windows 上体验很差(每次装都要点"仍要运行"), 所以这里只
    * 回答问题"线上有没有比我新的", 下载由人点发布页。**只在用户点按钮时调用**。
    */
-  handle("update:check", () => checkUpdate({ current: app.getVersion(), fetch: browserFetch }));
+  handle("update:check", () => updateCheckApi(mustRuntime(), { version: app.getVersion(), fetchImpl: browserFetch }));
 
   // 库根在不在 —— 异步 + 超时。
   //
@@ -984,11 +1028,7 @@ function registerIpc(): void {
   // 界面不会陪着一起等。
   // 复用可达性缓存, 不再单独探盘 —— 否则启动时 libraries / items / todo 各探一轮,
   // 侧栏、列表、待办三处各自白等 1 秒。
-  handle("library:list", async () => {
-    const rt = mustRuntime();
-    const reachable = await reachableLibraryIds(rt);
-    return listLibraries(rt.db).map((library) => ({ ...library, rootMissing: !reachable.has(library.id) }));
-  });
+  handle("library:list", () => libraryListApi(mustRuntime()));
 
   handle("library:add", async (_event, input: { domain?: string } = {}) => {
     const result = await dialog.showOpenDialog({ properties: ["openDirectory"] });
@@ -996,51 +1036,19 @@ function registerIpc(): void {
     const root = result.filePaths[0];
     // 域决定识别方式、来源与模板; 建库时落定, 之后不可改 (ADR 0008 决策 2)
     const domain = isLibraryDomain(input.domain) ? input.domain : "av";
-    const library = createLibrary(mustRuntime().db, { name: basename(root), root, domain });
+    const library = await libraryAddApi(mustRuntime(), { root, domain });
     forgetLibraryReachability();
     return library;
   });
 
   // ── 影视域 ────────────────────────────────────────────────────────────────
-  handle(
-    "file:dirs",
-    (
-      _event,
-      input: { libraryId?: number; limit?: number; offset?: number; kind?: "tv" | "movie" } = {},
-    ) => {
-    const rt = mustRuntime();
-    const options = { libraryId: input.libraryId ?? undefined, ...(input.kind ? { kind: input.kind } : {}) };
-    const kinds = countBindableKinds(rt, { libraryId: input.libraryId ?? undefined });
-    return {
-      dirs: listBindableDirs(rt, { ...options, limit: input.limit ?? 100, offset: input.offset ?? 0 }),
-      // total 是"当前筛选下的总数"(分页用); tv/movie 是两种候选各自的总数(筛选按钮上的数字)
-      total: countBindableDirs(rt, options),
-      tv: kinds.tv,
-      movie: kinds.movie,
-    };
-    },
+  handle("file:dirs", (_event, input: { libraryId?: number; limit?: number; offset?: number; kind?: "tv" | "movie" } = {}) =>
+    fileDirsApi(mustRuntime(), input),
   );
 
-  handle("tmdb:test", async (_event, probeId?: number) => {
-    const rt = mustRuntime();
-    const tmdb = await tmdbClient(rt);
-    if (!tmdb) return { ok: false, status: "missing-key", error: "未配置 TMDB API key" };
-    const id = Number.isInteger(probeId) && Number(probeId) > 0 ? Number(probeId) : 1399;
-    try {
-      // seasons: [] → 只发一次请求; 验 key + 语言 + 网络三件事
-      const show = await tmdb.show(id, { seasons: [] });
-      return show
-        ? { ok: true, status: "ok", probe: id, title: show.fields.title ?? null, originalTitle: show.originalTitle }
-        : { ok: false, status: "empty", probe: id, error: "TMDB 没有这个 id" };
-    } catch (err) {
-      return {
-        ok: false,
-        status: err instanceof AppError ? exitCodeName(err.exitCode) : "ERROR",
-        probe: id,
-        error: err instanceof Error ? err.message : String(err),
-      };
-    }
-  });
+  handle("tmdb:test", async (_event, probeId?: number) =>
+    tmdbTestApi(mustRuntime(), { ...(probeId !== undefined ? { probeId } : {}), deps: desktopTaskDeps() }),
+  );
 
   /**
    * 批量建议: 只搜不写库 —— 绑哪个由人确认 (ADR 0008 决策 4)。
@@ -1050,79 +1058,26 @@ function registerIpc(): void {
    */
   handle(
     "tmdb:suggest",
-    async (
-      _event,
-      input: { libraryId?: number; kind?: "tv" | "movie"; dirs?: string[]; ai?: boolean } = {},
-    ) =>
-    exclusive("找绑定建议", async (signal) => {
-      const rt = mustRuntime();
-      const tmdb = await tmdbClient(rt);
-      if (!tmdb) return { suggestions: [], taskId: null, error: "未配置 TMDB API key（设置页填写）" };
-      // AI 别名补搜(ADR 0010): 只对 0 命中的候选问模型, 它给的名字仍然要过 TMDB
-      // 是否补别名由**设置**决定(ADR 0010): 默认开, 但只在配了 LLM 时才真的跑。
-      // 关掉 = 只用正则抽出来的名字搜 TMDB, 一次模型调用都不发。
-      const wantAliases = settings.suggestAliases !== false;
-      const aliases = wantAliases ? await openAliasEngine(rt, createHttp(), resolveLlm(settings)) : null;
-      const { task, result } = await suggestBindingsTask(
-        rt,
-        {
-          tmdb,
-          ...(aliases ? { aliases } : {}),
-          libraryId: input.libraryId ?? undefined,
-          ...(input.kind ? { kind: input.kind } : {}),
-          ...(input.dirs && input.dirs.length > 0 ? { dirs: input.dirs } : {}),
-          limit: 100,
-          onProgress: (progress) => win?.webContents.send("suggest:progress", progress),
-        },
-        signal,
-      );
-      return { suggestions: result ?? [], taskId: task.id, error: null, cancelled: signal.aborted };
-    }),
+    async (_event, input: { libraryId?: number; kind?: "tv" | "movie"; dirs?: string[]; ai?: boolean } = {}) =>
+      tmdbSuggestApi(mustRuntime(), { ...input, deps: desktopTaskDeps() }),
   );
 
-  // 一次绑多个目录: 逐个绑 + 顺手刮, 一个失败不中断整批
-  /**
-   * 一次绑多个目录 + 顺手刮: 走任务队列, 所以「任务」页能看到跑到第几个、哪几个失败、能停。
-   * 绑定不可逆(文件从此归属某个 TMDB 条目), 更该留痕。
-   */
+  // 一次绑多个目录 + 顺手刮: 走任务队列, 所以「任务」页能看到跑到第几个、哪几个失败、能停。
+  // 绑定不可逆(文件从此归属某个 TMDB 条目), 更该留痕。
   handle(
     "file:bind-many",
     async (_event, input: { libraryId: number; items: { dir: string; key: string; paths?: string[] }[] }) =>
-      exclusive("绑定并刮削", async (signal) => {
-        const rt = mustRuntime();
-        const tmdb = await tmdbClient(rt);
-        const { task, results } = await bindManyTask(
-          rt,
-          {
-            libraryId: input.libraryId,
-            items: input.items,
-            tmdb,
-            saveImages: rt.settings.saveImages !== false,
-          },
-          signal,
-          (progress) => win?.webContents.send("bind:progress", progress),
-        );
-        return { results, taskId: task.id, cancelled: signal.aborted };
-      }),
+      fileBindManyApi(mustRuntime(), { ...input, deps: desktopTaskDeps() }),
   );
 
-  handle("tmdb:search", async (_event, input: { kind: "tv" | "movie"; query: string }) => {
-    const rt = mustRuntime();
-    const tmdb = await tmdbClient(rt);
-    if (!tmdb) throw new Error("未配置 TMDB API key（设置页填写，或环境变量 KURA_TMDB_API_KEY）");
-    return tmdb.search(input.kind, input.query.trim());
-  });
+  handle("tmdb:search", async (_event, input: { kind: "tv" | "movie"; query: string }) =>
+    tmdbSearchApi(mustRuntime(), { kind: input.kind, query: input.query, deps: desktopTaskDeps() }),
+  );
 
   // 影视库的未识别**树**: 目录一层 + 文件一层, 两种粒度都能绑/手动加入
-  handle("file:unrecognized", (_event, input: { libraryId?: number; limit?: number }) => {
-    const rt = mustRuntime();
-    return {
-      dirs: listUnrecognizedDirs(rt, {
-        ...(input?.libraryId !== undefined ? { libraryId: input.libraryId } : {}),
-        ...(input?.limit !== undefined ? { limit: input.limit } : {}),
-      }),
-    };
-  });
+  handle("file:unrecognized", (_event, input: { libraryId?: number; limit?: number }) =>
+    fileUnrecognizedApi(mustRuntime(), input ?? {}),
+  );
 
   /**
    * 待办页的数字, 分两次取: 便宜的立刻回, 贵的(要读磁盘)随后补。
@@ -1138,7 +1093,9 @@ function registerIpc(): void {
    */
   handle("nfo:recover", async (_event, input: { libraryId: number; apply?: boolean }) => {
     const rt = mustRuntime();
-    const dry = await recoverFromNfo(rt, { libraryId: input.libraryId });
+    const dry = (await nfoRecoverApi(rt, { libraryId: input.libraryId })) as unknown as {
+      shows: number; movies: number; files: number; locals: number; noTmdbId: string[]; confirmed: boolean;
+    };
     if (input.apply !== true) return { ...dry, confirmed: false };
 
     const answer = await dialog.showMessageBox({
@@ -1157,7 +1114,7 @@ function registerIpc(): void {
         (dry.noTmdbId.length ? `\n\n另有 ${dry.noTmdbId.length} 个 nfo 连标题都没有, 跳过。` : ""),
     });
     if (answer.response !== 0) return { ...dry, confirmed: false };
-    return { ...(await recoverFromNfo(rt, { libraryId: input.libraryId, apply: true })), confirmed: true };
+    return nfoRecoverApi(rt, { libraryId: input.libraryId, apply: true, confirm: true });
   });
 
   /**
@@ -1167,39 +1124,26 @@ function registerIpc(): void {
    * 移动硬盘上实测 11.9 秒 —— 而这一行是"换电脑第一眼要看的东西", 等它等于看不到。
    */
   handle("todo:recover", async (_event, input: { libraryId?: number } = {}) =>
-    todoRecover(mustRuntime(), input?.libraryId === undefined ? {} : { libraryId: input.libraryId }),
+    todoRecoverApi(mustRuntime(), input ?? {}),
   );
 
   handle("todo:counts", (_event, input: { libraryId?: number } = {}) =>
-    todoCounts(mustRuntime(), input?.libraryId === undefined ? {} : { libraryId: input.libraryId }),
+    todoCountsApi(mustRuntime(), input ?? {}),
   );
 
   /**
-   * 贵的那三行 (整理 / NFO / 空目录) 只回答**有没有活**。
-   *
-   * 以前这里是"整库跑一遍整理干跑 + 逐条读 nfo 比对", 2 万条目 4.7 秒 —— 而且满是
-   * 同步 syscall, 主进程陪着一起阻塞, 用户看到的是「未响应」。存在性判断早退,
-   * 一条目命中就返回, 准确数字点进预览里看。
+   * 贵的那几行 (整理 / NFO / 空目录) 只回答**有没有活**。
    */
   handle("todo:flags", async (_event, input: { libraryId?: number } = {}) =>
-    todoFlags(mustRuntime(), input?.libraryId === undefined ? {} : { libraryId: input.libraryId }),
+    todoFlagsApi(mustRuntime(), input ?? {}),
   );
 
   /**
-   * 「空目录」那一行单独问: 它必须走目录树 (2 万目录约 2 秒), 混进 `todo:flags`
-   * 会把「可整理」「NFO」也一起拖慢。三态返回, null = 预算内没走完。
+   * 「空目录」那一行单独问: 它必须走目录树。
    */
-  handle("todo:cleanup", async (_event, input: { libraryId?: number } = {}) => {
-    const key = String(input?.libraryId ?? "all");
-    const cached = cleanupProbe.get(key);
-    // 30 秒内问过就直接给: 待办页每次刷新都会来问, 而它每次都要把目录树走一遍
-    if (cached && Date.now() - cached.at < CLEANUP_PROBE_TTL_MS) return cached.value;
-    const value = await hasCleanupWork(mustRuntime(), input?.libraryId === undefined ? {} : { libraryId: input.libraryId });
-    cleanupProbe.set(key, { value, at: Date.now() });
-    // null = 预算内没走完, 不缓存: 下次说不定就完了
-    if (value === null) cleanupProbe.delete(key);
-    return value;
-  });
+  handle("todo:cleanup", async (_event, input: { libraryId?: number } = {}) =>
+    todoCleanupApi(mustRuntime(), input ?? {}),
+  );
 
   /**
    * 修「文件搬走了、索引没跟上」的陈旧路径。
@@ -1210,7 +1154,9 @@ function registerIpc(): void {
   handle("library:repair-paths", async (_event, input: { libraryId?: number } = {}) => {
     const rt = mustRuntime();
     const scope = input?.libraryId === undefined ? {} : { libraryId: input.libraryId };
-    const dry = await repairIndexPaths(rt, scope);
+    const dry = (await libraryRepairPathsApi(rt, scope)) as unknown as {
+      repaired: { orphanNfo: string | null }[]; [key: string]: unknown;
+    };
     if (dry.repaired.length === 0) return { ...dry, applied: false };
     const answer = await dialog.showMessageBox({
       type: "question",
@@ -1224,7 +1170,7 @@ function registerIpc(): void {
         (dry.repaired.some((item) => item.orphanNfo) ? "；旧位置那些没人读的 .nfo 会一并删掉。" : "。"),
     });
     if (answer.response !== 0) return { ...dry, applied: false };
-    return { ...(await repairIndexPaths(rt, { ...scope, apply: true })), applied: true };
+    return libraryRepairPathsApi(rt, { ...scope, apply: true, confirm: true });
   });
 
   /**
@@ -1233,192 +1179,119 @@ function registerIpc(): void {
    * 移动硬盘换了盘符、或者目录改了名, 路径变了但相对结构一样 —— 改索引前缀就能
    * 保住全部绑定关系(不用重扫、不用重新找建议)。只改索引, 一个视频文件都不动。
    */
-  handle(
-    "library:relocate",
-    async (_event, input: { libraryId: number; root?: string }) => {
-      const rt = mustRuntime();
-      const library = listLibraries(rt.db).find((item) => item.id === input.libraryId);
-      if (!library) throw new Error("媒体库不存在");
+  handle("library:relocate", async (_event, input: { libraryId: number; root?: string }) => {
+    const rt = mustRuntime();
+    const library = listLibraries(rt.db).find((item) => item.id === input.libraryId);
+    if (!library) throw new AppError("媒体库不存在", EXIT.NOT_FOUND, { libraryId: input.libraryId });
 
-      const picked =
-        input.root ??
-        (await dialog.showOpenDialog({ title: `把「${library.name}」搬到哪个目录`, properties: ["openDirectory"] }))
-          .filePaths[0];
-      if (!picked) return { cancelled: true as const };
+    const picked =
+      input.root ??
+      (await dialog.showOpenDialog({ title: `把「${library.name}」搬到哪个目录`, properties: ["openDirectory"] }))
+        .filePaths[0];
+    if (!picked) return { cancelled: true as const };
 
-      const dry = relocateLibrary(rt.db, library, picked);
-      if (dry.moved === 0) return { ...dry, cancelled: false as const, applied: false };
+    const dry = (await libraryRelocateApi(rt, { libraryId: library.id, root: picked })) as unknown as {
+      moved: number; missing: number; to: string; [key: string]: unknown;
+    };
+    if (dry.moved === 0) return { ...dry, cancelled: false as const, applied: false };
 
-      const answer = await dialog.showMessageBox({
-        type: "question",
-        buttons: ["搬到这个目录", "取消"],
-        defaultId: 0,
-        cancelId: 1,
-        message: `把「${library.name}」搬到 ${dry.to}?`,
-        detail:
-          `要改 ${dry.moved} 条索引路径, 一个视频文件都不会动。` +
-          (dry.missing > 0
-            ? `\n\n注意: 其中 ${dry.missing} 条在新目录里找不到对应文件` +
-              (dry.missing === dry.moved ? " —— 新目录是空的, 文件还没拷过来吧?" : "。")
-            : "\n\n新目录里的文件都对得上。"),
-      });
-      if (answer.response !== 0) return { ...dry, cancelled: false as const, applied: false };
-      const applied = relocateLibrary(rt.db, library, picked, { apply: true });
-      // 换了地方 = 换了盘: 可达性结论作废。
-      forgetLibraryReachability();
-      return { ...applied, cancelled: false as const, applied: true };
-    },
-  );
+    const answer = await dialog.showMessageBox({
+      type: "question",
+      buttons: ["搬到这个目录", "取消"],
+      defaultId: 0,
+      cancelId: 1,
+      message: `把「${library.name}」搬到 ${dry.to}?`,
+      detail:
+        `要改 ${dry.moved} 条索引路径, 一个视频文件都不会动。` +
+        (dry.missing > 0
+          ? `\n\n注意: 其中 ${dry.missing} 条在新目录里找不到对应文件` +
+            (dry.missing === dry.moved ? " —— 新目录是空的, 文件还没拷过来吧?" : "。")
+          : "\n\n新目录里的文件都对得上。"),
+    });
+    if (answer.response !== 0) return { ...dry, cancelled: false as const, applied: false };
+    const applied = await libraryRelocateApi(rt, { libraryId: library.id, root: picked, apply: true, confirm: true });
+    // 换了地方 = 换了盘: 可达性结论作废。
+    forgetLibraryReachability();
+    return { ...(applied as object), cancelled: false as const };
+  });
 
   // 手动加入: 不连任何来源, 只建一个本地条目 (local: 身份, ugc 标记)
   handle(
     "file:bind-local",
-    (
-      _event,
-      input: { libraryId: number; dir: string; paths?: string[]; title?: string; type?: "movie" | "tv" },
-    ) => {
-      const rt = mustRuntime();
-      return bindLocalDirectory(rt, {
-        libraryId: input.libraryId,
-        dir: input.dir,
-        ...(input.paths ? { paths: input.paths } : {}),
-        ...(input.title !== undefined ? { title: input.title } : {}),
-        ...(input.type ? { type: input.type } : {}),
-      });
-    },
+    (_event, input: { libraryId: number; dir: string; paths?: string[]; title?: string; type?: "movie" | "tv" }) =>
+      fileBindLocalApi(mustRuntime(), input),
   );
 
-  handle("file:bind", async (_event, input: { libraryId: number; dir: string; key: string; paths?: string[]; season?: number }) => {
-    const rt = mustRuntime();
-    const result = bindDirectory(rt, {
-      libraryId: input.libraryId,
-      dir: input.dir,
-      key: input.key,
-      ...(input.paths ? { paths: input.paths } : {}),
-      ...(input.season !== undefined ? { season: input.season } : {}),
-    });
-    // 绑完立刻刮一次: 绑定按钮的语义是"让这部剧有数据", 不该让人再点一次刮削
-    const tmdb = await tmdbClient(rt);
-    if (!tmdb) return { ...result, scraped: null };
-    const scraped = await scrapeShow(rt, { key: result.key, tmdb, saveImages: rt.settings.saveImages !== false });
-    return { ...result, scraped };
-  });
+  handle("file:bind", async (_event, input: { libraryId: number; dir: string; key: string; paths?: string[]; season?: number }) =>
+    fileBindApi(mustRuntime(), { ...input, deps: desktopTaskDeps() }),
+  );
 
   // 改绑: 绑错了换一个 TMDB 身份 (不用删库重来)
-  handle(
-    "item:rebind",
-    async (_event, input: { key: string; newKey: string }) => {
-      const rt = mustRuntime();
-      const result = rebindItem(rt, { key: input.key, newKey: input.newKey });
-      const tmdb = await tmdbClient(rt);
-      const scraped = tmdb ? await scrapeShow(rt, { key: result.to, tmdb, saveImages: rt.settings.saveImages !== false }) : null;
-      return { ...result, scraped };
-    },
+  handle("item:rebind", async (_event, input: { key: string; newKey: string }) =>
+    itemRebindApi(mustRuntime(), { ...input, deps: desktopTaskDeps() }),
+  );
+
+  // 合并条目 (只做电影)
+  handle("item:merge", (_event, input: { from: string; into: string }) => itemMergeApi(mustRuntime(), input));
+
+  // 收藏是单个标记, 不是批量操作。
+  handle("item:favorite", (_event, input: { key: string; favorite: boolean }) =>
+    itemFavoriteApi(mustRuntime(), input),
   );
 
   // 解绑: 退回未识别, 之后可在未识别页重新选
-  /**
-   * 合并条目: 同一部片被拆成两个条目(一个 tmdb 身份 + 一个手动加的 local)时,
-   * 各自占一个文件, 整理时互相判"目标已存在", 谁都搬不动。只做电影。
-   */
-  handle("item:merge", (_event, input: { from: string; into: string }) =>
-    mergeItems(mustRuntime(), { from: input.from, into: input.into }),
-  );
+  handle("item:unbind", (_event, input: { key: string }) => itemUnbindApi(mustRuntime(), input));
 
-  // 收藏是单个标记, 不是批量操作 —— 批量要走 exclusive() 锁, 而点一下星标要马上回。
-  handle("item:favorite", (_event, input: { key: string; favorite: boolean }) =>
-    setFavorite(mustRuntime(), input.key, input.favorite === true),
-  );
-
-  handle("item:unbind", (_event, input: { key: string }) => {
-    const rt = mustRuntime();
-    const files = rt.db.all<{ path: string; library_id: number }>(
-      "select path, library_id from media_files where lower(number) = lower(?)",
-      [input.key],
-    );
-    if (files.length === 0) throw new AppError(`条目 ${input.key} 没有登记到文件`, EXIT.NOT_FOUND, { key: input.key });
-    const libraryId = files[0]!.library_id;
-    const dir = dirname(files[0]!.path);
-    const unbound = unbindDirectory(rt, { libraryId, dir, key: input.key });
-    return { unbound };
-  });
-
-  handle("item:dirs", (_event, input: { key: string }) => ({
-    key: input.key,
-    dirs: listItemDirs(mustRuntime(), input.key),
-  }));
+  handle("item:dirs", (_event, input: { key: string }) => itemDirsApi(mustRuntime(), input));
 
   // 同一部剧拆成多个目录时(仁医 / 仁医2), 把其中一个目录整体改成第 N 季
-  handle("file:set-season", (_event, input: { libraryId: number; dir: string; season: number; key?: string }) => {
-    const rt = mustRuntime();
-    const result = setDirectorySeason(rt, {
-      dir: input.dir,
-      season: input.season,
-      ...(input.key ? { key: input.key } : {}),
-      libraryId: input.libraryId,
-    });
-    return result;
-  });
+  handle("file:set-season", (_event, input: { libraryId: number; dir: string; season: number; key?: string }) =>
+    fileSetSeasonApi(mustRuntime(), input),
+  );
 
   // 合集包常见"001集…165集"跨季连续编号: 按播出顺序摊到各季
-  handle("item:spread-seasons", (_event, input: { key: string; dir?: string }) => {
-    const rt = mustRuntime();
-    return spreadAbsoluteEpisodes(rt, { key: input.key, ...(input.dir ? { dir: input.dir } : {}) });
-  });
+  handle("item:spread-seasons", (_event, input: { key: string; dir?: string }) =>
+    itemSpreadSeasonsApi(mustRuntime(), input),
+  );
 
-  handle("item:episodes", (_event, input: { key: string }) => {
-    const rt = mustRuntime();
-    return { key: input.key, episodes: listEpisodes(rt, input.key), stats: episodeStats(rt, [input.key])[input.key] ?? { declared: 0, bound: 0 } };
-  });
+  handle("item:episodes", (_event, input: { key: string }) => itemEpisodesApi(mustRuntime(), input));
 
-  handle("scrape:show", async (_event, input: { key: string }) => {
-    const rt = mustRuntime();
-    const tmdb = await tmdbClient(rt);
-    if (!tmdb) throw new Error("未配置 TMDB API key（设置页填写，或环境变量 KURA_TMDB_API_KEY）");
-    return scrapeShow(rt, { key: input.key, tmdb, saveImages: rt.settings.saveImages !== false });
-  });
+  handle("scrape:show", async (_event, input: { key: string }) =>
+    scrapeShowApi(mustRuntime(), { key: input.key, deps: desktopTaskDeps() }),
+  );
 
   // 「整理」只清它这次搬空的目录; 影片早就搬完、旧目录里只剩海报时, 得单独清一次
   handle("library:cleanup", (_event, input: { libraryId?: number; apply?: boolean }) =>
-    exclusive("清理空目录", () =>
-      cleanupEmptyDirs(mustRuntime(), {
-        ...(input.libraryId !== undefined ? { libraryId: input.libraryId } : {}),
-        apply: input.apply === true,
-      }),
-    ),
+    libraryCleanupApi(mustRuntime(), {
+      ...(input?.libraryId !== undefined ? { libraryId: input.libraryId } : {}),
+      apply: input?.apply === true,
+      ...(input?.apply === true ? { confirm: true } : {}),
+    }),
   );
 
-  handle("library:remove", (_event, input: { libraryId: number }) => {
+  handle("library:remove", async (_event, input: { libraryId: number }) => {
     mustLibrary(input.libraryId);
     // 只删索引, 磁盘不动: 误删的代价是重扫一次, 不是丢文件
-    const removed = deleteLibrary(mustRuntime().db, input.libraryId);
+    const removed = await libraryRemoveApi(mustRuntime(), { libraryId: input.libraryId, confirm: true });
     forgetLibraryReachability();
     return removed;
   });
 
   // 拖动排序: 传进来的 id 顺序就是新顺序。只改索引, 不碰磁盘。
-  handle("library:reorder", (_event, input: { ids: number[] }) =>
-    reorderLibraries(mustRuntime().db, input.ids),
-  );
+  handle("library:reorder", (_event, input: { ids: number[] }) => libraryReorderApi(mustRuntime(), input));
 
   handle("library:rename", (_event, input: { libraryId: number; name: string }) => {
     mustLibrary(input.libraryId);
-    return renameLibrary(mustRuntime().db, input.libraryId, input.name);
+    return libraryRenameApi(mustRuntime(), input);
   });
 
-  handle("library:set-organize", (_event, input: { libraryId: number; enabled: boolean }) => {
-    const library = mustLibrary(input.libraryId);
-    updateLibraryOrganize(mustRuntime().db, library.id, input.enabled);
-    return { ...library, organizeEnabled: input.enabled };
-  });
+  handle("library:set-organize", (_event, input: { libraryId: number; enabled: boolean }) =>
+    librarySetOrganizeApi(mustRuntime(), input),
+  );
 
-  handle("library:set-template", (_event, input: { libraryId: number; dimension: string }) => {
-    const library = mustLibrary(input.libraryId);
-    const template = dimensionTemplate(input.dimension);
-    if (!template) throw new AppError(`未知维度: ${input.dimension}`, EXIT.USAGE, { dimension: input.dimension });
-    updateLibraryTemplate(mustRuntime().db, library.id, template);
-    return { ...library, template };
-  });
+  handle("library:set-template", (_event, input: { libraryId: number; dimension: string }) =>
+    librarySetTemplateApi(mustRuntime(), input),
+  );
 
   handle("scan:start", (_event, input: { libraryId: number; force?: boolean }) =>
     scanStartApi(mustRuntime(), {
@@ -1433,42 +1306,24 @@ function registerIpc(): void {
     scrapePendingApi(mustRuntime(), { limit: input.limit ?? 20, deps: desktopTaskDeps() }),
   );
 
-  handle("llm:test", async () => {
-    const config = resolveLlm(settings);
-    if (!config) {
-      throw new AppError("未配置 LLM", EXIT.NEEDS_INPUT, { hint: "先填地址、Key、模型并保存" });
-    }
-    // 代理走 Electron 的 session (系统代理或固定服务器), 这里不再自己解析
-    const http = new HttpClient({ fetchImpl: browserFetch });
-    const sample = await probeTranslator(http, config);
-    return { ok: true, model: config.model, endpoint: config.baseUrl, sample };
-  });
+  handle("llm:test", async () => llmTestApi(mustRuntime(), desktopTaskDeps()));
 
   handle("translate:pending", (_event, input: { limit?: number } = {}) =>
     translatePendingApi(mustRuntime(), { limit: input.limit ?? 1000, deps: desktopTaskDeps() }),
   );
 
   handle("translate:items", (_event, input: { keys?: unknown }) =>
-    exclusive("翻译", async (signal) => {
-      const rt = mustRuntime();
-      const translator = await buildTranslator();
-      if (!translator) throw new AppError("未配置 LLM 或未开启翻译", EXIT.NEEDS_INPUT);
-      const keys = Array.isArray(input?.keys) ? input.keys.filter((key): key is string => typeof key === "string") : [];
-      const { task, result } = await translateItemsTask(rt, { keys, translator }, signal);
-      return (
-        result ?? { taskId: task.id, count: 0, cancelled: true, reports: [], translated: 0, failed: 0, skipped: 0 }
-      );
-    }),
+    translateItemsApi(mustRuntime(), { keys: input?.keys, deps: desktopTaskDeps() }),
   );
 
   handle("translate:cancel", () => translateCancelApi(mustRuntime()));
 
   handle("scrape:cancel", () => scrapeCancelApi(mustRuntime()));
 
-  handle("item:list", async (_event, input: ItemListInput = {}) => {
-    const rt = mustRuntime();
-    // 逐字段转发, 少写一个界面上的筛选就静默失效 (漏过 state 与 sort)。
-    const filters = {
+  handle("item:list", async (_event, input: ItemListInput = {}) =>
+    itemListApi(mustRuntime(), {
+      limit: input.limit ?? 100,
+      offset: input.offset ?? 0,
       type: input.type,
       untyped: input.untyped,
       actor: input.actor,
@@ -1486,79 +1341,21 @@ function registerIpc(): void {
       missing: input.missing,
       cracked: input.cracked,
       sort: input.sort,
-    };
-    const items = listItems(rt, { ...filters, limit: input.limit ?? 100, offset: input.offset ?? 0 });
-    const covers = await coverUrlsFor(rt, items, await reachableLibraryIds(rt));
-    // 集数角标只对剧集有意义 (电影没有集); 一批 key 查一次, 不是逐条查
-    const showKeys = items.filter((item) => item.domain === "tv").map((item) => item.key);
-    const stats = episodeStats(rt, showKeys);
-    return {
-      // 封面是本地缓存的文件, 走自定义协议给渲染进程读 (不给它 file:// 权限)
-      items: items.map((item) => ({
-        ...item,
-        coverUrl: covers.get(item.key) ?? null,
-        ...(item.domain === "tv" ? { episodeStats: stats[item.key] ?? { declared: 0, bound: 0 } } : {}),
-      })),
-      total: countItems(rt, filters),
-      // 计数与列表同口径: 选了库就只算这个库, 否则"待刮削 N"会把别的库算进来
-      pending: countPending(rt, { libraryId: input.libraryId }),
-      exhausted: countExhausted(rt, { libraryId: input.libraryId }),
-      // 收藏数不看当前筛选: 侧栏那个入口是"去看收藏", 点进去才套用筛选
-      favorites: countFavorites(rt, { libraryId: input.libraryId }),
-      // 缺封面数同理: 它是「去补图」的入口, 不是在当前筛选里再数一遍
-      missingPoster: countMissingPoster(rt, { libraryId: input.libraryId }),
-      cracked: countCracked(rt, { libraryId: input.libraryId }),
-    };
-  });
+      deps: desktopItemDeps(),
+    }),
+  );
 
   /**
    * 当前筛选下的全部 key (不分页) —— 「全选全部 N 条」用。
-   *
-   * 不复用 item:list: 那要把每条的全部字段 + 封面路径 + 集数统计都算一遍, 2856 条
-   * 光克隆就得几 MB, 而我们只想要一串 key。
    */
-  handle("item:keys", (_event, input: ItemListInput = {}) => {
-    const rt = mustRuntime();
-    return {
-      keys: listItemKeys(rt, {
-        type: input.type,
-        untyped: input.untyped,
-        actor: input.actor,
-        libraryId: input.libraryId,
-        q: input.q,
-        studio: input.studio,
-        label: input.label,
-        series: input.series,
-        director: input.director,
-        tag: input.tag,
-        tags: input.tags,
-        actors: input.actors,
-        state: input.state,
-        favorite: input.favorite,
-        missing: input.missing,
-        cracked: input.cracked,
-        sort: input.sort,
-      }),
-    };
-  });
+  handle("item:keys", (_event, input: ItemListInput = {}) => itemKeysApi(mustRuntime(), input));
 
-  /** 筛选抽屉的候选值: 每个维度有哪些取值、各多少条 (按当前库统计)。 */
-  handle("item:facets", (_event, input: { libraryId?: number } = {}) => itemFacets(mustRuntime(), { libraryId: input.libraryId }));
+  handle("item:facets", (_event, input: { libraryId?: number } = {}) => itemFacetsApi(mustRuntime(), input));
 
   handle(
     "files:unparsed",
-    (_event, input: { libraryId?: number; limit?: number; offset?: number } = {}) => {
-      const rt = mustRuntime();
-      return {
-        files: listFiles(rt, {
-          libraryId: input.libraryId,
-          unparsedOnly: true,
-          limit: input.limit ?? 100,
-          offset: input.offset ?? 0,
-        }),
-        total: countFiles(rt, { libraryId: input.libraryId, unparsedOnly: true }),
-      };
-    },
+    (_event, input: { libraryId?: number; limit?: number; offset?: number } = {}) =>
+      filesUnparsedApi(mustRuntime(), input),
   );
 
   handle("data:open", async () => {
@@ -1569,28 +1366,19 @@ function registerIpc(): void {
   });
 
   // 详情面板"打开位置"要用: 这个番号在磁盘上的文件。
-  handle("item:files", (_event, key: string) => {
-    const rt = mustRuntime();
-    return rt.db
-      .all<{ path: string; size: number }>("select path, size from media_files where number = ? order by path", [key])
-      .map((row) => ({ path: row.path, size: row.size }));
-  });
+  handle("item:files", (_event, key: string) => itemFilesApi(mustRuntime(), { key }));
 
   /**
    * 手动改内容类型。类型决定刮削路由与 {content_type} 目录模板, 所以只给
    * 人在详情面板里显式改; 自动改只发生在 scan 对"从没刮过网络"的条目。
    */
-  /** 批量: 按当前解析器找出判错的条目; apply 才真的改。 */
-  handle("item:retype-detect", (_event, input: { apply?: boolean } = {}) => {
-    const changes = detectRetypes(mustRuntime(), { apply: input.apply === true });
-    return { applied: input.apply === true, changes };
-  });
+  handle("item:retype-detect", (_event, input: { apply?: boolean } = {}) =>
+    itemRetypeDetectApi(mustRuntime(), input ?? {}),
+  );
 
-  handle("item:retype", (_event, input: { key: string; contentType: string }) => {
-    const rt = mustRuntime();
-    const result = retypeItem(rt, input.key, input.contentType);
-    return { ...result, item: getItem(rt, input.key) };
-  });
+  handle("item:retype", (_event, input: { key: string; contentType: string }) =>
+    itemRetypeApi(mustRuntime(), input),
+  );
 
   /**
    * 在资源管理器里定位。
@@ -1647,116 +1435,24 @@ function registerIpc(): void {
   handle("tasks:retry", (_event, input: { id: number; onlyFailed?: boolean }) => rerunTask(input.id, input.onlyFailed === true));
 
   // 失败详情来自任务日志(jsonl), 不在数据库里: 它是"记录", 不是"状态"。
-  handle("tasks:failures", (_event, input: { id: number; limit?: number }) => taskFailures(mustRuntime(), input.id, input.limit ?? 200));
+  handle("tasks:failures", (_event, input: { id: number; limit?: number }) =>
+    taskFailuresApi(mustRuntime(), { id: input.id, ...(input.limit !== undefined ? { limit: input.limit } : {}) }),
+  );
 
-  handle("item:get", async (_event, number: string) => {
-    const rt = mustRuntime();
-    const item = getItem(rt, number);
-    // 详情页要显示图, 与列表用同一套解析 (缓存 → 视频旁现成图)
-    if (!item) return null;
-    const coverUrl = (await coverUrlsFor(rt, [item], await reachableLibraryIds(rt))).get(item.key) ?? null;
-    //
-    // 详情页另外要一张横版「完整展开图」: 番号域是包装展开图原图, 影视域是 TMDB 横版 backdrop。
-    // 只在这一个条目的详情请求里算 (列表页不需要, 100 条都去读盘解析图片尺寸会把主线程堵住)。
-    // 仅作界面预览/放大用 —— 整理与 Emby 的 poster 位仍然读 cachedPoster, 不读这张。
-    const wide = item.domain && item.domain !== "av" ? cachedWideThumb(rt, item) : cachedPanorama(rt, item);
-    return {
-      ...item,
-      coverUrl,
-      panoramaUrl: wide ? versioned("kura-res", wide.path, wide.mtime) : null,
-    };
-  });
+  handle("item:get", async (_event, number: string) =>
+    itemGetApi(mustRuntime(), { key: number, deps: desktopItemDeps() }),
+  );
 
-  handle("item:update", (_event, input: { key: string; pin?: string[]; unpin?: string[] }) =>
-    updateItem(mustRuntime(), { key: input.key, pin: input.pin as never, unpin: input.unpin as never }),
+  handle("item:update", (_event, input: { key: string; patch?: Record<string, string | string[] | number>; pin?: string[]; unpin?: string[] }) =>
+    itemUpdateApi(mustRuntime(), input),
   );
 
   handle("scrape:keys", (_event, input: { keys: string[] }) =>
-    exclusive("刮削", async (signal) => {
-      const rt = mustRuntime();
-      // 勾选里可能既有番号条目也有影视条目: 影视走 TMDB(按剧记账), 番号走来源路由。
-      // 混在一起塞给番号来源就会得到"没有可用来源"—— 影视条目根本没有内容类型。
-      const shows = input.keys.filter((key) => key.startsWith("tmdb:"));
-      const numbers = input.keys.filter((key) => !key.startsWith("tmdb:"));
-      const reports: { key: string; ok: boolean; fields?: string[]; error?: string; declined?: number; missing?: number }[] = [];
-      let taskId: number | null = null;
-      if (shows.length > 0) {
-        const tmdb = await tmdbClient(rt);
-        if (!tmdb) throw new AppError("未配置 TMDB API Key", EXIT.NEEDS_INPUT);
-        for (const key of shows) {
-          if (signal.aborted) break;
-          try {
-            const report = await scrapeShow(rt, { key, tmdb, saveImages: rt.settings.saveImages !== false, signal });
-            reports.push({ key, ok: report.ok, fields: report.fields, ...(report.error ? { error: report.error } : {}), declined: report.declared, missing: report.missing });
-          } catch (err) {
-            reports.push({ key, ok: false, error: err instanceof Error ? err.message : String(err) });
-          }
-        }
-      }
-      if (numbers.length === 0) {
-        return { taskId, total: input.keys.length, reports, cancelled: signal.aborted };
-      }
-      const { task, result } = await scrapeKeysTask(
-        rt,
-        {
-          keys: numbers,
-          registry: sourceRegistry(),
-          fixturesDir,
-          sources: fixturesDir ? ["fixture"] : undefined,
-          translator: await buildTranslator(),
-          concurrency: normalizeScrapeConcurrency(settings.scrapeConcurrency),
-        },
-        signal,
-      );
-      taskId = task.id;
-      const merged = [...reports, ...(result?.reports ?? [])];
-      return result
-        ? { ...result, taskId, total: input.keys.length, reports: merged }
-        : { taskId, total: input.keys.length, reports: merged, cancelled: true };
-    }),
+    scrapeKeysApi(mustRuntime(), { keys: input.keys ?? [], deps: desktopTaskDeps() }),
   );
 
   handle("resource:fetch", (_event, input: { key: string }) =>
-    exclusive("下载海报", async () => {
-      const rt = mustRuntime();
-      let item = getItem(rt, input.key);
-      if (!item) throw new AppError(`条目不存在: ${input.key}`, EXIT.NOT_FOUND);
-
-      // 从 nfo 恢复的条目没有图片 URL(元数据来自盘上的 nfo), 但身份还在 ——
-      // 按 TMDB 身份现查一次, 把图地址补回库里, 再下载。以前这里直接报
-      // "该条目没有图片 URL", 于是换电脑恢复出来的条目永远补不上海报。
-      const client = await tmdbClient(rt);
-      if (client) await refillArtworkUrls(rt, client, input.key);
-      item = getItem(rt, input.key) ?? item;
-
-      const result = await downloadPoster(rt, createHttp(), item);
-      if (!result.poster && !result.thumb) {
-        throw new AppError(
-          result.tried.length === 0
-            ? client
-              ? "TMDB 那边也没给这张图 (可能这个条目在 TMDB 上没有海报)"
-              : "该条目没有图片 URL, 而且没配 TMDB key —— 在设置里填一个就能补"
-            : "图片下载失败",
-          EXIT.RETRYABLE,
-        );
-      }
-      const file = (resource: { path: string; size: number } | null) =>
-        resource ? { path: resource.path, size: resource.size } : null;
-      // 顺手把图放到视频旁边: 只在设置里没关掉时做, 只读盘上失败也不影响缓存。
-      const placed =
-        settings.saveImages !== false
-          ? await placeImagesBesideVideo(rt, item, { poster: result.poster, thumb: result.thumb, panorama: result.panorama })
-          : { saved: [], skipped: [], removed: [], errors: [] };
-      return {
-        key: input.key,
-        poster: file(result.poster),
-        thumb: file(result.thumb),
-        saved: placed.saved.length,
-        // 旧版本把 147×200 的竖版小图写成了 <番号>-thumb, Emby 会拉变形; 这次顺手删掉。
-        removed: placed.removed,
-        saveErrors: placed.errors,
-      };
-    }),
+    resourceFetchApi(mustRuntime(), { key: input.key, deps: desktopTaskDeps() }),
   );
 
   // 手机局域网播放: 开关状态/地址查询, 启动/停止都是独立 IPC (ADR 0012)。
@@ -1779,19 +1475,10 @@ function registerIpc(): void {
     return lanStatus();
   });
 
-  handle("config:get", () => ({
-    path: settingsPath(mustRuntime().paths),
-    settings: maskSettings(refreshSettings()),
-    dmmConfigured: isDmmConfigured(resolveDmmEnv(settings)),
-    /** 环境变量优先; 提示用户实际生效的是哪一层。 */
-    dmmFromEnv: Boolean(process.env.KURA_DMM_API_ID || process.env.KURA_DMM_AFFILIATE_ID),
-    /** 影视域的唯一来源凭据。没有它, 绑定与刮削都会在第一次请求时停下。 */
-    tmdbConfigured: Boolean(resolveTmdbEnv(settings).apiKey),
-    tmdbFromEnv: Boolean(process.env.KURA_TMDB_API_KEY),
-    // 渲染进程不能 import core, 所以默认词表从这边给 (界面「恢复默认」用)
-    crackedKeywordsDefault: DEFAULT_CRACKED_KEYWORDS,
-    javdbCookieFromEnv: Boolean(process.env.KURA_JAVDB_COOKIE),
-  }));
+  handle("config:get", () => {
+    refreshSettings();
+    return configGetApi(mustRuntime());
+  });
 
   handle(
     "config:set",
@@ -1814,94 +1501,25 @@ function registerIpc(): void {
       },
     ) => {
       const rt = mustRuntime();
-      const dmm: { apiId?: string; affiliateId?: string } = {};
-      if (patch.apiId !== undefined) dmm.apiId = patch.apiId;
-      if (patch.affiliateId !== undefined) dmm.affiliateId = patch.affiliateId;
-      const llm: { baseUrl?: string; apiKey?: string; model?: string } = {};
-      if (patch.llmBaseUrl !== undefined) llm.baseUrl = patch.llmBaseUrl;
-      if (patch.llmApiKey !== undefined) llm.apiKey = patch.llmApiKey;
-      if (patch.llmModel !== undefined) llm.model = patch.llmModel;
-      // 先落盘, 再写回两处内存: 模块级 `settings`(本文件) 和 `rt.settings`(core 里所有
-      // `rt.settings` 的读者)。漏掉后者就会出现"填了 key 不生效, 重启才好"。
-      const saved = saveSettings(rt.paths, {
-        dmm,
-        proxy: patch.proxy,
-        llm,
-        translate: patch.translate,
-        ...(patch.saveImages !== undefined ? { saveImages: patch.saveImages } : {}),
-        ...(patch.suggestAliases !== undefined ? { suggestAliases: patch.suggestAliases } : {}),
-        ...(patch.scrapeConcurrency !== undefined ? { scrapeConcurrency: patch.scrapeConcurrency } : {}),
-        ...(patch.crackedKeywords !== undefined ? { crackedKeywords: patch.crackedKeywords } : {}),
-        ...(patch.javdbCookie !== undefined ? { javdbCookie: patch.javdbCookie } : {}),
-        ...(patch.tmdbApiKey !== undefined ? { tmdbApiKey: patch.tmdbApiKey.trim() } : {}),
-      });
-      settings = saved;
-      rt.settings = saved;
+      const saved = configSetApi(rt, patch);
+      settings = rt.settings;
       await applyProxy();
-    return {
-      settings: maskSettings(settings),
-      dmmConfigured: isDmmConfigured(resolveDmmEnv(settings)),
-      tmdbConfigured: Boolean(resolveTmdbEnv(settings).apiKey),
-      llmConfigured: Boolean(resolveLlm(settings)),
-      translate: translateEnabled(settings),
-      suggestAliases: settings.suggestAliases !== false,
-      pendingTranslation: translateEnabled(settings) ? countPendingTranslation(rt) : 0,
-      translation: translateEnabled(settings) ? translationStats(rt) : null,
-      dimensions: DIMENSIONS,
-      // 界面那个「恢复默认」要知道默认表长什么样 (渲染进程不能 import core)
-      crackedKeywordsDefault: DEFAULT_CRACKED_KEYWORDS,
-    };
-  });
+      return saved;
+    },
+  );
 
   /**
    * 代理自查: 报出"配置的是什么"和"实际在用的是什么", 以及端口通不通。
-   * 代理类故障的排查全靠这一步, 否则用户只会看到 net::ERR_PROXY_CONNECTION_FAILED。
    */
-  handle("proxy:test", async () => {
-    const configured = resolveProxy(settings) ?? "";
-    const isAuto = configured === AUTO_PROXY;
-    // 显式地址要探**它自己**: 以前一律探 127.0.0.1 的六个常见端口, 所以填
-    // http://192.168.1.5:7890 时永远报"没有任何常见代理端口在监听" —— 配置其实是好的,
-    // 错的是那句判定。本机候选只在 `auto` 下才有意义: 它要回答的是"该用哪个端口"。
-    const configuredReachable = configured && !isAuto ? await probeProxyTarget(configured, 700) : null;
-    const local = isAuto
-      ? await Promise.all(
-          proxyCandidates(process.platform).map(async (candidate) => ({
-            candidate,
-            reachable: await probeProxyTarget(candidate, 700),
-          })),
-        )
-      : [];
-    return {
-      configured,
+  handle("proxy:test", () =>
+    proxyTestApi(mustRuntime(), {
       effective: effectiveProxy.mode === "fixed" ? effectiveProxy.rules : "(Windows 系统代理 / 直连)",
-      // null = 没填具体地址(跟随系统), 不是"不可达"
-      configuredReachable,
-      reachable: local.filter((entry) => entry.reachable).map((entry) => entry.candidate),
-    };
-  });
+    }),
+  );
 
-  handle("dmm:test", async (_event, probe?: string) => {
-    const source = createDmmSource(createHttp(), resolveDmmEnv(settings));
-    const availability = sourceAvailability(source);
-    if (availability.status !== "ready") return { ok: false, ...availability };
-
-    const code = (probe || "SSIS-001").toUpperCase();
-    try {
-      const fields = await source.fetch(
-        { value: code, number: code, contentType: "censored" },
-        { fixturesDir: null },
-      );
-      return {
-        ok: Boolean(fields),
-        status: fields ? "ok" : "empty",
-        probe: code,
-        fields: fields ? Object.keys(fields) : [],
-      };
-    } catch (err) {
-      return { ok: false, status: "error", probe: code, error: err instanceof Error ? err.message : String(err) };
-    }
-  });
+  handle("dmm:test", async (_event, probe?: string) =>
+    dmmTestApi(mustRuntime(), { ...(probe !== undefined ? { probe } : {}), deps: desktopTaskDeps() }),
+  );
 
   // 影视库是另一套形状(剧目录 / Season 目录 / SxxEyy 文件名), 不走模板
   handle("organize:preview", (_event, input: { libraryId: number }) =>

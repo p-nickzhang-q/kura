@@ -185,15 +185,21 @@ export type TargetState = "free" | "same" | "occupied" | "unknown";
  *  - occupied  目标被别的文件占用, **绝不覆盖**
  *  - unknown   读不出状态, 不当作被占用, 也不搬
  */
-export async function targetState(source: string, target: string): Promise<TargetState> {
+export async function targetState(
+  source: string,
+  target: string,
+  resolvePath: (path: string) => string = (path) => path,
+): Promise<TargetState> {
+  const realSource = resolvePath(source);
+  const realTarget = resolvePath(target);
   try {
-    const [sourceStat, targetStat] = await Promise.all([stat(source), stat(target).catch(() => null)]);
+    const [sourceStat, targetStat] = await Promise.all([stat(realSource), stat(realTarget).catch(() => null)]);
     if (!targetStat) return "free";
     // ino 为 0 的文件系统(部分 Windows 场景)退化为真实路径比较。
     if (sourceStat.ino !== 0 && targetStat.ino !== 0) {
       return sourceStat.dev === targetStat.dev && sourceStat.ino === targetStat.ino ? "same" : "occupied";
     }
-    const [sourceReal, targetReal] = await Promise.all([realpath(source), realpath(target)]);
+    const [sourceReal, targetReal] = await Promise.all([realpath(realSource), realpath(realTarget)]);
     return sourceReal === targetReal ? "same" : "occupied";
   } catch {
     return "unknown";
@@ -242,7 +248,12 @@ export function planTarget(libraryRoot: string, template: string, input: Pick<Pl
  * 生成整理计划: 算目标路径、查目标占用、拼 NFO 内容。只读磁盘, 不写。
  * 目标一律限制在库根内 —— 模板被改坏时宁可 skip, 也不能把文件搬出库。
  */
-export async function buildPlan(library: Library, inputs: PlanInput[]): Promise<Plan> {
+export async function buildPlan(
+  library: Library,
+  inputs: PlanInput[],
+  options: { resolvePath?: (path: string) => string } = {},
+): Promise<Plan> {
+  const resolvePath = options.resolvePath ?? ((path: string) => path);
   const root = resolve(library.root);
   const entries: PlanEntry[] = [];
   const summary = { move: 0, writeNfo: 0, copyImage: 0, skip: 0 };
@@ -258,7 +269,7 @@ export async function buildPlan(library: Library, inputs: PlanInput[]): Promise<
       summary.skip++;
       continue;
     }
-    const state = await targetState(input.path, target);
+    const state = await targetState(input.path, target, resolvePath);
     if (state === "free") {
       entries.push({ action: "move", from: input.path, to: target });
       summary.move++;
@@ -324,9 +335,12 @@ export interface ApplyPlanOptions {
   onProgress?: (progress: { index: number; total: number; action: PlanEntry["action"]; path: string }) => void;
   /** 每个条目结束后的结果(成功/失败/本来就不用动)。任务日志靠它记失败原因。 */
   onResult?: (result: ApplyResult, progress: { index: number; total: number }) => void;
+  /** 逻辑路径 → 真实路径 (ADR 0017 路径映射); 不传按同路径。plan/results 保留逻辑路径。 */
+  resolvePath?: (path: string) => string;
 }
 
 export async function applyPlan(plan: Plan, options: ApplyPlanOptions = {}): Promise<ApplyResult[]> {
+  const resolvePath = options.resolvePath ?? ((path: string) => path);
   const results: ApplyResult[] = [];
   const roots = new Set<string>();
   /**
@@ -349,7 +363,8 @@ export async function applyPlan(plan: Plan, options: ApplyPlanOptions = {}): Pro
     try {
       if (!entry.to) throw new Error("计划缺少目标路径");
 
-      const directory = dirname(entry.to);
+      const realTo = resolvePath(entry.to);
+      const directory = dirname(realTo);
       if (!roots.has(directory)) {
         await mkdir(directory, { recursive: true });
         roots.add(directory);
@@ -358,25 +373,26 @@ export async function applyPlan(plan: Plan, options: ApplyPlanOptions = {}): Pro
       if (entry.action === "write-nfo") {
         // 内容一模一样就别写: 每整理一次重写上千份 nfo, 在移动硬盘上等于白等一小时,
         // 还会把文件 mtime 抖一遍(Emby 于是重新扫)。
-        const existing = await readFile(entry.to, "utf8").catch(() => null);
+        const existing = await readFile(realTo, "utf8").catch(() => null);
         if (existing === (entry.content ?? "")) {
           results.push({ entry, ok: true, unchanged: true });
           continue;
         }
-        await writeFile(entry.to, entry.content ?? "", "utf8");
+        await writeFile(realTo, entry.content ?? "", "utf8");
       } else if (entry.action === "copy-image" && entry.from) {
+        const realFrom = resolvePath(entry.from);
         // 图片已经在目标位置 (整理过的库再跑一遍): 不复制, 否则等于自己覆盖自己
-        if (resolve(entry.from) !== resolve(entry.to)) {
+        if (resolve(realFrom) !== resolve(realTo)) {
           // 目标已有同尺寸的图就跳过: 每次整理重抄 300 张海报, 在移动硬盘上是白等几分钟
-          const [source, target] = await Promise.all([stat(entry.from).catch(() => null), stat(entry.to).catch(() => null)]);
+          const [source, target] = await Promise.all([stat(realFrom).catch(() => null), stat(realTo).catch(() => null)]);
           if (target && source && target.size === source.size) {
             results.push({ entry, ok: true, unchanged: true });
             continue;
           }
-          await copyWithRetry(entry.from, entry.to);
+          await copyWithRetry(realFrom, realTo);
         }
       } else if (entry.action === "move" && entry.from) {
-        await moveFile(entry.from, entry.to);
+        await moveFile(resolvePath(entry.from), realTo);
       }
       results.push({ entry, ok: true });
     } catch (err) {
@@ -442,6 +458,7 @@ const KURA_IMAGE_NAMES = new Set(["poster.jpg", "poster.png", "fanart.jpg", "fan
 export async function pruneEmptyDirs(
   roots: string[],
   moved: { dir: string; bases: string[] }[],
+  resolvePath: (path: string) => string = (path) => path,
 ): Promise<PruneResult> {
   const result: PruneResult = { removed: [], removedFiles: [], leftover: [] };
   const normalizedRoots = roots.map((root) => resolve(root));
@@ -472,14 +489,14 @@ export async function pruneEmptyDirs(
     // 第一步: 清掉 Kura 生成的残留
     let entries: string[];
     try {
-      entries = await readdir(dir);
+      entries = await readdir(resolvePath(dir));
     } catch {
       continue; // 已经不在了(被父目录带走)
     }
     for (const name of entries) {
       if (!isKuraArtifact(name, bases)) continue;
       try {
-        await unlink(join(dir, name));
+        await unlink(resolvePath(join(dir, name)));
         result.removedFiles.push(join(dir, name));
       } catch {
         // 删不掉就算了, 下面 rmdir 会失败并把它列进 leftover
@@ -488,13 +505,13 @@ export async function pruneEmptyDirs(
 
     // 第二步: 目录空了才删
     try {
-      await rmdir(dir);
+      await rmdir(resolvePath(dir));
       result.removed.push(dir);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOENT") continue;
       try {
-        const files = await readdir(dir);
+        const files = await readdir(resolvePath(dir));
         result.leftover.push({ dir, files: files.slice(0, 5) });
       } catch {
         result.leftover.push({ dir, files: [] });

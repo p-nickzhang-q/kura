@@ -28,6 +28,7 @@ import { cancelTask, getTask, listTasks, taskFailures } from "../tasks/queue";
 import { emitApiEvent, type ApiEventSink } from "./events";
 import { cancelActiveLongTask, withLongTaskLock } from "./locks";
 import type { JsonValue } from "./types";
+import type { ApiDeps } from "./deps";
 
 /**
  * 宿主注入的依赖 (全部可选)。
@@ -37,13 +38,7 @@ import type { JsonValue } from "./types";
  *   Node HttpClient (ADR 0017 决策 4)。
  * - `sink`: 事件出口 —— 桌面接 `webContents.send`, 服务端接 SSE。
  */
-export interface TaskServiceDeps {
-  sources?: () => Registry;
-  translator?: () => Promise<Translator | null>;
-  fixturesDir?: string | null;
-  concurrency?: number;
-  sink?: ApiEventSink;
-}
+export interface TaskServiceDeps extends ApiDeps {}
 
 function defaultSourcesFor(rt: Runtime, settings: Settings = rt.settings): Registry {
   return defaultSources({
@@ -293,6 +288,13 @@ export function listTasksApi(rt: Runtime, input: { limit?: number } = {}): JsonV
 export interface TaskDetailApiResult {
   task: ReturnType<typeof getTask>;
   failures: ReturnType<typeof taskFailures>;
+}
+
+/** `tasks:failures` / `GET /api/tasks/:id/failures`: 只读任务 jsonl 里的失败项。 */
+export function taskFailuresApi(rt: Runtime, input: { id: number; limit?: number }): JsonValue {
+  const task = getTask(rt, input.id);
+  if (!task) throw new AppError(`任务不存在: ${input.id}`, EXIT.NOT_FOUND, { id: input.id });
+  return taskFailures(rt, input.id, input.limit ?? 200) as unknown as JsonValue;
 }
 
 /** `GET /api/tasks/:id`: 任务行 + 失败项 (失败详情在 jsonl 日志里, 不在数据库)。 */

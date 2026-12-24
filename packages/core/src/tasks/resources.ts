@@ -12,6 +12,7 @@ import type { Runtime } from "../runtime";
 import type { Metadata, RawFields } from "../domain/types";
 import { HttpClient } from "../net/http";
 import { resolveProxyUrl } from "../config";
+import { resolveRealPath } from "../path-map";
 
 /**
  * 图片资源的本地缓存: URL → 文件。
@@ -366,13 +367,17 @@ const SIDECAR_EXTENSIONS = [".jpg", ".jpeg", ".png", ".webp"];
  * 存在的理由: 很多人早就用别的工具把图存成了 `<视频名>-poster.jpg`, 再让 Kura 下一遍
  * 既浪费流量又可能存成两张不同的图。有就地用, 没有才下载。
  */
-export function findSidecarImages(videoPath: string): { poster: string | null; thumb: string | null } {
+export function findSidecarImages(
+  videoPath: string,
+  resolvePath: (path: string) => string = (path) => path,
+): { poster: string | null; thumb: string | null } {
   // 影视整理之后视频在 `<剧>/Season 01/xxx.mkv` 里, 而图在**剧目录** —— 只查同目录会
   // 一个都找不到。真机症状: 盘上明明有 poster.jpg / fanart.jpg, 详情页却说「未缓存 · 下载」。
-  const dir = dirname(videoPath);
-  const showDir = showDirOf(videoPath);
+  const realVideo = resolvePath(videoPath);
+  const dir = dirname(realVideo);
+  const showDir = resolvePath(showDirOf(videoPath));
   for (const directory of sidecarDirsToTry(dir, showDir)) {
-    const found = findInDirectory(directory, videoPath);
+    const found = findInDirectory(directory, realVideo);
     if (found.poster || found.thumb) return found;
   }
   return { poster: null, thumb: null };
@@ -396,14 +401,16 @@ function sidecarDirsToTry(dir: string, showDir: string): string[] {
  */
 export async function findSidecarImagesAsync(
   videoPath: string,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; resolvePath?: (path: string) => string } = {},
 ): Promise<{ poster: string | null; thumb: string | null }> {
   const timeoutMs = options.timeoutMs ?? 500;
-  const dir = dirname(videoPath);
-  for (const directory of sidecarDirsToTry(dir, showDirOf(videoPath))) {
+  const resolvePath = options.resolvePath ?? ((path: string) => path);
+  const realVideo = resolvePath(videoPath);
+  const dir = dirname(realVideo);
+  for (const directory of sidecarDirsToTry(dir, resolvePath(showDirOf(videoPath)))) {
     const names = await readDirNamesAsync(directory, timeoutMs);
     if (!names) continue;
-    const found = pickInDirectory(names, directory, videoPath);
+    const found = pickInDirectory(names, directory, realVideo);
     if (found.poster || found.thumb) return found;
   }
   return { poster: null, thumb: null };
@@ -749,7 +756,8 @@ export async function placeImagesBesideVideo(
     for (const row of rt.db.all<{ id: number; root: string }>("select id, root from libraries")) roots.set(row.id, row.root);
     const dirs = new Set<string>();
     for (const video of videos) {
-      if (!existsSync(video.path)) continue;
+      const realVideo = resolveRealPath(rt, video.path);
+      if (!existsSync(realVideo)) continue;
       const libraryId = rt.db.get<{ library_id: number }>("select library_id from media_files where path = ?", [video.path])?.library_id;
       const root = libraryId !== undefined ? roots.get(libraryId) ?? "" : "";
       dirs.add(locateEpisode(video.path, root)?.showDir ?? dirname(video.path));
@@ -761,13 +769,14 @@ export async function placeImagesBesideVideo(
       ] as const) {
         if (!image) continue;
         const target = join(dir, `${name}${extname(image.path) || ".jpg"}`);
+        const realTarget = resolveRealPath(rt, target);
         try {
-          const existing = statSync(target, { throwIfNoEntry: false });
+          const existing = statSync(realTarget, { throwIfNoEntry: false });
           if (existing && existing.size === image.size) {
             skipped.push(target);
             continue;
           }
-          await copyFile(image.path, target);
+          await copyFile(image.path, realTarget);
           saved.push(target);
         } catch (err) {
           errors.push(`${target}: ${err instanceof Error ? err.message : String(err)}`);
@@ -778,7 +787,7 @@ export async function placeImagesBesideVideo(
   }
 
   for (const video of videos) {
-    if (!existsSync(video.path)) continue;
+    if (!existsSync(resolveRealPath(rt, video.path))) continue;
     const base = video.path.slice(0, video.path.length - extname(video.path).length);
 
     // 番号域三个位子都写, 影视域只写两个:
@@ -792,10 +801,11 @@ export async function placeImagesBesideVideo(
     if (!isAv && images.thumb) {
       for (const ext of [".jpg", ".png", ".webp"]) {
         const stale = `${base}-thumb${ext}`;
-        if (!existsSync(stale)) continue;
-        if (await landscapeOnly({ url: stale, path: stale, contentType: "", size: 0 })) continue;
+        const realStale = resolveRealPath(rt, stale);
+        if (!existsSync(realStale)) continue;
+        if (await landscapeOnly({ url: stale, path: realStale, contentType: "", size: 0 })) continue;
         try {
-          await rm(stale);
+          await rm(realStale);
           removed.push(stale);
         } catch (err) {
           errors.push(`${stale}: ${err instanceof Error ? err.message : String(err)}`);
@@ -810,8 +820,9 @@ export async function placeImagesBesideVideo(
     for (const [suffix, image] of slots) {
       if (!image) continue;
       const target = `${base}${suffix}${extname(image.path) || ".jpg"}`;
+      const realTarget = resolveRealPath(rt, target);
       try {
-        const existing = statSync(target, { throwIfNoEntry: false });
+        const existing = statSync(realTarget, { throwIfNoEntry: false });
         if (existing && existing.size === image.size) {
           skipped.push(target);
           continue;
@@ -821,7 +832,7 @@ export async function placeImagesBesideVideo(
           skipped.push(target);
           continue;
         }
-        await copyFile(image.path, target);
+        await copyFile(image.path, realTarget);
         saved.push(target);
       } catch (err) {
         // 只读盘/权限不足不该让"下载图片"整个失败 —— 缓存里已经有了, 界面还能显示。

@@ -9,6 +9,7 @@ import type { Metadata } from "../domain/types";
 import { createTask, runTask, type TaskRow } from "./queue";
 import { markNfoWritten } from "../db/nfo-baseline";
 import type { Runtime } from "../runtime";
+import { resolveRealPath } from "../path-map";
 
 /**
  * NFO 的双向同步 —— 与 `scan` 读 nfo 是同一件事的两个方向。
@@ -180,6 +181,7 @@ async function readNfoText(path: string): Promise<string | null> {
 
 export async function syncNfo(rt: Runtime, options: NfoSyncOptions = {}): Promise<NfoSyncReport> {
   const apply = options.apply === true;
+  const resolvePath = (path: string): string => resolveRealPath(rt, path);
   const limit = options.limit ?? 5000;
   const concurrency = options.concurrency ?? 8;
   // 只管番号制: 影视库的 nfo 是另一套(剧级 tvshow.nfo + 集级 episodedetails, 只写不读)。
@@ -283,7 +285,7 @@ export async function syncNfo(rt: Runtime, options: NfoSyncOptions = {}): Promis
     const current = rowToMetadata(row);
     const entry: NfoSyncEntry = { number: current.key, path: row.path, nfoPath, action: "skip", changed: [] };
 
-    const text = await readNfoText(nfoPath);
+    const text = await readNfoText(resolvePath(nfoPath));
     const fields = text ? parseNfo(text) : null;
     if (!fields) {
       entry.reason = "旁边没有 nfo";
@@ -359,13 +361,13 @@ export async function syncNfo(rt: Runtime, options: NfoSyncOptions = {}): Promis
     }
 
     try {
-      if (!existsSync(nfoPath)) {
-        if (apply) await writeFileAtomic(nfoPath, buildNfo(metadata, undefined, { cracked }));
+      if (!existsSync(resolvePath(nfoPath))) {
+        if (apply) await writeFileAtomic(resolvePath(nfoPath), buildNfo(metadata, undefined, { cracked }));
         finish(index, { ...entry, action: "create", changed: ["(新建)"] });
         return;
       }
 
-      const original = await readNfoText(nfoPath);
+      const original = await readNfoText(resolvePath(nfoPath));
       // 存在却读不出来(权限/占用/EISDIR)是**失败**, 不能算"跳过": 人需要看到它。
       if (original === null) throw new Error("nfo 存在但读不出来 (权限 / 被占用 / 不是文件)");
       const update = updateNfoContent(original, metadata, { cracked });
@@ -373,7 +375,7 @@ export async function syncNfo(rt: Runtime, options: NfoSyncOptions = {}): Promis
         finish(index, { ...entry, reason: "内容已经一致" });
         return;
       }
-      if (apply) await writeFileAtomic(nfoPath, update.content);
+      if (apply) await writeFileAtomic(resolvePath(nfoPath), update.content);
       finish(index, { ...entry, action: "write", changed: update.changed });
     } catch (err) {
       // 单条失败不中断整批: 一个只读文件不该让 3000 个文件全白跑。

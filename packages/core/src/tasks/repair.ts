@@ -2,6 +2,7 @@ import { existsSync, unlinkSync } from "node:fs";
 import { findLibrary, listLibraries } from "../db/rows";
 import { nfoPathFor } from "../domain/nfo";
 import type { Runtime } from "../runtime";
+import { resolveRealPath } from "../path-map";
 import { moveIndexPath } from "../db/rows";
 import { organize } from "./organize";
 import { organizeVideo } from "./organize-video";
@@ -71,8 +72,8 @@ export async function repairIndexPaths(
     for (const entry of plan.entries) {
       if (!entry.from || !entry.to || entry.from === entry.to) continue;
       if (!indexed.has(entry.from)) continue;
-      const fromThere = existsSync(entry.from);
-      const toThere = existsSync(entry.to);
+      const fromThere = existsSync(resolveRealPath(rt, entry.from));
+      const toThere = existsSync(resolveRealPath(rt, entry.to));
       if (fromThere && toThere) {
         report.ambiguous.push({ libraryId: library.id, from: entry.from, to: entry.to });
         continue;
@@ -91,7 +92,7 @@ export async function repairIndexPaths(
         from: entry.from,
         to: entry.to,
         key,
-        orphanNfo: existsSync(orphanNfo) ? orphanNfo : null,
+        orphanNfo: existsSync(resolveRealPath(rt, orphanNfo)) ? orphanNfo : null,
       });
 
       if (apply) {
@@ -99,7 +100,7 @@ export async function repairIndexPaths(
         // 整个修复就中途失败 —— 真机上 68 条里有一条就够让它全废。
         moveIndexPath(rt.db, entry.from, entry.to);
         // 旧位置只剩 Kura 自己写的 nfo: 影片已经搬走, 这份 nfo 没人会读, 留着只会骗人
-        if (existsSync(orphanNfo)) unlinkSync(orphanNfo);
+        if (existsSync(resolveRealPath(rt, orphanNfo))) unlinkSync(resolveRealPath(rt, orphanNfo));
       }
     }
   }

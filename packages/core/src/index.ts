@@ -53,6 +53,8 @@ export { AUTO_PROXY, DEFAULT_SCRAPE_CONCURRENCY, EMPTY_SETTINGS, MAX_SCRAPE_CONC
 export type { ProbeOptions } from "./config";
 export type { Settings } from "./config";
 export type { Paths } from "./paths";
+export { applyPathMappings, normalizePathMappings, resolveRealPath } from "./path-map";
+export type { PathMapping } from "./path-map";
 export type { Db, DbInfo } from "./db/driver";
 
 export {
@@ -261,8 +263,91 @@ export {
 export { facetsApi, facetsApiFromQuery, listLanFacets } from "./api/facets";
 export type { FacetsApiInput } from "./api/facets";
 export type { ListItemsApiInput } from "./api/items";
-export { capabilitiesApi } from "./api/capabilities";
+export { capabilitiesApi, probeOrganizeCapability } from "./api/capabilities";
 export type { CapabilitiesInput, ServerCapabilities } from "./api/capabilities";
+export { httpFor, sourcesFor, translatorFor, tmdbFor } from "./api/deps";
+export type { ApiDeps } from "./api/deps";
+export {
+  libraryAddApi,
+  libraryCleanupApi,
+  libraryListApi,
+  libraryRelocateApi,
+  libraryRemoveApi,
+  libraryRemovePreviewApi,
+  libraryRenameApi,
+  libraryReorderApi,
+  libraryRepairPathsApi,
+  librarySetOrganizeApi,
+  librarySetTemplateApi,
+} from "./api/libraries";
+export type {
+  LibraryAddInput,
+  LibraryCleanupInput,
+  LibraryIdInput,
+  LibraryListInput,
+  LibraryRelocateInput,
+  LibraryRepairPathsInput,
+  LibrarySetTemplateInput,
+} from "./api/libraries";
+export {
+  appInfoApi,
+  configGetApi,
+  configSetApi,
+  dmmTestApi,
+  llmTestApi,
+  proxyTestApi,
+  tmdbSearchApi,
+  tmdbSuggestApi,
+  tmdbTestApi,
+  updateCheckApi,
+} from "./api/settings";
+export type { AppInfoInput, ConfigSetInput, ConfigSetResult } from "./api/settings";
+export {
+  fileBindApi,
+  fileBindLocalApi,
+  fileBindManyApi,
+  fileDirsApi,
+  fileSetSeasonApi,
+  fileUnrecognizedApi,
+  itemDirsApi,
+  itemEpisodesApi,
+  itemMergeApi,
+  itemRebindApi,
+  itemSpreadSeasonsApi,
+  itemUnbindApi,
+  resourceFetchApi,
+  scrapeKeysApi,
+  scrapeShowApi,
+  translateItemsApi,
+} from "./api/video";
+export type {
+  FileBindInput,
+  FileBindLocalInput,
+  FileBindManyInput,
+  FileDirsInput,
+  FileSetSeasonInput,
+  ScrapeKeysInput,
+} from "./api/video";
+export {
+  filesUnparsedApi,
+  itemFacetsApi,
+  itemFavoriteApi,
+  itemFilesApi,
+  itemGetApi,
+  itemKeysApi,
+  itemListApi,
+  itemRetypeApi,
+  itemRetypeDetectApi,
+  itemUpdateApi,
+  nfoRecoverApi,
+  todoCleanupApi,
+  todoCountsApi,
+  todoFlagsApi,
+  todoRecoverApi,
+} from "./api/item-admin";
+export type { CoverTarget, ItemAdminDeps, ItemListInput, NfoRecoverInput } from "./api/item-admin";
+export { fsListApi, parseBrowseRoots } from "./api/fs";
+export type { FsListInput } from "./api/fs";
 export { parseLanPlaybackPayload, recordPlaybackApi } from "./api/playback";
 export type { LanPlaybackPayload, PlaybackApiResult } from "./api/playback";
 export {
@@ -330,6 +415,7 @@ export type { LongTaskLockRow } from "./api/locks";
 export {
   getTaskDetailApi,
   listTasksApi,
+  taskFailuresApi,
   nfoSyncApi,
   organizeApplyApi,
   organizePreviewApi,

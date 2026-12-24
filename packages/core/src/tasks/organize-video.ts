@@ -21,6 +21,7 @@ import {
 import { renderEpisodeNfo, renderMovieNfo, renderTvShowNfo } from "../domain/nfo-tv";
 import { markNfoWritten } from "../db/nfo-baseline";
 import type { Runtime } from "../runtime";
+import { resolveRealPath } from "../path-map";
 import { findResource } from "./resources";
 import { parseImageSize } from "../domain/image";
 
@@ -218,6 +219,7 @@ export function hasOrganizeVideoWork(rt: Runtime, library: Library): boolean {
 
 export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Promise<VideoOrganizeReport> {
   const apply = opts.apply ?? false;
+  const resolvePath = (path: string): string => resolveRealPath(rt, path);
   const root = resolve(opts.library.root);
   const emptyPlan: Plan = {
     libraryId: opts.library.id,
@@ -298,7 +300,7 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
           continue;
         }
         claimed.add(target);
-        const state = await targetState(file.path, target);
+        const state = await targetState(file.path, target, resolvePath);
         if (state === "free") push({ action: "move", from: file.path, to: target });
         else push({ action: "skip", from: file.path, to: target, reason: skipReason(state) });
       }
@@ -331,7 +333,7 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
           return;
         }
         claimed.add(target);
-        const state = await targetState(from, target);
+        const state = await targetState(from, target, resolvePath);
         if (state === "free") push({ action: "move", from, to: target });
         else push({ action: "skip", from, to: target, reason: skipReason(state) });
       };
@@ -358,7 +360,7 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
         }),
       });
 
-      addImages(rt, key, head.title, dir, `${base}-poster`, "fanart", push, warnings, primary?.path ?? files[0]!.path);
+      addImages(rt, key, head.title, dir, `${base}-poster`, "fanart", push, warnings, primary?.path ?? files[0]!.path, resolvePath);
       // 正片之外、又没有分碟标记的: 多版本(1080p / 720p)。不猜哪个"更好", 留在原地。
       for (const file of plain.slice(1)) {
         push({ action: "skip", from: file.path, reason: "同一部电影有多个版本, 只整理第一个" });
@@ -381,7 +383,7 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
         tmdbId,
       }),
     });
-    addImages(rt, key, head.title, dir, "poster", "fanart", push, warnings, files[0]!.path);
+    addImages(rt, key, head.title, dir, "poster", "fanart", push, warnings, files[0]!.path, resolvePath);
 
     const episodes = new Map<string, EpisodeInfo>();
     for (const row of rt.db.all<EpisodeInfo & { season: number; episode: number }>(
@@ -406,7 +408,7 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
       }
       claimed.add(target);
 
-      const state = await targetState(file.path, target);
+      const state = await targetState(file.path, target, resolvePath);
       if (state === "free") push({ action: "move", from: file.path, to: target });
       else push({ action: "skip", from: file.path, to: target, reason: skipReason(state) });
 
@@ -429,7 +431,7 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
 
   const plan: Plan = { libraryId: opts.library.id, libraryRoot: root, entries, summary };
   const applied = apply
-    ? await applyPlan(plan, { signal: opts.signal, onProgress: opts.onProgress, onResult: opts.onResult })
+    ? await applyPlan(plan, { signal: opts.signal, onProgress: opts.onProgress, onResult: opts.onResult, resolvePath })
     : null;
   // 写完 nfo 记一次基线: 待办页的「NFO 待回写」靠它回答"有没有活" (一条 SQL)
   if (applied) markNfoWritten(rt, opts.library.id);
@@ -447,7 +449,7 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
         }
         // 计划说"目标就是它", 而源文件已经不在了 —— 说明上一次整理搬了文件、索引没跟上。
         // 不纠正的话, 索引会一直指着空目录, nfo 同步往里写就是 ENOENT, 永远不收敛。
-        if (result.entry.action === "skip" && !existsSync(result.entry.from) && existsSync(result.entry.to)) {
+        if (result.entry.action === "skip" && !existsSync(resolvePath(result.entry.from)) && existsSync(resolvePath(result.entry.to))) {
           moveIndexPath(rt.db, result.entry.from, result.entry.to);
         }
       }
@@ -475,6 +477,7 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
     prune = await pruneEmptyDirs(
       [root],
       [...byDir].map(([dir, bases]) => ({ dir, bases })),
+      resolvePath,
     );
     for (const item of prune.leftover.slice(0, 10)) {
       warnings.push(`${item.dir}: 还有 ${item.files.length} 个文件 (${item.files.join("、")}), 目录没删`);
@@ -511,6 +514,7 @@ function addImages(
   push: (entry: PlanEntry) => void,
   warnings: string[],
   sourcePath: string,
+  resolvePath: (path: string) => string,
 ): void {
   const row = rt.db.get<{ poster_urls: string | null; cover_urls: string | null; thumb_urls: string | null }>(
     "select poster_urls, cover_urls, thumb_urls from items where number = ?",
@@ -527,14 +531,14 @@ function addImages(
     : null;
   const rawPoster = findResource(rt, posterUrl ?? undefined);
   const rawThumb = findResource(rt, thumbUrl ?? undefined);
-  const poster = cropped ?? (rawPoster && !isLandscapePath(rawPoster.path) ? rawPoster : null);
+  const poster = cropped ?? (rawPoster && !isLandscapePath(rawPoster.path, resolvePath) ? rawPoster : null);
   // fanart 要的是那张完整展开图 (横的); 没展开图时用缓存里的横版缩略图。
-  const fanart = (rawPoster && isLandscapePath(rawPoster.path) ? rawPoster : null) ?? (rawThumb && isLandscapePath(rawThumb.path) ? rawThumb : null);
+  const fanart = (rawPoster && isLandscapePath(rawPoster.path, resolvePath) ? rawPoster : null) ?? (rawThumb && isLandscapePath(rawThumb.path, resolvePath) ? rawThumb : null);
   // thumb 与 poster 同源 (裁出的右半); 没裁过就用缓存里那张原图。
   const thumb = poster ?? rawThumb ?? null;
   // 盘上已有的图: 从 nfo 恢复的条目没有 poster_urls, 但上次整理(或别的工具)已经把图放在
   // 目录里了。只看缓存的话会警告"目录里不会有 xxx-poster.jpg" —— 而它就躺在那儿。
-  const sidecar = findSidecarImages(sourcePath);
+  const sidecar = findSidecarImages(sourcePath, resolvePath);
 
   if (poster) {
     push({ action: "copy-image", from: poster.path, to: resolve(join(dir, `${posterBase}${extname(poster.path) || ".jpg"}`)) });
@@ -542,7 +546,7 @@ function addImages(
     // 源目录有图: 搬到目标的规范名(整理时顺手, 不用先「下载图片」)
     const target = resolve(join(dir, `${posterBase}${extname(sidecar.poster) || ".jpg"}`));
     if (resolve(sidecar.poster) !== target) push({ action: "copy-image", from: sidecar.poster, to: target });
-  } else if (!onDisk(dir, posterBase)) {
+  } else if (!onDisk(dir, posterBase, resolvePath)) {
     // 只有 fanart.jpg(横版背景图)不等于有海报 —— 竖版封面是另一个东西, 说清楚,
     // 否则用户看到目录里"明明有图"却被告知没有, 只会觉得程序瞎了。
     warnings.push(
@@ -552,7 +556,7 @@ function addImages(
     );
   }
   // 背景位只要横图: 展开图 (800×537) 优先, 其次是缓存里的横版缩略图。
-  const background = fanart ?? (sidecar.thumb && isLandscapePath(sidecar.thumb) ? { path: sidecar.thumb } : null);
+  const background = fanart ?? (sidecar.thumb && isLandscapePath(sidecar.thumb, resolvePath) ? { path: sidecar.thumb } : null);
   if (background) {
     const target = resolve(join(dir, `${fanartBase}${extname(background.path) || ".jpg"}`));
     if (resolve(background.path) !== target) push({ action: "copy-image", from: background.path, to: target });
@@ -560,9 +564,9 @@ function addImages(
 }
 
 /** 盘上这张图是不是横的。读不出尺寸时按"不是"算 —— 不拿一张可能错的图当海报。 */
-function isLandscapePath(path: string): boolean {
+function isLandscapePath(path: string, resolvePath: (path: string) => string = (p) => p): boolean {
   try {
-    const size = parseImageSize(readFileSync(path));
+    const size = parseImageSize(readFileSync(resolvePath(path)));
     return size ? size.width > size.height : false;
   } catch {
     return false;
@@ -570,8 +574,10 @@ function isLandscapePath(path: string): boolean {
 }
 
 /** 目标目录里已经有这张图了吗(任意常见扩展名)。 */
-function onDisk(dir: string, base: string): boolean {
-  return [".jpg", ".jpeg", ".png", ".webp"].some((extension) => existsSync(join(dir, `${base}${extension}`)));
+function onDisk(dir: string, base: string, resolvePath: (path: string) => string = (p) => p): boolean {
+  return [".jpg", ".jpeg", ".png", ".webp"].some((extension) =>
+    existsSync(resolvePath(join(dir, `${base}${extension}`))),
+  );
 }
 
 /** 一个目录的"空壳"判定结果: 哪些是 Kura 自己的生成物, 哪些是别人的东西。 */
@@ -619,7 +625,7 @@ export async function hasCleanupWork(
       const dir = stack.pop()!;
       let entries: { name: string; isDirectory(): boolean; isSymbolicLink(): boolean }[];
       try {
-        entries = await readdir(dir, { withFileTypes: true });
+        entries = await readdir(resolveRealPath(rt, dir), { withFileTypes: true });
       } catch {
         continue; // 读不到就当这棵子树不存在
       }
@@ -673,13 +679,13 @@ export async function cleanupEmptyDirs(
 
   for (const library of roots) {
     const root = resolve(library.root);
-    const dirs = await listDirs(root);
+    const dirs = await listDirs(rt, root);
     // 由深到浅: 清完子目录, 父目录才有机会变空
     for (const dir of dirs.sort((a, b) => b.split(sep).length - a.split(sep).length)) {
       if (dir === root) continue;
       let entries: { name: string; isFile(): boolean; isDirectory(): boolean }[];
       try {
-        entries = await readdir(dir, { withFileTypes: true });
+        entries = await readdir(resolveRealPath(rt, dir), { withFileTypes: true });
       } catch {
         continue;
       }
@@ -700,7 +706,7 @@ export async function cleanupEmptyDirs(
 
       for (const name of artifacts) {
         try {
-          await unlink(join(dir, name));
+          await unlink(resolveRealPath(rt, join(dir, name)));
           report.removedFiles.push(join(dir, name));
         } catch {
           // 删不掉就不算清掉
@@ -712,7 +718,7 @@ export async function cleanupEmptyDirs(
         continue;
       }
       try {
-        await rmdir(dir);
+        await rmdir(resolveRealPath(rt, dir));
         report.removedDirs.push(dir);
       } catch (err) {
         report.kept.push({ dir, files: [`rmdir 失败: ${(err as NodeJS.ErrnoException).code ?? "?"}`] });
@@ -723,12 +729,12 @@ export async function cleanupEmptyDirs(
 }
 
 /** 库根下所有目录(含多层), 跳过软链与隐藏目录。 */
-async function listDirs(root: string): Promise<string[]> {
+async function listDirs(rt: Runtime, root: string): Promise<string[]> {
   const out: string[] = [];
   const walk = async (dir: string): Promise<void> => {
     let entries: { name: string; isDirectory(): boolean; isSymbolicLink(): boolean }[];
     try {
-      entries = await readdir(dir, { withFileTypes: true });
+      entries = await readdir(resolveRealPath(rt, dir), { withFileTypes: true });
     } catch {
       return;
     }

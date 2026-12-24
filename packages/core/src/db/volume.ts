@@ -68,20 +68,26 @@ export async function isLibraryReachable(root: string, timeoutMs = 800): Promise
 
 export function assertLibraryMounted(
   library: Library,
-  deps: { stat?: typeof statSync; platform?: NodeJS.Platform } = {},
+  deps: { stat?: typeof statSync; platform?: NodeJS.Platform; resolvePath?: (path: string) => string } = {},
 ): void {
-  const stat = deps.stat ? tryStat(deps.stat, library.root) : statSyncSafe(library.root);
+  const resolvePath = deps.resolvePath ?? ((path: string) => path);
+  const realRoot = resolvePath(library.root);
+  const stat = deps.stat ? tryStat(deps.stat, realRoot) : statSyncSafe(realRoot);
   if (!stat?.isDirectory()) {
     throw new AppError(`媒体库目录不存在: ${library.root}`, EXIT.NEEDS_INPUT, {
       libraryId: library.id,
       library: library.name,
       root: library.root,
-      hint: "盘没插上或目录被改名了。插好盘再试; 目录换了地方就用 kura library relocate",
+      realRoot,
+      hint:
+        realRoot !== library.root
+          ? `路径映射后是 ${realRoot} —— 检查容器里媒体卷是否挂载、pathMappings 是否配对、权限是否可读`
+          : "盘没插上或目录被改名了。插好盘再试; 目录换了地方就用 kura library relocate",
     });
   }
 
   if (!library.volumeId) return;
-  const now = volumeFingerprint(library.root, deps);
+  const now = volumeFingerprint(realRoot, deps);
   if (!now || now === library.volumeId) return;
 
   throw new AppError(
@@ -121,9 +127,9 @@ function statSyncSafe(path: string): ReturnType<typeof statSync> | null {
  *
  * 只在库根存在时补: 根不存在说明盘没插, 这时记下的指纹会是错的。
  */
-export function bindVolume(db: Db, library: Library): Library {
+export function bindVolume(db: Db, library: Library, resolvePath: (path: string) => string = (path) => path): Library {
   if (library.volumeId) return library;
-  const fingerprint = volumeFingerprint(library.root);
+  const fingerprint = volumeFingerprint(resolvePath(library.root));
   if (!fingerprint) return library;
   db.run("update libraries set volume_id = ? where id = ?", [fingerprint, library.id]);
   return { ...library, volumeId: fingerprint };
@@ -156,13 +162,14 @@ export function relocateLibrary(
   db: Db,
   library: Library,
   newRoot: string,
-  opts: { apply?: boolean } = {},
+  opts: { apply?: boolean; resolvePath?: (path: string) => string } = {},
 ): RelocateReport {
+  const resolvePath = opts.resolvePath ?? ((path: string) => path);
   // 先 resolve 再裁尾分隔符 —— 反过来会把 `F:\` 变成 `F:`, 而 `F:` 是"F 盘的当前
   // 目录", `resolve()` 拿不到时会回退到进程 cwd 的盘(实测 `F:\` 变成了 `D:\`)。
   const to = resolve(newRoot);
   const toBase = trimTrailing(to);
-  const target = statSyncSafe(to);
+  const target = statSyncSafe(resolvePath(to));
   if (!target?.isDirectory()) {
     throw new AppError(`新目录不存在: ${to}`, EXIT.NOT_FOUND, {
       library: library.name,
@@ -190,7 +197,7 @@ export function relocateLibrary(
     moved.push({ from: row.path, to: relative ? `${toBase}${sep}${relative}` : to });
   }
 
-  const missing = moved.filter((item) => !statSyncSafe(item.to));
+  const missing = moved.filter((item) => !statSyncSafe(resolvePath(item.to)));
   const report: RelocateReport = {
     library: library.name,
     from: oldRoot,
@@ -198,7 +205,7 @@ export function relocateLibrary(
     moved: moved.length,
     missing: missing.length,
     missingSample: missing.slice(0, 5).map((item) => item.to),
-    volumeId: volumeFingerprint(to),
+    volumeId: volumeFingerprint(resolvePath(to)),
   };
 
   // 干跑时把结论算完就返回, 一条都不改。

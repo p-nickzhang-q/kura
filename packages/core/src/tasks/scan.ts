@@ -11,6 +11,7 @@ import type { Library } from "../domain/materialize";
 import { metadataColumns, parsePhase, stringify, type MediaFileRow } from "../db/rows";
 import type { FileInfo } from "../domain/types";
 import type { Runtime } from "../runtime";
+import { resolveRealPath } from "../path-map";
 
 export const VIDEO_EXTENSIONS = new Set([
   ".mp4",
@@ -122,13 +123,14 @@ async function scanAv(rt: Runtime, opts: ScanOptions): Promise<ScanReport> {
   const emit = opts.onEvent ?? (() => {});
 
   // 盘插对了吗、根目录还在吗 —— 两道门都在这一个函数里, 两个域共用。
-  assertLibraryMounted(library);
-  const bound = bindVolume(rt.db, library);
+  const resolvePath = (path: string): string => resolveRealPath(rt, path);
+  assertLibraryMounted(library, { resolvePath });
+  const bound = bindVolume(rt.db, library, resolvePath);
 
   const counts: ScanReport["counts"] = { added: 0, updated: 0, unchanged: 0, removed: 0, unparsed: 0, auxiliary: 0, nfoPending: 0, retyped: 0, shows: 0 };
   const found: Found[] = [];
   const auxiliary: { count: number; skippedDirs?: string[] } = { count: 0 };
-  await walk(library.root, found, auxiliary);
+  await walk(rt, library.root, found, auxiliary);
   counts.auxiliary = auxiliary.count;
   if (auxiliary.skippedDirs?.length) counts.skippedDirs = auxiliary.skippedDirs;
 
@@ -166,7 +168,7 @@ async function scanAv(rt: Runtime, opts: ScanOptions): Promise<ScanReport> {
       // 只数, 不读: 读 nfo 是 `nfo sync` 的事。
       if (number && !nfoChecked.has(number)) {
         nfoChecked.add(number);
-        if (existsSync(nfoPathFor(file.path)) && !hasNetworkSource(fieldSourcesOf(rt, number))) counts.nfoPending++;
+        if (existsSync(resolveRealPath(rt, nfoPathFor(file.path))) && !hasNetworkSource(fieldSourcesOf(rt, number))) counts.nfoPending++;
       }
 
       // 类型自愈必须在 unchanged 短路之前: 文件没变, 但解析器修好了。
@@ -291,13 +293,14 @@ async function scanVideo(rt: Runtime, opts: ScanOptions): Promise<ScanReport> {
   const dryRun = opts.dryRun ?? false;
   const emit = opts.onEvent ?? (() => {});
 
-  assertLibraryMounted(library);
-  bindVolume(rt.db, library);
+  const resolvePath = (path: string): string => resolveRealPath(rt, path);
+  assertLibraryMounted(library, { resolvePath });
+  bindVolume(rt.db, library, resolvePath);
 
   const counts: ScanReport["counts"] = { added: 0, updated: 0, unchanged: 0, removed: 0, unparsed: 0, auxiliary: 0, nfoPending: 0, retyped: 0, shows: 0 };
   const found: Found[] = [];
   const auxiliary: { count: number; skippedDirs?: string[] } = { count: 0 };
-  await walk(library.root, found, auxiliary);
+  await walk(rt, library.root, found, auxiliary);
   counts.auxiliary = auxiliary.count;
   if (auxiliary.skippedDirs?.length) counts.skippedDirs = auxiliary.skippedDirs;
 
@@ -562,10 +565,10 @@ function parseFieldSources(raw: string | null | undefined): Record<string, strin
  * `movie\2015-4-5` 让整个 `scan` 直接 INTERNAL, 用户看到的是"扫描坏了"。
  * 跳过并计数, 扫完在报告里告诉人跳过几个。
  */
-async function walk(dir: string, out: Found[], auxiliary: { count: number; skippedDirs?: string[] }): Promise<void> {
+async function walk(rt: Runtime, dir: string, out: Found[], auxiliary: { count: number; skippedDirs?: string[] }): Promise<void> {
   let entries: import("node:fs").Dirent[];
   try {
-    entries = await readdir(dir, { withFileTypes: true });
+    entries = await readdir(resolveRealPath(rt, dir), { withFileTypes: true });
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     // 目录刚好消失(ENOENT)是扫描的正常竞争, 不算"跳过"
@@ -579,7 +582,7 @@ async function walk(dir: string, out: Found[], auxiliary: { count: number; skipp
     if (entry.name.startsWith(".")) continue;
     const path = join(dir, entry.name);
     if (entry.isDirectory()) {
-      await walk(path, out, auxiliary);
+      await walk(rt, path, out, auxiliary);
     } else if (entry.isFile()) {
       if (!VIDEO_EXTENSIONS.has(extname(entry.name).toLowerCase())) continue;
       // Emby/Jellyfin 的主题视频与预告片不是影片: 登记了就会被当成同一番号的另一个"文件",
@@ -588,7 +591,7 @@ async function walk(dir: string, out: Found[], auxiliary: { count: number; skipp
         auxiliary.count++;
         continue;
       }
-      const info = await stat(path).catch(() => null);
+      const info = await stat(resolveRealPath(rt, path)).catch(() => null);
       if (!info) {
         auxiliary.skippedDirs ??= [];
         auxiliary.skippedDirs.push(path);

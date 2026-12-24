@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DmmEnv } from "./sources/dmm";
 import type { Paths } from "./paths";
+import { normalizePathMappings, type PathMapping } from "./path-map";
 
 /**
  * 用户级设置。存在 `dataDir/config.json`, 不进环境变量 ——
@@ -79,6 +80,8 @@ export interface Settings {
    * 同样等同密码: 不写日志、不回显明文。
    */
   serverToken: string;
+  /** 路径映射表 (ADR 0017): 逻辑路径前缀 → 容器/服务端真实路径前缀。同路径挂载时为空。 */
+  pathMappings: PathMapping[];
 }
 
 /** 批量刮削并发: 默认值与允许区间。 */
@@ -106,6 +109,7 @@ export const EMPTY_SETTINGS: Settings = {
   lanPlay: false,
   lanToken: "",
   serverToken: "",
+  pathMappings: [],
 };
 
 export function settingsPath(paths: Paths): string {
@@ -142,6 +146,7 @@ export function loadSettings(paths: Paths): Settings {
       lanPlay: raw.lanPlay === true,
       lanToken: typeof raw.lanToken === "string" ? raw.lanToken.trim() : "",
       serverToken: typeof raw.serverToken === "string" ? raw.serverToken.trim() : "",
+      pathMappings: normalizePathMappings(raw.pathMappings),
     };
   } catch {
     // 坏配置不能挡住启动: 退回空设置, 让调用方按"未配置"处理。
@@ -165,6 +170,7 @@ export function saveSettings(
     lanPlay?: boolean;
     lanToken?: string;
     serverToken?: string;
+    pathMappings?: PathMapping[];
   },
 ): Settings {
   const current = loadSettings(paths);
@@ -202,6 +208,7 @@ export function saveSettings(
       : patch.serverToken !== undefined
         ? patch.serverToken.trim()
         : current.serverToken,
+    pathMappings: patch.pathMappings !== undefined ? normalizePathMappings(patch.pathMappings) : current.pathMappings,
   };
 
   mkdirSync(paths.dataDir, { recursive: true });
@@ -308,6 +315,7 @@ export function maskSettings(settings: Settings): Settings {
     lanPlay: Boolean(settings.lanPlay),
     lanToken: maskSecret(settings.lanToken ?? ""),
     serverToken: maskSecret(settings.serverToken ?? ""),
+    pathMappings: normalizePathMappings(settings.pathMappings),
   };
 }
 

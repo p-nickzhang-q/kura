@@ -1,4 +1,5 @@
 import type { Runtime } from "../runtime";
+import { resolveRealPath } from "../path-map";
 import { isLibraryReachable } from "../db/volume";
 import { findLibrary, listLibraries } from "../db/rows";
 import { countUnrecognized } from "./bind";
@@ -125,7 +126,7 @@ export async function todoFlags(rt: Runtime, options: { libraryId?: number } = {
   const reachable: typeof scoped = [];
   await Promise.all(
     scoped.map(async (library) => {
-      if (await isLibraryReachable(library.root)) reachable.push(library);
+      if (await isLibraryReachable(resolveRealPath(rt, library.root))) reachable.push(library);
     }),
   );
 

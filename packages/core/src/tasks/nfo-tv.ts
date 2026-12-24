@@ -14,6 +14,7 @@ import {
 } from "../domain/nfo-tv";
 import { markNfoWritten } from "../db/nfo-baseline";
 import type { Runtime } from "../runtime";
+import { resolveRealPath } from "../path-map";
 import { createTask, runTask, type TaskRow } from "./queue";
 
 /**
@@ -107,6 +108,7 @@ interface NfoJob {
  * 工作量口径也从"剧数"改成"文件数": 82 部剧里有 1,466 集, 只报 5/82 等于没报。
  */
 export async function exportTvNfo(rt: Runtime, options: TvNfoOptions): Promise<TvNfoReport> {
+  const resolvePath = (path: string): string => resolveRealPath(rt, path);
   const report: TvNfoReport = {
     dryRun: !options.apply,
     shows: 0,
@@ -238,7 +240,15 @@ export async function exportTvNfo(rt: Runtime, options: TvNfoOptions): Promise<T
       const index = cursor++;
       if (index >= total) return;
       const job = jobs[index]!;
-      const entry = await writeOne({ path: job.path, kind: job.kind, key: job.key, apply: options.apply, render: job.render, merge: job.merge });
+      const entry = await writeOne({
+        path: job.path,
+        kind: job.kind,
+        key: job.key,
+        apply: options.apply,
+        render: job.render,
+        merge: job.merge,
+        resolvePath,
+      });
       results[index] = entry;
       done++;
       options.onProgress?.({ index: done, total, key: entry.key, action: entry.action });
@@ -354,21 +364,23 @@ interface WriteArgs {
   apply: boolean;
   render: () => string;
   merge: (original: string) => { content: string; changed: string[] };
+  resolvePath: (path: string) => string;
 }
 
 /** 有 nfo 就字段级合并, 没有就新建;内容没变就不写(不抖 mtime)。 */
 async function writeOne(args: WriteArgs): Promise<TvNfoEntry> {
   const base = { path: args.path, kind: args.kind, key: args.key };
+  const realPath = args.resolvePath(args.path);
   try {
-    const original = await readText(args.path);
+    const original = await readText(realPath);
     if (original === null) {
       const content = args.render();
-      if (args.apply) await writeFileAtomic(args.path, content);
+      if (args.apply) await writeFileAtomic(realPath, content);
       return { ...base, action: "create", changed: ["(新建)"] };
     }
     const merged = args.merge(original);
     if (merged.changed.length === 0) return { ...base, action: "skip", changed: [] };
-    if (args.apply) await writeFileAtomic(args.path, merged.content);
+    if (args.apply) await writeFileAtomic(realPath, merged.content);
     return { ...base, action: "update", changed: merged.changed };
   } catch (err) {
     return { ...base, action: "error", changed: [], error: err instanceof Error ? err.message : String(err) };

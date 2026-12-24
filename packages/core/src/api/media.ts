@@ -12,6 +12,7 @@ import type { Runtime } from "../runtime";
 import { listLibraries } from "../db/rows";
 import { getItem } from "../tasks/scrape";
 import { cachedPanorama, cachedPoster, cachedWideThumb, findSidecarImagesAsync, resourceDir } from "../tasks/resources";
+import { resolveRealPath } from "../path-map";
 const MIME_BY_EXTENSION: Record<string, string> = {
   ".mp4": "video/mp4",
   ".m4v": "video/mp4",
@@ -56,13 +57,23 @@ export function isPathWithinRoot(root: string, target: string): boolean {
 }
 
 function isWithinLibraryRoot(rt: Runtime, target: string): boolean {
-  return listLibraries(rt.db).some((library) => isPathWithinRoot(library.root, target));
+  const realTarget = resolveRealPath(rt, target);
+  return listLibraries(rt.db).some((library) => {
+    const realRoot = resolveRealPath(rt, library.root);
+    return (
+      isPathWithinRoot(library.root, target) ||
+      isPathWithinRoot(realRoot, target) ||
+      isPathWithinRoot(realRoot, realTarget)
+    );
+  });
 }
 
 function isAllowedImagePath(rt: Runtime, target: string): boolean {
   if (!isImagePath(target)) return false;
   if (isPathWithinRoot(resourceDir(rt), target)) return true;
-  return isWithinLibraryRoot(rt, target);
+  if (isWithinLibraryRoot(rt, target)) return true;
+  const realTarget = resolveRealPath(rt, target);
+  return isWithinLibraryRoot(rt, realTarget);
 }
 
 export function parseFileId(value: unknown): number | null {
@@ -86,15 +97,20 @@ export function resolveRegisteredVideoPath(rt: Runtime, fileId: unknown): string
     [id],
   );
   if (!row?.path || !row.number) return null;
-  const target = resolve(row.path);
-  if (!isWithinLibraryRoot(rt, target)) return null;
-  return target;
+  const logical = resolve(row.path);
+  if (!isWithinLibraryRoot(rt, logical)) return null;
+  const real = resolveRealPath(rt, logical);
+  // 映射后仍要过库根校验 (映射目标不能把白名单文件带出库根)
+  if (!isWithinLibraryRoot(rt, real)) return null;
+  return real;
 }
 
 export type LanImageKind = "cover" | "panorama";
 
 async function validateImagePath(rt: Runtime, path: string): Promise<{ path: string; size: number; mtimeMs: number; contentType: string } | null> {
-  const target = resolve(path);
+  const logical = resolve(path);
+  if (!isAllowedImagePath(rt, logical)) return null;
+  const target = isPathWithinRoot(resourceDir(rt), logical) ? logical : resolveRealPath(rt, logical);
   if (!isAllowedImagePath(rt, target)) return null;
   try {
     const info = await stat(target);
@@ -119,7 +135,7 @@ export async function resolveItemImagePath(rt: Runtime, key: string, kind: LanIm
         [key],
       );
       if (video?.path) {
-        const found = await findSidecarImagesAsync(video.path, { timeoutMs: 400 }).catch(() => ({ poster: null, thumb: null }));
+        const found = await findSidecarImagesAsync(video.path, { timeoutMs: 400, resolvePath: (entry) => resolveRealPath(rt, entry) }).catch(() => ({ poster: null, thumb: null }));
         if (found.poster) path = found.poster;
       }
     }

@@ -6,6 +6,7 @@ import { dirname, extname, resolve, sep } from "node:path";
 import { parsePhase, rowToMetadata, type ItemRow } from "../db/rows";
 import { markNfoWritten } from "../db/nfo-baseline";
 import type { Runtime } from "../runtime";
+import { resolveRealPath } from "../path-map";
 import { cachedPanorama, cachedPoster, cachedThumb, cachedWideThumb, findSidecarImages } from "./resources";
 
 export interface OrganizeOptions {
@@ -70,6 +71,7 @@ export function hasOrganizeWork(rt: Runtime, library: Library): boolean {
  */
 export async function organize(rt: Runtime, opts: OrganizeOptions): Promise<OrganizeReport> {
   const apply = opts.apply ?? false;
+  const resolvePath = (path: string): string => resolveRealPath(rt, path);
 
   // 旧成品库: 允许扫描/刮削, 但绝不动文件。见 ADR 0003。
   if (opts.library.organizeEnabled === false) {
@@ -99,7 +101,7 @@ export async function organize(rt: Runtime, opts: OrganizeOptions): Promise<Orga
     const metadata: Metadata = rowToMetadata(row);
     if (!metadata.title) continue; // 没刮削过的条目不整理
     // 优先用缓存 (刮削时下的), 其次用视频旁边已经存在的图 (别的工具下的)
-    const sidecar = findSidecarImages(row.path);
+    const sidecar = findSidecarImages(row.path, resolvePath);
     inputs.push({
       path: row.path,
       metadata,
@@ -112,9 +114,9 @@ export async function organize(rt: Runtime, opts: OrganizeOptions): Promise<Orga
     });
   }
 
-  const plan = await buildPlan(opts.library, inputs);
+  const plan = await buildPlan(opts.library, inputs, { resolvePath });
   const applied = apply
-    ? await applyPlan(plan, { signal: opts.signal, onProgress: opts.onProgress, onResult: opts.onResult })
+    ? await applyPlan(plan, { signal: opts.signal, onProgress: opts.onProgress, onResult: opts.onResult, resolvePath })
     : null;
   // 写完 nfo 记一次基线: 待办页的「NFO 待回写」靠它回答"有没有活" (一条 SQL)
   if (applied) markNfoWritten(rt, opts.library.id);
@@ -132,7 +134,7 @@ export async function organize(rt: Runtime, opts: OrganizeOptions): Promise<Orga
         }
         // 计划说"目标就是它", 而源文件已经不在了 —— 说明上一次整理搬了文件、索引没跟上。
         // 不纠正的话, 索引会一直指着空目录, nfo 同步往里写就是 ENOENT, 永远不收敛。
-        if (entry.action === "skip" && !existsSync(entry.from) && existsSync(entry.to)) {
+        if (entry.action === "skip" && !existsSync(resolvePath(entry.from)) && existsSync(resolvePath(entry.to))) {
           moveIndexPath(rt.db, entry.from, entry.to);
         }
       }
@@ -159,6 +161,7 @@ export async function organize(rt: Runtime, opts: OrganizeOptions): Promise<Orga
   const prune = await pruneEmptyDirs(
     [opts.library.root],
     [...byDir].map(([dir, bases]) => ({ dir, bases })),
+    resolvePath,
   );
   return {
     plan,

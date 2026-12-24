@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import type { Runtime } from "../runtime";
+import { resolveRealPath } from "../path-map";
 import { scan } from "./scan";
 import type { Metadata } from "../domain/types";
 import { AppError, EXIT } from "../exit";
@@ -115,7 +116,7 @@ export async function recoverFromNfo(
   const dirCache = new Map<string, ParsedTvNfo | null>();
   const readCached = async (path: string): Promise<ParsedTvNfo | null> => {
     if (dirCache.has(path)) return dirCache.get(path) ?? null;
-    const parsed = await readNfoFile(path);
+    const parsed = await readNfoFile(rt, path);
     dirCache.set(path, parsed);
     return parsed;
   };
@@ -138,7 +139,7 @@ export async function recoverFromNfo(
     const dir = showDirOf(file.path);
     if (!tvshowByDir.has(dir)) {
       const tvshowPath = join(dir, "tvshow.nfo");
-      tvshowByDir.set(dir, existsSync(tvshowPath) ? await readCached(tvshowPath) : null);
+      tvshowByDir.set(dir, existsSync(resolveRealPath(rt, tvshowPath)) ? await readCached(tvshowPath) : null);
     }
     const dirNfo = tvshowByDir.get(dir) ?? null;
 
@@ -289,7 +290,7 @@ async function bindOne(
   // 季集: 优先用集级 nfo 自己声明的 (season, episode), 没有就保留扫描时解析出来的。
   let episodeCount = 0;
   for (const path of input.paths) {
-    const own = await readNfoFile(nfoPathFor(path));
+    const own = await readNfoFile(rt, nfoPathFor(path));
     const fromNfo = own?.root === "episodedetails" ? own : null;
     const current = rt.db.get<{ season: number | null; episode: number | null }>(
       "select season, episode from media_files where path = ?",
@@ -397,10 +398,11 @@ function fillGaps(rt: Runtime, key: string, nfo: ParsedTvNfo): void {
   if (typeof actors === "string") setItemActors(rt.db, key, JSON.parse(actors) as string[]);
 }
 
-async function readNfoFile(path: string): Promise<ParsedTvNfo | null> {
-  if (!existsSync(path)) return null;
+async function readNfoFile(rt: Runtime, path: string): Promise<ParsedTvNfo | null> {
+  const realPath = resolveRealPath(rt, path);
+  if (!existsSync(realPath)) return null;
   try {
-    return parseTvNfo(await readFile(path, "utf8"));
+    return parseTvNfo(await readFile(realPath, "utf8"));
   } catch {
     return null;
   }
