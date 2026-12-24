@@ -1,5 +1,19 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { KURA_API_KEY } from "./api/context";
+import type { KuraCapabilities } from "./api/types";
+import { setStoredToken } from "./api/token";
+import { subscribeKuraEvents } from "./composables/useKuraEvents";
+import AppTitleBar from "./components/AppTitleBar.vue";
+import TokenGate from "./components/TokenGate.vue";
+import PathPickerModal from "./components/PathPickerModal.vue";
+
+const api = inject(KURA_API_KEY)!;
+
+/** 图片 URL 统一出口: 桌面 kura-res/kura-file, 浏览器 /api/image|resource + token。 */
+function imageUrl(url: string | null | undefined): string | null {
+  return api.imageUrl(url);
+}
 
 const TYPE_LABEL: Record<string, string> = {
   censored: "有码",
@@ -503,7 +517,9 @@ const detailBackEl = ref<HTMLButtonElement | null>(null);
  * 只作界面展示/放大: 整理与 Emby 的 poster 位仍然用裁好的竖版封面, 不受这里影响。
  */
 const detailHasPanorama = computed(() => Boolean(detail.value?.panoramaUrl));
-const detailBannerUrl = computed<string | null>(() => detail.value?.panoramaUrl ?? detail.value?.coverUrl ?? null);
+const detailCoverUrl = computed<string | null>(() => imageUrl(detail.value?.coverUrl));
+const detailPanoramaUrl = computed<string | null>(() => imageUrl(detail.value?.panoramaUrl));
+const detailBannerUrl = computed<string | null>(() => detailPanoramaUrl.value ?? detailCoverUrl.value ?? null);
 /** 列表里高亮那条正在详情页里的 (模板里 v-else 分支读 detail 会被收窄成 never, 所以单给一个 computed) */
 const detailKey = computed(() => detail.value?.key ?? null);
 const dimension = ref("");
@@ -571,20 +587,23 @@ const bindProgress = ref<{ index: number; total: number; dir: string } | null>(n
 /** 自绘标题栏: 窗口是否最大化(按钮图标要跟着变)。 */
 const windowMaximized = ref(false);
 
-/** 模板里不能直接写 window.*, 包一层。 */
-function minimizeWindow(): void {
-  void window.kura.minimizeWindow();
-}
-function toggleMaximizeWindow(): void {
-  void window.kura.toggleMaximizeWindow();
-}
-function closeWindow(): void {
-  void window.kura.closeWindow();
-}
-function openDevTools(): void {
-  void window.kura.toggleDevTools();
-}
-let unsubscribeWindowState: (() => void) | null = null;
+/** 浏览器传输时隐藏桌面专属交互 (能力位 / 传输) 与 token 门禁状态。 */
+const caps = ref<KuraCapabilities | null>(null);
+const isWeb = computed(() => api.transport === "http");
+const canReveal = computed(() => api.transport === "ipc" && caps.value?.revealInFolder !== false);
+const organizeBlockedReason = computed(() =>
+  isWeb.value && caps.value?.organizeAvailable === false
+    ? caps.value.organizeReason ?? "媒体卷是只读的或尚未挂载"
+    : null,
+);
+const authState = ref<"checking" | "missing" | "invalid" | "ok">(api.transport === "ipc" ? "ok" : "checking");
+
+/** 浏览器目录选择弹窗 (桌面走系统对话框, 不用它)。 */
+const pathPicker = ref<
+  | { mode: "add"; domain: "av" | "video"; title: string }
+  | { mode: "relocate"; libraryId: number; title: string; initialPath?: string }
+  | null
+>(null);
 
 /** 整理的进度: 搬文件 + 写 nfo + 复制图片, 三项加起来动辄上千。 */
 const organizeProgress = ref<{ index: number; total: number; key: string } | null>(null);
@@ -680,13 +699,28 @@ const crackedKeywordsInput = ref("");
 const javdbCookieInput = ref("");
 const dmmTest = ref<KuraDmmTest | null>(null);
 
-let unsubscribe: (() => void) | null = null;
-let unsubscribeProgress: (() => void) | null = null;
-let unsubscribeSuggest: (() => void) | null = null;
-let unsubscribeBind: (() => void) | null = null;
-let unsubscribeOrganize: (() => void) | null = null;
-let unsubscribeTranslate: (() => void) | null = null;
-let unsubscribeNfo: (() => void) | null = null;
+let unsubscribeEvents: (() => void) | null = null;
+
+/** 把选好的目录接回建库/搬库根 (浏览器 token 模式经 /api/fs/list 选路径)。 */
+async function onPathPicked(path: string): Promise<void> {
+  const picker = pathPicker.value;
+  pathPicker.value = null;
+  if (!picker) return;
+  if (picker.mode === "add") {
+    await finishAddLibrary(picker.domain, path);
+    return;
+  }
+  const library = libraries.value.find((entry) => entry.id === picker.libraryId) ?? selected.value;
+  if (!library) return;
+  await relocateLibraryTo(library, path);
+}
+
+function applyToken(token: string): void {
+  const saved = setStoredToken(token);
+  if (!saved) return;
+  // token 已落到 sessionStorage; 重新加载让 API 客户端用新 token 建起来
+  window.location.reload();
+}
 
 const selected = computed(() => libraries.value.find((library) => library.id === selectedId.value) ?? null);
 
@@ -701,34 +735,63 @@ onMounted(async () => {
     const reason = event.reason;
     errors.value.push(`请求失败: ${reason instanceof Error ? reason.message : String(reason)}`);
   });
-  unsubscribe = window.kura.onScanEvent((event) => {
-    events.value = [event, ...events.value].slice(0, 200);
+  // 先探测能力位 / 浏览器 token: 无 token / 错 token 时直接给明确提示, 不发起一屏报错
+  if (api.transport === "http") {
+    if (!api.hasToken) {
+      authState.value = "missing";
+      return;
+    }
+    authState.value = "checking";
+    try {
+      caps.value = await api.capabilities();
+      authState.value = "ok";
+    } catch (err) {
+      const status = (err as { status?: number } | null)?.status;
+      if (status === 404) {
+        authState.value = "invalid";
+        return;
+      }
+      errors.value.push(`读取服务状态: ${err instanceof Error ? err.message : String(err)}`);
+      authState.value = "ok";
+    }
+  } else {
+    try {
+      caps.value = await api.capabilities();
+    } catch {
+      // 桌面能力位拿不到不影响既有界面
+    }
+    authState.value = "ok";
+  }
+  unsubscribeEvents = subscribeKuraEvents(api, {
+    onScanEvent: (event) => {
+      events.value = [event, ...events.value].slice(0, 200);
+    },
+    onTranslateProgress: (update) => {
+      translateProgress.value = { index: update.index, total: update.total, key: update.key, error: update.error };
+    },
+    onNfoProgress: (update) => {
+      nfoProgress.value = { index: update.index, total: update.total, key: update.key };
+    },
+    onWindowState: (state) => {
+      windowMaximized.value = state.maximized;
+    },
+    onOrganizeProgress: (update) => {
+      organizeProgress.value = update;
+    },
+    onBindProgress: (update) => {
+      bindProgress.value = update;
+    },
+    onSuggestProgress: (update) => {
+      suggestProgress.value = update;
+    },
+    onScrapeProgress: (update) => {
+      progress.value = update;
+      // 每 5 条刷一次当前页: 刮到的结果立刻可见, 又不会每条都去查库。
+      if (update.index > 0 && update.index % 5 === 0) void refreshItems();
+    },
   });
-  unsubscribeTranslate = window.kura.onTranslateProgress((update) => {
-    translateProgress.value = { index: update.index, total: update.total, key: update.key, error: update.error };
-  });
-  unsubscribeNfo = window.kura.onNfoProgress((update) => {
-    nfoProgress.value = { index: update.index, total: update.total, key: update.key };
-  });
-  unsubscribeWindowState = window.kura.onWindowState((state) => {
-    windowMaximized.value = state.maximized;
-  });
-  void window.kura.isWindowMaximized().then((maximized) => {
+  void api.isWindowMaximized().then((maximized) => {
     windowMaximized.value = maximized;
-  });
-  unsubscribeOrganize = window.kura.onOrganizeProgress((update) => {
-    organizeProgress.value = update;
-  });
-  unsubscribeBind = window.kura.onBindProgress((update) => {
-    bindProgress.value = update;
-  });
-  unsubscribeSuggest = window.kura.onSuggestProgress((update) => {
-    suggestProgress.value = update;
-  });
-  unsubscribeProgress = window.kura.onScrapeProgress((update) => {
-    progress.value = update;
-    // 每 5 条刷一次当前页: 刮到的结果立刻可见, 又不会每条都去查库。
-    if (update.index > 0 && update.index % 5 === 0) void refreshItems();
   });
   await refreshAll();
 });
@@ -748,14 +811,8 @@ onUnmounted(() => {
   tabStripWheelEl = null;
   window.removeEventListener("pointerdown", onWindowPointerDown, true);
   window.removeEventListener("keydown", onKeydown);
-  unsubscribeBind?.();
-  unsubscribeOrganize?.();
-  unsubscribeWindowState?.();
-  unsubscribeSuggest?.();
-  unsubscribe?.();
-  unsubscribeProgress?.();
-  unsubscribeTranslate?.();
-  unsubscribeNfo?.();
+  unsubscribeEvents?.();
+  unsubscribeEvents = null;
 });
 
 /**
@@ -778,11 +835,11 @@ async function refreshAll(): Promise<void> {
   // 这几个互不依赖, 一起发。原来是一条一条 await: 切库要排队走完 7 个 IPC,
   // 每个几十毫秒, 累计起来就是"点了没反应"的那半秒。
   const [nextInfo, nextConfig, nextLibraries, nextTasks, nextLanPlay] = await Promise.all([
-    step("读取状态", () => window.kura.info()),
-    step("读取配置", () => window.kura.configGet()),
-    step("读取媒体库", () => window.kura.libraries()),
-    step("读取任务", () => window.kura.tasks(20)),
-    step("读取手机播放状态", () => window.kura.lanPlayStatus()),
+    step("读取状态", () => api.info()),
+    step("读取配置", () => api.configGet()),
+    step("读取媒体库", () => api.libraries()),
+    step("读取任务", () => api.tasks(20)),
+    step("读取手机播放状态", () => api.lanPlayStatus()),
   ]);
   info.value = nextInfo ?? info.value;
   config.value = nextConfig ?? config.value;
@@ -819,7 +876,7 @@ async function refreshAll(): Promise<void> {
   // 详情 tab 还开着时把当前激活那条重新读一遍; 其它详情 tab 切回来时还会再刷新
   const activeKey = activeDetailKey.value;
   if (activeKey) {
-    const fresh = await window.kura.item(activeKey).catch(() => null);
+    const fresh = await api.item(activeKey).catch(() => null);
     const state = detailStates.value[activeKey];
     if (state && fresh) {
       state.item = fresh;
@@ -840,7 +897,7 @@ async function refreshTodo(): Promise<void> {
   todoLoading.value = true;
   try {
     // 这一路只读未绑定文件旁边的 nfo(一两秒), 和下面的整理计划并行跑 —— 别让它排队。
-    void window.kura
+    void api
       .todoRecover(selectedId.value ?? undefined)
       .then((data) => {
         if (seq === todoSeq) todoRecoverData.value = data;
@@ -848,7 +905,7 @@ async function refreshTodo(): Promise<void> {
       .catch(() => {
         if (seq === todoSeq) todoRecoverData.value = null;
       });
-    const counts = await window.kura.todoCounts(selectedId.value ?? undefined);
+    const counts = await api.todoCounts(selectedId.value ?? undefined);
     if (seq === todoSeq) todoCounts.value = counts;
   } catch {
     if (seq === todoSeq) todoCounts.value = null;
@@ -858,7 +915,7 @@ async function refreshTodo(): Promise<void> {
   if (tab.value === "todo" && !todoFlagsRunning) {
     todoFlagsRunning = true;
     // 空目录要走目录树, 和上面两行并行发: 它慢也不拖累「可整理 / NFO」
-    void window.kura
+    void api
       .todoCleanup(selectedId.value ?? undefined)
       .then((value) => {
         if (seq === todoSeq) todoCleanup.value = value;
@@ -867,7 +924,7 @@ async function refreshTodo(): Promise<void> {
         if (seq === todoSeq) todoCleanup.value = null;
       });
     try {
-      const flags = await window.kura.todoFlags(selectedId.value ?? undefined);
+      const flags = await api.todoFlags(selectedId.value ?? undefined);
       if (seq === todoSeq) todoFlags.value = flags;
     } catch {
       // 问不出来就不显示 —— 待办页不能因为一个提示变红
@@ -1126,7 +1183,7 @@ async function runPalette(action: PaletteAction | undefined): Promise<void> {
 function onKeydown(event: KeyboardEvent): void {
   if (event.key === "F12") {
     event.preventDefault();
-    void window.kura.toggleDevTools();
+    void api.toggleDevTools();
     return;
   }
   if (event.key === "Escape") {
@@ -1173,7 +1230,7 @@ function onKeydown(event: KeyboardEvent): void {
 
 /** 任务页随时反映库里的状态: 切过去就读一次, 别等刷新整页。 */
 async function refreshTasks(): Promise<void> {
-  tasks.value = (await window.kura.tasks(20)) ?? tasks.value;
+  tasks.value = (await api.tasks(20)) ?? tasks.value;
 }
 
 /**
@@ -1216,7 +1273,7 @@ watch(tab, (value) => {
 });
 
 async function refreshUnparsed(): Promise<void> {
-  const result = await window.kura.unparsedFiles({
+  const result = await api.unparsedFiles({
     libraryId: selectedId.value ?? undefined,
     limit: unparsedPageSize,
     offset: unparsedPage.value * unparsedPageSize,
@@ -1226,7 +1283,7 @@ async function refreshUnparsed(): Promise<void> {
 
   // 影视库的"未识别"是树: 目录 + 目录下的文件
   if (isVideoMode.value) {
-    const result = await window.kura
+    const result = await api
       .unrecognizedDirs(selectedId.value ?? undefined, 500)
       .catch(() => ({ dirs: [] as KuraUnrecognizedDir[] }));
     unrecognizedDirs.value = result.dirs;
@@ -1376,9 +1433,9 @@ async function loadEpisodes(key: string, domain: string | undefined, seq?: numbe
     return;
   }
   try {
-    const view = await window.kura.itemEpisodes(key);
+    const view = await api.itemEpisodes(key);
     // 同一部剧可能来自多个目录(仁医 / 仁医2), 各自可能是不同季
-    const dirs = await window.kura.itemDirs(key).catch(() => ({ dirs: [] }));
+    const dirs = await api.itemDirs(key).catch(() => ({ dirs: [] }));
     const current = detailStates.value[key];
     if (current !== state || (seq !== undefined && current.loadSeq !== seq)) return;
     current.episodeView = view;
@@ -1400,7 +1457,7 @@ async function spreadSeasons(): Promise<void> {
   const domain = activeDetailState.value?.item?.domain;
   if (!key || !domain) return;
   try {
-    const result = await window.kura.spreadSeasons(key);
+    const result = await api.spreadSeasons(key);
     note.value = `已按播出顺序摊到各季: ${result.mapped} 个文件 (${result.from} → ${result.to})${
       result.unmapped > 0 ? ` · ${result.unmapped} 个文件超出声明的 ${result.declared} 集` : ""
     }`;
@@ -1422,7 +1479,7 @@ async function applyDirSeason(dir: string): Promise<void> {
     return;
   }
   try {
-    const result = await window.kura.setDirSeason(selectedId.value, dir, season, key);
+    const result = await api.setDirSeason(selectedId.value, dir, season, key);
     note.value = `「${dir.split(/[\\/]/).pop()}」已改为第 ${result.season} 季: ${result.files} 个文件`;
     state.seasonDraft[dir] = "";
     await loadEpisodes(key, domain);
@@ -1447,7 +1504,7 @@ async function findSuggestions(): Promise<void> {
     // 勾了目录就只搜勾选的: 全库几十个目录一次搜要一两分钟, 而人往往只想处理刚整理完的那几个
     const scope = suggestPicked.value.length > 0 ? plainArray(suggestPicked.value) : undefined;
     // 没勾选时按当前筛选的那一类搜: 电影候选几百个, 一起搜会卡很久且大多没结果
-    const result = await window.kura.tmdbSuggest(selectedId.value, bindKind.value || undefined, scope);
+    const result = await api.tmdbSuggest(selectedId.value, bindKind.value || undefined, scope);
     if (result.error) {
       errors.value.push(result.error);
       return;
@@ -1502,7 +1559,7 @@ async function bindPicked(): Promise<void> {
   runningLabel.value = `绑定并刮削 · ${items.length} 条`;
   bindProgress.value = { index: 0, total: items.length, dir: "准备中" };
   try {
-    const { results } = await window.kura.bindMany(selectedId.value, items);
+    const { results } = await api.bindMany(selectedId.value, items);
     const ok = results.filter((item) => item.ok);
     const failed = results.filter((item) => !item.ok);
     const episodes = ok.reduce((sum, item) => sum + (item.declared ?? 0), 0);
@@ -1551,7 +1608,7 @@ function openRebindDialog(): void {
 async function repairPaths(): Promise<void> {
   moreOpen.value = false;
   try {
-    const result = await window.kura.repairPaths(selectedId.value ?? undefined);
+    const result = await api.repairPaths(selectedId.value ?? undefined);
     if (result.repaired.length === 0 && result.missing.length === 0) {
       note.value = "索引和磁盘一致，没有要修的路径";
       return;
@@ -1578,7 +1635,7 @@ async function recoverNfo(): Promise<void> {
     return;
   }
   try {
-    const result = await window.kura.recoverNfo(library.id, true);
+    const result = await api.recoverNfo(library.id, true);
     if (!result.confirmed) {
       note.value = result.files
         ? `已取消：能恢复 ${result.shows} 个剧 + ${result.movies} 部电影`
@@ -1608,8 +1665,22 @@ async function relocateLibrary(): Promise<void> {
   moreOpen.value = false;
   const library = selected.value;
   if (!library) return;
+  // 浏览器不能弹系统目录选择框: 先走 /api/fs/list 选新目录, 再走干跑 → 确认 → apply
+  if (api.transport === "http") {
+    pathPicker.value = {
+      mode: "relocate",
+      libraryId: library.id,
+      title: `把「${library.name}」搬到哪个目录`,
+      initialPath: library.root,
+    };
+    return;
+  }
+  await relocateLibraryTo(library);
+}
+
+async function relocateLibraryTo(library: KuraLibrary, root?: string): Promise<void> {
   try {
-    const result = await window.kura.relocateLibrary(library.id);
+    const result = await api.relocateLibrary(library.id, root);
     if (result.cancelled) return;
     if (!result.applied) {
       note.value = result.moved
@@ -1642,7 +1713,7 @@ async function mergeCurrent(): Promise<void> {
   );
   if (!into || !into.trim()) return;
   try {
-    const result = await window.kura.mergeItem(from, into.trim());
+    const result = await api.mergeItem(from, into.trim());
     // 被合并的条目已经删了: 把它的详情 tab 连同状态一起关掉, 别留死 tab
     closeDetailTab(from);
     if (detailStates.value[result.into]) void refreshDetailTab(result.into);
@@ -1665,7 +1736,7 @@ async function unbindCurrent(): Promise<void> {
   if (!state || !item || item.domain === "av") return;
   const key = item.key;
   try {
-    const result = await window.kura.unbindItem(key);
+    const result = await api.unbindItem(key);
     closeDetailTab(key);
     await refreshAll();
     note.value = `已解绑 ${key}: ${result.unbound} 个文件退回未识别，可以在「未识别」页重新绑`;
@@ -1712,7 +1783,7 @@ async function bindLocalDir(): Promise<void> {
   if (!dialog || selectedId.value === null) return;
   dialog.busy = true;
   try {
-    const result = await window.kura.bindLocalDir(
+    const result = await api.bindLocalDir(
       selectedId.value,
       dialog.dir.dir,
       plainArray(dialog.dir.paths),
@@ -1737,7 +1808,7 @@ async function searchTmdb(): Promise<void> {
   if (!dialog || dialog.query.trim().length === 0) return;
   dialog.busy = true;
   try {
-    dialog.hits = await window.kura.tmdbSearch(dialog.kind, dialog.query.trim());
+    dialog.hits = await api.tmdbSearch(dialog.kind, dialog.query.trim());
   } catch (err) {
     errors.value.push(`搜索 TMDB: ${err instanceof Error ? err.message : String(err)}`);
     dialog.hits = [];
@@ -1755,10 +1826,10 @@ async function bindDir(hit: KuraTmdbHit): Promise<void> {
     const oldKey = dialog.rebindKey;
     dialog.busy = true;
     try {
-      const result = await window.kura.rebindItem(oldKey, hit.key);
+      const result = await api.rebindItem(oldKey, hit.key);
       bindDialog.value = null;
       const newKey = result.to || hit.key;
-      const fresh = await window.kura.item(newKey).catch(() => null);
+      const fresh = await api.item(newKey).catch(() => null);
       // 旧身份已经不存在: 详情 tab 从旧 key 换成新 key（位置不跳）; 拿不到新条目就关掉, 别留死 tab
       if (fresh) replaceDetailTab(oldKey, newKey, fresh);
       else closeDetailTab(oldKey);
@@ -1782,7 +1853,7 @@ async function bindDir(hit: KuraTmdbHit): Promise<void> {
     // paths 来自 Vue 的响应式对象, 直接传会抛 "An object could not be cloned"
     const seasonText = numberDraft(dialog.season);
     const season = seasonText === "" ? undefined : Number(seasonText);
-    const result = await window.kura.bindDir(
+    const result = await api.bindDir(
       selectedId.value,
       candidate.dir,
       hit.key,
@@ -1807,7 +1878,7 @@ async function bindDir(hit: KuraTmdbHit): Promise<void> {
 /** 清掉只剩海报/nfo 的空壳目录: 先干跑列清单, 再确认。 */
 async function cleanupDirs(): Promise<void> {
   if (selectedId.value === null) return;
-  const preview = await run("清理空目录", () => window.kura.cleanupLibrary(selectedId.value!, false));
+  const preview = await run("清理空目录", () => api.cleanupLibrary(selectedId.value!, false));
   if (!preview) return;
   if (preview.removedDirs.length === 0) {
     note.value = "没有需要清理的目录（剩下的都有影片或你自己的文件）";
@@ -1821,7 +1892,7 @@ async function cleanupDirs(): Promise<void> {
   if (!window.confirm(`删除 ${preview.removedDirs.length} 个空壳目录（${preview.removedFiles.length} 个文件）？\n\n${listing}${more}\n\n只删「没有影片、只剩海报与 nfo」的目录。`)) {
     return;
   }
-  const done = await run("清理空目录", () => window.kura.cleanupLibrary(selectedId.value!, true));
+  const done = await run("清理空目录", () => api.cleanupLibrary(selectedId.value!, true));
   if (done) {
     note.value = `已清理 ${done.removedDirs.length} 个目录、${done.removedFiles.length} 个文件${
       done.kept.length ? ` · ${done.kept.length} 个目录里还有你的文件, 留着` : ""
@@ -1839,7 +1910,7 @@ async function rescrapeShow(): Promise<void> {
   state.rescraping = true;
   state.scrapedNote = "";
   try {
-    const report = await window.kura.scrapeShow(key);
+    const report = await api.scrapeShow(key);
     const current = detailStates.value[key];
     if (!current) return;
     current.scrapedNote = report.ok
@@ -1877,7 +1948,7 @@ async function copyPath(path: string): Promise<void> {
  * `shell.showItemInFolder` 对不存在的路径既不做事也不报错 —— 表现就是"点了没反应"。
  */
 async function reveal(path: string): Promise<void> {
-  const result = await window.kura.revealFile(path);
+  const result = await api.revealFile(path);
   if (result.ok) return;
   const name = path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
   note.value = `文件不在盘上了: ${name} —— 索引还是旧的, 扫一遍库会清掉这一行`;
@@ -1895,7 +1966,7 @@ async function revealItem(): Promise<void> {
   const key = activeDetailKey.value;
   const state = activeDetailState.value;
   if (!key || !state) return;
-  const files = await window.kura.itemFiles(key);
+  const files = await api.itemFiles(key);
   if (files.length === 0) {
     note.value = `${key} 还没有登记到任何文件`;
     return;
@@ -1924,7 +1995,7 @@ async function refreshItems(): Promise<void> {
   const seq = ++refreshSeq;
   listInFlight.value++;
   try {
-    const result = await window.kura.items({
+    const result = await api.items({
       ...filters.value,
       // 侧栏选中哪个库, 列表就只看哪个库 —— 否则"共 3883 条"与"扫描只扫一个库"互相矛盾
       libraryId: selectedId.value ?? undefined,
@@ -2080,7 +2151,7 @@ async function toggleFilterDrawer(next?: boolean): Promise<void> {
   }
   tagQuery.value = "";
   actorQuery.value = "";
-  facets.value = await run("读取筛选项", () => window.kura.itemFacets({ libraryId: selectedId.value ?? undefined }));
+  facets.value = await run("读取筛选项", () => api.itemFacets({ libraryId: selectedId.value ?? undefined }));
   // 等候选值渲染完再放回滚动位置 —— 内容还没挂上去时设 scrollTop 会被夹成 0
   await nextTick();
   if (drawerBody.value) drawerBody.value.scrollTop = drawerScrollTop;
@@ -2161,7 +2232,7 @@ async function toggleCrackedOnly(): Promise<void> {
  */
 async function toggleFavorite(item: KuraItem): Promise<void> {
   const next = !item.favoritedAt;
-  const result = await window.kura.favoriteItem(item.key, next);
+  const result = await api.favoriteItem(item.key, next);
   item.favoritedAt = result.favoritedAt;
   favoritesTotal.value = Math.max(0, favoritesTotal.value + (next ? 1 : -1));
   if (onlyFavorites.value && !next) await refreshItems();
@@ -2238,7 +2309,7 @@ async function commitRename(library: KuraLibrary): Promise<void> {
   renamingId.value = null;
   if (!name || name === library.name) return;
 
-  const updated = await run("改名", () => window.kura.renameLibrary(library.id, name));
+  const updated = await run("改名", () => api.renameLibrary(library.id, name));
   if (updated) {
     await refreshAll();
     note.value = `已改名为 ${updated.name}`;
@@ -2247,7 +2318,20 @@ async function commitRename(library: KuraLibrary): Promise<void> {
 
 async function addLibrary(domain: "av" | "video" = "av"): Promise<void> {
   libMenu.value = false;
-  const library = await run("添加媒体库", () => window.kura.addLibrary(domain));
+  // 浏览器不能弹 Electron 目录框: 走服务端目录浏览/手填, 再把路径放进请求体
+  if (api.transport === "http") {
+    pathPicker.value = {
+      mode: "add",
+      domain,
+      title: `选择${domain === "video" ? "影视" : "番号制"}媒体库根目录`,
+    };
+    return;
+  }
+  await finishAddLibrary(domain);
+}
+
+async function finishAddLibrary(domain: "av" | "video", root?: string): Promise<void> {
+  const library = await run("添加媒体库", () => api.addLibrary(domain, root));
   if (library) {
     closeAllDetailTabs();
     await refreshAll();
@@ -2259,7 +2343,7 @@ async function addLibrary(domain: "av" | "video" = "av"): Promise<void> {
 /** 删库: 只删库与文件索引, 磁盘上什么都不动。 */
 async function removeLibrary(library: KuraLibrary): Promise<void> {
   try {
-    const result = await window.kura.removeLibrary(library.id);
+    const result = await api.removeLibrary(library.id);
     removingId.value = null;
     if (selectedId.value === library.id) selectedId.value = null;
     // 删库可能让打开的详情条目一起消失, 别留死 tab
@@ -2321,11 +2405,11 @@ async function onLibPointerUp(): Promise<void> {
   await nextTick();
   animateLibReflow(rects);
   try {
-    const saved = await window.kura.reorderLibraries(next.map((library) => library.id));
+    const saved = await api.reorderLibraries(next.map((library) => library.id));
     if (saved.length) libraries.value = saved;
   } catch (err) {
     error.value = `保存库顺序失败: ${err instanceof Error ? err.message : String(err)}`;
-    libraries.value = (await window.kura.libraries()) ?? libraries.value;
+    libraries.value = (await api.libraries()) ?? libraries.value;
   }
 }
 
@@ -2399,7 +2483,7 @@ async function scanLibrary(force: boolean): Promise<void> {
     if (targets.length === 0) return;
     const reports: { name: string; counts: KuraScanReport["counts"] }[] = [];
     for (const library of targets) {
-      const report = await run(`扫描 ${library.name}`, () => window.kura.scan(library.id, { force }));
+      const report = await run(`扫描 ${library.name}`, () => api.scan(library.id, { force }));
       if (!report) break;
       reports.push({ name: library.name, counts: report.counts });
     }
@@ -2411,7 +2495,7 @@ async function scanLibrary(force: boolean): Promise<void> {
     return;
   }
   events.value = [];
-  const report = await run("扫描", () => window.kura.scan(selectedId.value!, { force }));
+  const report = await run("扫描", () => api.scan(selectedId.value!, { force }));
   if (report) {
     const { counts } = report;
     // 影视库的"未识别"是**目录级**的(一个目录 = 一部剧/电影), av 库是文件级的。
@@ -2448,7 +2532,7 @@ async function doScrape(): Promise<void> {
   runningLabel.value = `刮削 · ${selected.value?.name ?? "全部库"}`;
   progress.value = { index: 0, total: 0, key: "准备中", ok: true };
   // 不再固定 20 条: 待刮削多少就跑多少(进度与停止已有)
-  const batch = await run("刮削", () => window.kura.scrapePending(pendingTotal.value || 1000));
+  const batch = await run("刮削", () => api.scrapePending(pendingTotal.value || 1000));
   progress.value = null;
   runningLabel.value = "";
   if (batch) {
@@ -2470,7 +2554,7 @@ async function translateAll(): Promise<void> {
   tab.value = "tasks";
   runningLabel.value = "翻译 · 待处理";
   translateProgress.value = { index: 0, total: 0, key: "准备中" };
-  const result = await run("批量翻译", () => window.kura.translatePending(1000));
+  const result = await run("批量翻译", () => api.translatePending(1000));
   translateProgress.value = null;
   runningLabel.value = "";
   if (result) {
@@ -2503,7 +2587,7 @@ async function translateSelected(): Promise<void> {
   // 必须传普通数组: picked 是 Vue 的响应式代理, IPC 的结构化克隆克隆不了它
   // (报错是 "An object could not be cloned")。
   const keys = [...picked.value];
-  const result = await run("翻译选中", () => window.kura.translateItems(keys));
+  const result = await run("翻译选中", () => api.translateItems(keys));
   translateProgress.value = null;
   runningLabel.value = "";
   if (result) {
@@ -2513,12 +2597,12 @@ async function translateSelected(): Promise<void> {
 }
 
 async function cancelTranslate(): Promise<void> {
-  await window.kura.cancelTranslate();
+  await api.cancelTranslate();
   note.value = "正在停止翻译…";
 }
 
 async function cancelScrape(): Promise<void> {
-  await window.kura.cancelScrape();
+  await api.cancelScrape();
   note.value = "正在停止…已发出的请求会立刻中断";
 }
 
@@ -2558,7 +2642,7 @@ function clearPicked(): void {
 /** 全选**当前筛选结果的全部 N 条**(不分页)。一条 key 一个字符串, 不用搬整条字段。 */
 async function pickAllMatching(): Promise<void> {
   const result = await run("全选", () =>
-    window.kura.itemKeys({
+    api.itemKeys({
       ...filters.value,
       libraryId: selectedId.value ?? undefined,
       state: filters.value.state as "unscraped" | "scraped" | "exhausted" | undefined,
@@ -2581,7 +2665,7 @@ async function toggleTaskFailures(task: KuraTask): Promise<void> {
     return;
   }
   openTaskId.value = task.id;
-  taskFailureList.value = (await window.kura.taskFailures(task.id)) ?? [];
+  taskFailureList.value = (await api.taskFailures(task.id)) ?? [];
 }
 
 /**
@@ -2599,7 +2683,7 @@ function formatTime(seconds: number | null): string {
 
 /** 「停止」按钮按当前在跑的东西分派 —— 三者共用一个 AbortController。 */
 async function cancelRunning(): Promise<void> {
-  await window.kura.cancelScrape();
+  await api.cancelScrape();
 }
 
 /** 任务类型与状态在库里是英文枚举, 界面上必须说人话。 */
@@ -2619,7 +2703,7 @@ function taskStatusLabel(status: string): string {
  * 停不了, 那时后端会明确说"不是本界面发起的", 不要在这里假装成功。
  */
 async function stopTask(task: KuraTask): Promise<void> {
-  const result = await run("停止任务", () => window.kura.stopTask(task.id));
+  const result = await run("停止任务", () => api.stopTask(task.id));
   if (!result?.stopped) return;
   note.value = `已请求停止 #${task.id} (${taskTypeLabel(task.type)}), 正在收尾`;
   await refreshAll();
@@ -2629,7 +2713,7 @@ async function stopTask(task: KuraTask): Promise<void> {
 async function retryTask(task: KuraTask, onlyFailed: boolean): Promise<void> {
   runningLabel.value = `${taskTypeLabel(task.type)} · ${onlyFailed ? "重跑失败项" : "整批重跑"}`;
   tab.value = "tasks";
-  const rerun = await run("重跑任务", () => window.kura.retryTask(task.id, onlyFailed));
+  const rerun = await run("重跑任务", () => api.retryTask(task.id, onlyFailed));
   runningLabel.value = "";
   openTaskId.value = null;
   taskFailureList.value = [];
@@ -2670,7 +2754,7 @@ async function refreshDetailTab(key: string): Promise<void> {
   if (!state) return;
   const seq = ++state.loadSeq;
   try {
-    const fresh = await window.kura.item(key);
+    const fresh = await api.item(key);
     const current = detailStates.value[key];
     if (!current || current.loadSeq !== seq) return;
     if (!fresh) {
@@ -2979,9 +3063,9 @@ async function filterFromDetail(key: FilterKey, value: string): Promise<void> {
 
 /** 详情里就地补一张图, 省得为了一个条目去勾选列表。 */
 async function fetchOneImage(key: string): Promise<void> {
-  const result = await run("下载图片", () => window.kura.fetchPoster(key));
+  const result = await run("下载图片", () => api.fetchPoster(key));
   if (!result) return;
-  const fresh = await window.kura.item(key).catch(() => null);
+  const fresh = await api.item(key).catch(() => null);
   if (fresh) {
     const state = detailStates.value[key];
     if (state) {
@@ -3010,7 +3094,7 @@ async function scrapePicked(): Promise<void> {
   // "An object could not be cloned"。
   tab.value = "tasks";
   runningLabel.value = `刮削选中 · ${picked.value.length} 条`;
-  const result = await run("刮削", () => window.kura.scrapeKeys([...picked.value]));
+  const result = await run("刮削", () => api.scrapeKeys([...picked.value]));
   runningLabel.value = "";
   if (result) {
     const failed = result.reports.filter((entry) => !entry.ok);
@@ -3029,7 +3113,7 @@ async function postersPicked(): Promise<void> {
     const failed: { key: string; error: string }[] = [];
     for (const key of keys) {
       try {
-        outputs.push(await window.kura.fetchPoster(key));
+        outputs.push(await api.fetchPoster(key));
       } catch (err) {
         failed.push({ key, error: ipcErrorMessage(err) });
       }
@@ -3048,7 +3132,7 @@ async function postersPicked(): Promise<void> {
 
 /** 单条改类型: 只影响这条的刮削路由, 不动已有字段。 */
 async function retypeOne(key: string, contentType: string): Promise<void> {
-  const result = await run("改类型", () => window.kura.retypeItem(key, contentType));
+  const result = await run("改类型", () => api.retypeItem(key, contentType));
   if (!result) return;
   // `retypeItem` 回的是 core 的条目 (没有 coverUrl/panoramaUrl): 合并而不是直接替掉, 否则整页详情的图会消失
   if (result.item) {
@@ -3061,7 +3145,7 @@ async function retypeOne(key: string, contentType: string): Promise<void> {
 
 /** 批量修正: 先只查(不动数据), 报出条数, 人确认后才写。 */
 async function retypeDetect(): Promise<void> {
-  const preview = await run("检查内容类型", () => window.kura.retypeDetect(false));
+  const preview = await run("检查内容类型", () => api.retypeDetect(false));
   if (!preview) return;
   if (preview.changes.length === 0) {
     note.value = "没有内容类型判错的条目。";
@@ -3076,7 +3160,7 @@ async function retypeDetect(): Promise<void> {
     note.value = `已取消, 未改动 (${preview.changes.length} 条待修)`;
     return;
   }
-  const applied = await run("修正内容类型", () => window.kura.retypeDetect(true));
+  const applied = await run("修正内容类型", () => api.retypeDetect(true));
   if (applied) {
     note.value = `已修正 ${applied.changes.length} 条内容类型`;
     await refreshAll();
@@ -3102,7 +3186,7 @@ async function writeNfoFiles(numbers?: string[]): Promise<void> {
   const report = await run(
     "检查 NFO",
     () =>
-      window.kura.syncNfo({
+      api.syncNfo({
         libraryId: selected.value!.id,
         ...(numbers ? { numbers } : {}),
       }),
@@ -3131,7 +3215,7 @@ async function applyNfoSync(): Promise<void> {
   const applied = await run(
     "同步 NFO",
     () =>
-      window.kura.syncNfo({
+      api.syncNfo({
         libraryId: selected.value!.id,
         apply: true,
         ...(numbers ? { numbers } : {}),
@@ -3176,7 +3260,7 @@ async function togglePin(field: string): Promise<void> {
   if (!key || !state || !item) return;
   const pinned = item.pinned.includes(field);
   const updated = await run("更新锁定", () =>
-    window.kura.updateItem(pinned ? { key, unpin: [field] } : { key, pin: [field] }),
+    api.updateItem(pinned ? { key, unpin: [field] } : { key, pin: [field] }),
   );
   if (updated) {
     // `updateItem` 也不带图片 URL: 保留当前详情的图, 只把锁定状态合并进来
@@ -3199,7 +3283,7 @@ function fieldValue(item: KuraItem, field: string): string {
 async function toggleOrganize(event: Event): Promise<void> {
   if (selectedId.value === null) return;
   const enabled = (event.target as HTMLInputElement).checked;
-  const updated = await run("切换整理开关", () => window.kura.setLibraryOrganize(selectedId.value!, enabled));
+  const updated = await run("切换整理开关", () => api.setLibraryOrganize(selectedId.value!, enabled));
   if (updated) {
     plan.value = null;
     await refreshAll();
@@ -3209,7 +3293,7 @@ async function toggleOrganize(event: Event): Promise<void> {
 
 async function applyDimension(): Promise<void> {
   if (selectedId.value === null || !dimension.value) return;
-  const updated = await run("切换整理维度", () => window.kura.setLibraryTemplate(selectedId.value!, dimension.value));
+  const updated = await run("切换整理维度", () => api.setLibraryTemplate(selectedId.value!, dimension.value));
   if (updated) {
     // 计划已失效, 清掉, 让用户重新预览
     plan.value = null;
@@ -3225,7 +3309,7 @@ async function preview(): Promise<void> {
     note.value = "该库已设为只索引, 不会整理。要整理请先勾选「允许整理」。";
     return;
   }
-  const report = await run("生成计划", () => window.kura.organizePreview(selectedId.value!));
+  const report = await run("生成计划", () => api.organizePreview(selectedId.value!));
   if (report) {
     plan.value = report.plan;
     planWarnings.value = report.warnings ?? [];
@@ -3238,7 +3322,7 @@ async function apply(): Promise<void> {
   if (selectedId.value === null) return;
   organizeProgress.value = { index: 0, total: 0, key: "准备中" };
   runningLabel.value = "整理";
-  const report = await run("整理", () => window.kura.organizeApply(selectedId.value!));
+  const report = await run("整理", () => api.organizeApply(selectedId.value!));
   organizeProgress.value = null;
   runningLabel.value = "";
   if (report) {
@@ -3271,7 +3355,7 @@ async function checkForUpdate(): Promise<void> {
   if (updateChecking.value) return;
   updateChecking.value = true;
   try {
-    updateCheck.value = await window.kura.checkUpdate();
+    updateCheck.value = await api.checkUpdate();
   } catch (err) {
     updateCheck.value = {
       current: info.value?.version ?? "",
@@ -3332,7 +3416,7 @@ async function saveConfig(): Promise<void> {
     note.value = "没有改动";
     return;
   }
-  const saved = await run("保存配置", () => window.kura.configSet(patch));
+  const saved = await run("保存配置", () => api.configSet(patch));
   if (saved) {
     apiIdInput.value = "";
     affiliateInput.value = "";
@@ -3353,7 +3437,7 @@ async function toggleLanPlay(event: Event): Promise<void> {
   lanBusy.value = true;
   try {
     const next = await run(enabled ? "开启手机播放" : "关闭手机播放", () =>
-      enabled ? window.kura.lanPlayStart() : window.kura.lanPlayStop(),
+      enabled ? api.lanPlayStart() : api.lanPlayStop(),
     );
     if (next) {
       lanPlay.value = next;
@@ -3365,7 +3449,7 @@ async function toggleLanPlay(event: Event): Promise<void> {
       }
     } else {
       // IPC 抛错时界面要回到真实状态, 不能留着一个勾不上的复选框。
-      lanPlay.value = (await window.kura.lanPlayStatus().catch(() => null)) ?? lanPlay.value;
+      lanPlay.value = (await api.lanPlayStatus().catch(() => null)) ?? lanPlay.value;
     }
   } finally {
     lanBusy.value = false;
@@ -3382,21 +3466,21 @@ async function copyLanUrl(url: string): Promise<void> {
 }
 
 function openDataDir(): void {
-  void window.kura.openDataDir();
+  void api.openDataDir();
 }
 
 /** 测试 TMDB: 真发一次请求, 验 key + 语言 + 网络。 */
 async function testTmdb(): Promise<void> {
   tmdbTest.value = null;
   try {
-    tmdbTest.value = await window.kura.tmdbTest();
+    tmdbTest.value = await api.tmdbTest();
   } catch (err) {
     tmdbTest.value = { ok: false, status: "ERROR", error: err instanceof Error ? err.message : String(err) };
   }
 }
 
 async function testLlm(): Promise<void> {
-  llmTest.value = await run("测试 LLM", () => window.kura.testLlm());
+  llmTest.value = await run("测试 LLM", () => api.testLlm());
 }
 
 /**
@@ -3424,45 +3508,23 @@ function runPrimary(): void {
 }
 
 async function testProxy(): Promise<void> {
-  proxyTest.value = await run("测试代理", () => window.kura.proxyTest());
+  proxyTest.value = await run("测试代理", () => api.proxyTest());
 }
 
 async function testDmm(): Promise<void> {
-  dmmTest.value = await run("测试 DMM", () => window.kura.testDmm("SSIS-001"));
+  dmmTest.value = await run("测试 DMM", () => api.testDmm("SSIS-001"));
 }
 </script>
 
 <template>
-  <!-- 自绘标题栏: 系统边框去掉了(frame:false), 三件事都在这里 —— 拖拽移动、窗口按钮、开发者工具 -->
-  <div class="titlebar">
-    <span class="titlebar-brand">Kura</span>
-    <div class="titlebar-drag" />
-    <span v-if="busy" class="titlebar-status muted">{{ busy }}</span>
-    <button
-      type="button"
-      class="titlebar-btn"
-      title="开发者工具 (F12)"
-      aria-label="开发者工具"
-      @click="openDevTools()"
-    >
-      &lt;/&gt;
-    </button>
-    <button type="button" class="titlebar-btn" title="最小化" aria-label="最小化" @click="minimizeWindow()">
-      ─
-    </button>
-    <button
-      type="button"
-      class="titlebar-btn"
-      :title="windowMaximized ? '还原' : '最大化'"
-      :aria-label="windowMaximized ? '还原窗口' : '最大化'"
-      @click="toggleMaximizeWindow()"
-    >
-      {{ windowMaximized ? "❐" : "□" }}
-    </button>
-    <button type="button" class="titlebar-btn close" title="关闭" aria-label="关闭窗口" @click="closeWindow()">
-      ✕
-    </button>
-  </div>
+  <!-- 浏览器无/错 token: 给明确提示 (服务端数据路由仍 404); 桌面端 authState 恒为 ok -->
+  <TokenGate
+    v-if="authState !== 'ok'"
+    :state="authState === 'missing' ? 'missing' : authState === 'invalid' ? 'invalid' : 'checking'"
+    @submit="applyToken"
+  />
+  <template v-else>
+  <AppTitleBar :busy="busy" :maximized="windowMaximized" />
   <main class="shell">
     <header class="top">
       <!-- 品牌名在标题栏上, 这里只留规模; 版本/引擎/schema 是排障信息, 挪到了设置页 -->
@@ -3830,7 +3892,7 @@ async function testDmm(): Promise<void> {
             <header
               class="detail-banner"
               :class="{
-                'is-cover-fallback': !detailHasPanorama && Boolean(detail.coverUrl),
+                'is-cover-fallback': !detailHasPanorama && Boolean(detailCoverUrl),
                 'is-plain': !detailBannerUrl,
               }"
             >
@@ -3852,7 +3914,7 @@ async function testDmm(): Promise<void> {
                 <span class="spacer" />
                 <div class="detail-actions">
                   <div class="reveal-wrap">
-                    <button type="button" class="detail-action" title="在资源管理器里打开这个文件" @click="revealItem">
+                    <button v-if="canReveal" type="button" class="detail-action" title="在资源管理器里打开这个文件" @click="revealItem">
                       打开位置
                     </button>
                     <!-- 多个目录时列出来让人自己选: 第一季和第二季在不同文件夹里 -->
@@ -3935,15 +3997,15 @@ async function testDmm(): Promise<void> {
             <div class="detail-body">
               <!-- 左栏: 竖版封面小海报卡。banner 已经拿走了「大图」的位置, 这里保留能看的竖版封面 + 放大。 -->
               <aside class="detail-visual" aria-label="封面">
-                <div v-if="detail.coverUrl" class="detail-cover detail-poster">
+                <div v-if="detailCoverUrl" class="detail-cover detail-poster">
                   <button
                     type="button"
                     class="cover-zoom"
                     :aria-label="`放大 ${detail.number} 的封面`"
                     title="查看大图"
-                    @click="zoom = detail.coverUrl!"
+                    @click="zoom = detailCoverUrl"
                   >
-                    <img :src="detail.coverUrl" :alt="`${detail.number} 封面`" />
+                    <img :src="detailCoverUrl ?? undefined" :alt="`${detail.number} 封面`" />
                   </button>
                 </div>
                 <div v-else class="detail-cover detail-poster detail-cover-blank">
@@ -3952,11 +4014,11 @@ async function testDmm(): Promise<void> {
                 </div>
                 <!-- 完整展开图在 banner 里, 小图看不清细节: 给一个能放大看原图的入口 -->
                 <button
-                  v-if="detail.panoramaUrl"
+                  v-if="detailPanoramaUrl"
                   type="button"
                   class="detail-mini-action"
                   title="打开完整展开图大图 (只在这里看, 不改海报与整理结果)"
-                  @click="zoom = detail.panoramaUrl!"
+                  @click="zoom = detailPanoramaUrl"
                 >
                   看完整展开图
                 </button>
@@ -3992,7 +4054,7 @@ async function testDmm(): Promise<void> {
                     <span class="label">{{ FIELD_LABEL[field] }}</span>
                     <template v-if="IMAGE_FIELDS.includes(field)">
                       <span class="value" :title="fieldValue(detail, field)">
-                        <template v-if="detail.coverUrl">已缓存 ✓</template>
+                        <template v-if="detailCoverUrl">已缓存 ✓</template>
                         <button
                           v-else
                           type="button"
@@ -4081,7 +4143,7 @@ async function testDmm(): Promise<void> {
                       :aria-label="`把 ${dir.dir} 改成第几季`"
                     />
                     <button type="button" :disabled="!seasonDraft[dir.dir]" @click="applyDirSeason(dir.dir)">改季</button>
-                    <button type="button" @click="reveal(dir.dir)">打开</button>
+                    <button v-if="canReveal" type="button" @click="reveal(dir.dir)">打开</button>
                   </div>
                   <p class="muted hint">
                     两个文件夹都指向同一部剧时（例如第一季和第二季），把其中一个改成第 2 季，否则两季的集号会撞在第一季上。
@@ -4284,7 +4346,7 @@ async function testDmm(): Promise<void> {
                   <button type="button" class="poster-open" :title="displayTitle(item)" @click="openDetail(item)">
                     <img
                       v-if="item.coverUrl"
-                      :src="item.coverUrl"
+                      :src="imageUrl(item.coverUrl) ?? undefined"
                       :alt="displayTitle(item)"
                       loading="lazy"
                       decoding="async"
@@ -4702,7 +4764,7 @@ async function testDmm(): Promise<void> {
                   >
                     手动加入
                   </button>
-                  <button type="button" @click="reveal(node.dir)">定位</button>
+                  <button v-if="canReveal" type="button" @click="reveal(node.dir)">定位</button>
                 </div>
               </div>
 
@@ -4731,7 +4793,7 @@ async function testDmm(): Promise<void> {
                     <button type="button" :disabled="busy || selectedId === null" @click="openLocalDialog(fileCandidate(file))">
                       手动加入
                     </button>
-                    <button type="button" @click="reveal(file.path)">定位</button>
+                    <button v-if="canReveal" type="button" @click="reveal(file.path)">定位</button>
                   </div>
                 </li>
                 <li v-if="node.files.length > 120" class="tree-more muted">
@@ -4795,7 +4857,7 @@ async function testDmm(): Promise<void> {
                 <td class="mono">{{ Math.max(1, Math.round(file.size / 1024)) }} KB</td>
                 <td class="row-actions">
                   <button type="button" @click="copyPath(file.path)">复制路径</button>
-                  <button type="button" @click="reveal(file.path)">定位</button>
+                  <button v-if="canReveal" type="button" @click="reveal(file.path)">定位</button>
                 </td>
               </tr>
               <tr v-if="unparsedFiles.length === 0">
@@ -4830,7 +4892,7 @@ async function testDmm(): Promise<void> {
             <span class="muted">当前模板: <code>{{ selected?.template }}</code></span>
             <span class="spacer" />
             <!-- 这两个也是写磁盘的, 跟整理放在一起: 都要先列清单再确认 -->
-            <button type="button" :disabled="busy || !selected" @click="cleanupDirs">清理空目录</button>
+            <button type="button" :disabled="busy || !selected || Boolean(organizeBlockedReason)" @click="cleanupDirs">清理空目录</button>
             <button type="button" :disabled="busy || !selected" @click="writeNfoFiles()">同步 NFO</button>
           </div>
           <div v-else class="lib-config">
@@ -4847,7 +4909,7 @@ async function testDmm(): Promise<void> {
               影视库没有整理维度: 形状由条目类型决定, 剧多一层 Season
             </span>
             <span class="spacer" />
-            <button type="button" :disabled="busy || !selected" @click="cleanupDirs">清理空目录</button>
+            <button type="button" :disabled="busy || !selected || Boolean(organizeBlockedReason)" @click="cleanupDirs">清理空目录</button>
             <button type="button" :disabled="busy || !selected" @click="writeNfoFiles()">同步 NFO</button>
           </div>
           <p v-if="!isVideoMode" class="muted note-line">
@@ -4858,6 +4920,7 @@ async function testDmm(): Promise<void> {
             <code>片名 (年份) / 片名 (年份).mkv</code> · 认不出集号的文件不搬。
           </p>
 
+          <p v-if="organizeBlockedReason" class="warn">整理不可用：{{ organizeBlockedReason }}（预览仍可用）</p>
           <div v-if="!plan" class="muted">点左侧「整理预览」生成计划。</div>
           <template v-else>
             <p class="summary">
@@ -4886,7 +4949,7 @@ async function testDmm(): Promise<void> {
               </template>
               <template v-else>
                 <span class="warn">会移动 {{ plan.summary.move }} 个文件, 不可撤销。确认?</span>
-                <button type="button" class="danger" :disabled="busy" @click="apply">确认执行</button>
+                <button type="button" class="danger" :disabled="busy || Boolean(organizeBlockedReason)" @click="apply">确认执行</button>
                 <button type="button" :disabled="busy" @click="confirmApply = false">取消</button>
               </template>
             </div>
@@ -5008,7 +5071,7 @@ async function testDmm(): Promise<void> {
             <input :value="info?.dataDir ?? ''" readonly class="mono" />
           </label>
           <div class="row">
-            <button type="button" @click="openDataDir">打开数据目录</button>
+            <button v-if="!isWeb" type="button" @click="openDataDir">打开数据目录</button>
             <span class="muted">
               当前 {{ info?.libraries ?? 0 }} 个媒体库 · {{ info?.items ?? 0 }} 个条目 · schema v{{ info?.schemaVersion }} ·
               v{{ info?.version }} ({{ info?.dbRuntime }})
@@ -5018,26 +5081,28 @@ async function testDmm(): Promise<void> {
             </span>
           </div>
 
-          <h2>版本</h2>
-          <p class="muted">
-            当前 Kura v{{ info?.version ?? "?" }}。只查线上有没有更新的版本, 不会自动下载安装 ——
-            发布包没有代码签名, 自动更新在 Windows 上每次都要点「仍要运行」, 不如把你送到发布页。
-          </p>
-          <div class="row">
-            <button type="button" :disabled="updateChecking" @click="checkForUpdate">
-              {{ updateChecking ? "正在查…" : "检查更新" }}
-            </button>
-            <span v-if="updateCheck?.error" class="muted">查不到: {{ updateCheck.error }}</span>
-            <span v-else-if="updateCheck?.newer" class="note">
-              有新版本 v{{ updateCheck.latest }}
-              <template v-if="updateCheck.publishedAt">（{{ updateCheck.publishedAt.slice(0, 10) }} 发布）</template>
-            </span>
-            <span v-else-if="updateCheck" class="muted">已是最新 (v{{ updateCheck.latest ?? updateCheck.current }})</span>
-          </div>
-          <div v-if="updateCheck?.newer && updateCheck.url" class="row">
-            <!-- 走 window-open → 主进程 setWindowOpenHandler 转给系统浏览器 -->
-            <a :href="updateCheck.url" target="_blank" rel="noreferrer">打开发布页</a>
-          </div>
+          <template v-if="!isWeb">
+            <h2>版本</h2>
+            <p class="muted">
+              当前 Kura v{{ info?.version ?? "?" }}。只查线上有没有更新的版本, 不会自动下载安装 ——
+              发布包没有代码签名, 自动更新在 Windows 上每次都要点「仍要运行」, 不如把你送到发布页。
+            </p>
+            <div class="row">
+              <button type="button" :disabled="updateChecking" @click="checkForUpdate">
+                {{ updateChecking ? "正在查…" : "检查更新" }}
+              </button>
+              <span v-if="updateCheck?.error" class="muted">查不到: {{ updateCheck.error }}</span>
+              <span v-else-if="updateCheck?.newer" class="note">
+                有新版本 v{{ updateCheck.latest }}
+                <template v-if="updateCheck.publishedAt">（{{ updateCheck.publishedAt.slice(0, 10) }} 发布）</template>
+              </span>
+              <span v-else-if="updateCheck" class="muted">已是最新 (v{{ updateCheck.latest ?? updateCheck.current }})</span>
+            </div>
+            <div v-if="updateCheck?.newer && updateCheck.url" class="row">
+              <!-- 走 window-open → 主进程 setWindowOpenHandler 转给系统浏览器 -->
+              <a :href="updateCheck.url" target="_blank" rel="noreferrer">打开发布页</a>
+            </div>
+          </template>
 
           <h2>数据源</h2>
           <p class="muted">
@@ -5217,6 +5282,7 @@ async function testDmm(): Promise<void> {
             刮削时下载图片
           </label>
 
+          <template v-if="!isWeb">
           <h2>手机播放（局域网）</h2>
           <p class="muted">
             可选功能，默认关闭。打开后电脑会在局域网内启动一个只读 HTTP 服务：手机连同一 Wi-Fi，
@@ -5248,6 +5314,8 @@ async function testDmm(): Promise<void> {
                 <button type="button" class="link" @click="copyLanUrl(url)">复制</button>
               </li>
             </ul>
+          </template>
+
           </template>
 
           <h2>代理</h2>
@@ -5530,7 +5598,16 @@ async function testDmm(): Promise<void> {
       </div>
     </div>
 
+  <!-- 浏览器目录选择: 建库/搬库根不能弹 Electron 对话框 -->
+  <PathPickerModal
+    v-if="pathPicker"
+    :title="pathPicker.title"
+    :initial-path="pathPicker.mode === 'relocate' ? pathPicker.initialPath : undefined"
+    @pick="onPathPicked"
+    @close="pathPicker = null"
+  />
   </main>
+  </template>
 </template>
 
 <style>

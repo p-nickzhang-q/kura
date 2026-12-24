@@ -703,5 +703,6 @@ interface KuraBridge {
 // 这个文件不是模块 (没有 import/export), 所以直接用顶层 interface 合并即可;
 // 用 declare global 需要文件本身是模块, 否则整个声明会被静默忽略。
 interface Window {
-  kura: KuraBridge;
+  /** Electron preload 注入; 浏览器里不存在 (运行时按它选 ipc 还是 http)。 */
+  kura?: KuraBridge;
 }
