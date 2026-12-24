@@ -124,4 +124,5 @@ export const KURA_LOCAL_ONLY_METHODS: readonly string[] = [
   "lanPlayStatus",
   "lanPlayStart",
   "lanPlayStop",
+  "lanPlaySetHardware",
 ];

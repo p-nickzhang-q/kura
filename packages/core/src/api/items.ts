@@ -13,6 +13,7 @@ import { countItems, getItem, listItems, type ListItemOptions } from "../tasks/s
 import { getPlaybackMap, summarizeItemPlayback, summarizeItemsPlayback, type PlaybackFileEntry } from "../playback";
 import {
   buildCopyCodecs,
+  buildFilePlaybackMeta,
   classifyDirectPlay,
   probeMedia,
   resolveItemImagePath,
@@ -157,6 +158,8 @@ async function itemApi(rt: Runtime, key: string) {
       const directPlay = classifyDirectPlay(probe, resolved ?? row.path);
       // 直连 H.264/AAC 且 ffmpeg 可用时给 MSE 重封装 codecs; 否则 null 走原生直连
       const copyCodecs = directPlay && caps.ffmpeg && resolved ? buildCopyCodecs(probe, resolved) : null;
+      // 安卓选源用的真实编码 + HLS 可用性 (复用同一次 probe, 不额外扫片; 旧客户端忽略新增字段)
+      const playbackMeta = buildFilePlaybackMeta(probe, resolved !== null, caps);
       const progress = progressMap.get(row.id) ?? null;
       return {
         id: row.id,
@@ -168,6 +171,9 @@ async function itemApi(rt: Runtime, key: string) {
         directPlay,
         copyCodecs,
         transcode: !directPlay && caps.transcode,
+        media: playbackMeta.media,
+        hls: playbackMeta.hls,
+        hlsReason: playbackMeta.hlsReason,
         durationSec: probe?.durationSec ?? fallbackDuration,
         progress: progress
           ? {

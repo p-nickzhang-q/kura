@@ -850,6 +850,8 @@ async function refreshAll(): Promise<void> {
   info.value = nextInfo ?? info.value;
   config.value = nextConfig ?? config.value;
   lanPlay.value = nextLanPlay ?? lanPlay.value;
+  // 重启后自动启动失败不能只留在设置页角落里; 首次刷新就把错误冒到可见位置。
+  if (nextLanPlay?.error) error.value = `手机播放启动失败: ${nextLanPlay.error}`;
   translateOn.value = config.value?.settings.translate ?? false;
   saveImagesOn.value = config.value?.settings.saveImages !== false;
   suggestAliasesOn.value = config.value?.settings.suggestAliases !== false;
@@ -3465,8 +3467,32 @@ async function saveConfig(): Promise<void> {
   }
 }
 
-async function toggleLanPlay(event: Event): Promise<void> {
+async function toggleLanHardware(event: Event): Promise<void> {
   const enabled = (event.target as HTMLInputElement).checked;
+  lanBusy.value = true;
+  try {
+    const next = await run(enabled ? "开启硬件转码" : "关闭硬件转码", () =>
+      api.lanPlaySetHardware(enabled),
+    );
+    if (next) {
+      lanPlay.value = next;
+      note.value = enabled
+        ? "已开启硬件转码（自动探测 NVENC / QSV / AMF，失败自动回退软件）"
+        : "已关闭硬件转码，使用软件编码 libx264";
+    } else {
+      // 失败时回读真实状态, 不让复选框停在未保存的值上
+      const current = (await api.lanPlayStatus().catch(() => null)) ?? lanPlay.value;
+      lanPlay.value = current;
+      if (current && event.target) (event.target as HTMLInputElement).checked = current.hardwareTranscode === true;
+    }
+  } finally {
+    lanBusy.value = false;
+  }
+}
+
+async function toggleLanPlay(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const enabled = input.checked;
   lanBusy.value = true;
   try {
     const next = await run(enabled ? "开启手机播放" : "关闭手机播放", () =>
@@ -3474,15 +3500,22 @@ async function toggleLanPlay(event: Event): Promise<void> {
     );
     if (next) {
       lanPlay.value = next;
+      // 受控 checkbox 的原生状态在点击时已翻转; 即使 running 前后都是 false,
+      // 也要显式同步 DOM, 否则启动失败会看起来像"开关开着但服务没跑"。
+      input.checked = next.running === true;
       if (next.error) {
         error.value = `手机播放启动失败: ${next.error}`;
         note.value = null;
+      } else if (next.running) {
+        note.value = "手机播放已开启";
       } else {
-        note.value = enabled ? "手机播放已开启" : "手机播放已关闭";
+        note.value = "手机播放已关闭";
       }
     } else {
       // IPC 抛错时界面要回到真实状态, 不能留着一个勾不上的复选框。
-      lanPlay.value = (await api.lanPlayStatus().catch(() => null)) ?? lanPlay.value;
+      const current = (await api.lanPlayStatus().catch(() => null)) ?? lanPlay.value;
+      lanPlay.value = current;
+      input.checked = current?.running === true;
     }
   } finally {
     lanBusy.value = false;
@@ -5334,7 +5367,8 @@ async function testDmm(): Promise<void> {
             可选功能，默认关闭。打开后电脑会在局域网内启动一个只读 HTTP 服务：手机连同一 Wi-Fi，
             用浏览器打开下面的地址即可浏览影片、看封面、播放并拖动进度；
             也可以复制视频直链丢给 VLC / MX Player。所有请求都要带随机 token，只读不改库，不转码；
-            关闭开关或退出 Kura 会立刻停掉服务。
+            关闭开关或退出 Kura 会立刻停掉服务。端口固定使用 48620–48639（尽量从 48620 起）；
+            启动时若端口被旧 Kura 进程占用，会先结束旧 Kura 后重试原端口，不会结束无关程序。
           </p>
           <div class="row">
             <label class="check">
@@ -5350,6 +5384,22 @@ async function testDmm(): Promise<void> {
             <span v-else class="muted">未开启</span>
           </div>
           <p v-if="lanPlay?.error" class="warn">启动失败：{{ lanPlay.error }}</p>
+          <label class="check">
+            <input
+              type="checkbox"
+              :checked="lanPlay?.hardwareTranscode === true"
+              :disabled="busy || lanBusy"
+              @change="toggleLanHardware"
+            />
+            可选硬件转码（默认关闭，自动探测 NVENC / QSV / AMF）
+          </label>
+          <p class="muted hint">
+            关闭时固定用软件编码 libx264（兼容优先）。开启后后台用短合成帧实际编码探测本机 NVIDIA NVENC /
+            Intel QSV / AMD AMF，不会阻塞启动或起播；只有视频全转码（安卓 HLS 与网页转码）可能用硬编，
+            原画直连、无损重封装、仅转音频不受影响。硬编初始化或运行失败会自动回退 libx264，
+            并在本次运行内不再反复尝试；当前播放会话随之安全重建。Kura 不安装驱动，驱动/显卡需系统已有；
+            此偏好只保存在本机 config.json，局域网客户端无法修改。
+          </p>
           <template v-if="lanPlay?.running">
             <p v-if="!lanPlay.hasLanAddress" class="warn">
               没有检测到局域网 IPv4 地址（可能没连 Wi-Fi / 网线），下面的地址只能本机访问。

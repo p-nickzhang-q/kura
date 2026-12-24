@@ -343,7 +343,8 @@ describe("服务端 HTTP: /healthz / token 门槛 / 只读播放", () => {
   });
 
   test("与桌面内嵌 LAN 对同一请求返回同形 JSON / 同样的 Range 与图片字节", async () => {
-    lanInfo = await startLanServer(rt, { token: lanToken, port: 0, host: "127.0.0.1" });
+    // ADR 0022: 内嵌 LAN 只走固定端口范围, 不接受 port:0 的系统随机端口; 这里显式给一个范围外的测试端口
+    lanInfo = await startLanServer(rt, { token: lanToken, port: 48636, portAttempts: 1, host: "127.0.0.1" });
     lanBase = `http://127.0.0.1:${lanInfo.port}`;
 
     // 先把进度写进去, 让列表/详情都带 resume 聚合
@@ -362,13 +363,15 @@ describe("服务端 HTTP: /healthz / token 门槛 / 只读播放", () => {
       expect(await serverRes.json()).toEqual(await desktopRes.json());
     }
 
-    // capabilities: 桌面保持原三键, 服务端在同样的三键上多一个 revealInFolder:false
+    // capabilities: 桌面保持转码能力位原样 (ADR 0020 起含 duration/hls), 服务端在同样字段上多一个 revealInFolder:false
     const desktopCaps = (await (await fetch(`${lanBase}${auth("/api/capabilities", lanToken)}`)).json()) as Record<string, unknown>;
     const serverCaps = (await (await fetch(`${base}${auth("/api/capabilities")}`)).json()) as Record<string, unknown>;
-    expect(Object.keys(desktopCaps).sort()).toEqual(["ffmpeg", "ffprobe", "transcode"]);
+    expect(Object.keys(desktopCaps).sort()).toEqual(["duration", "ffmpeg", "ffprobe", "hls", "transcode"]);
     expect(serverCaps.ffmpeg).toBe(desktopCaps.ffmpeg);
     expect(serverCaps.ffprobe).toBe(desktopCaps.ffprobe);
     expect(serverCaps.transcode).toBe(desktopCaps.transcode);
+    expect(serverCaps.duration).toBe(desktopCaps.duration);
+    expect(serverCaps.hls).toBe(desktopCaps.hls);
     expect(serverCaps.revealInFolder).toBe(false);
 
     // 视频 Range: 状态/关键响应头/字节一致
@@ -405,7 +408,10 @@ describe("服务端 HTTP: /healthz / token 门槛 / 只读播放", () => {
         "服务端未找到 ffmpeg，无法转码播放；可复制直链用 VLC / MX。",
         "电脑端未找到 ffmpeg，无法转码播放；可复制直链用 VLC / MX。",
       )
-      .replaceAll("检查 Kura 服务端是否还开着。", "检查电脑端 Kura 是否还开着。");
+      .replaceAll("检查 Kura 服务端是否还开着。", "检查电脑端 Kura 是否还开着。")
+      .replaceAll("兼容转码（旧版宿主未细分）", "兼容转码（旧版电脑端未细分）")
+      .replaceAll("未知（旧版宿主未提供详细输出）", "未知（旧版电脑端未提供详细输出）")
+      .replaceAll("未知（旧版宿主或当前会话信息不可用）", "未知（旧版电脑端或当前会话信息不可用）");
     expect(serverAsDesktop).toBe(desktopPage.replaceAll(encodeURIComponent(lanToken), "TOKEN"));
   });
 

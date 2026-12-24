@@ -1,7 +1,7 @@
 /**
  * /api/capabilities 的 service: 按宿主实际能力回答。
  *
- * 桌面内嵌 LAN 保持原样只回 {ffmpeg, ffprobe, transcode} (ADR 0012 已有客户端依赖);
+ * 桌面内嵌 LAN 保持原样只回 transcodeCapabilities() ({ffmpeg, ffprobe, transcode, duration, hls});
  * 服务端没有 Electron, 额外声明:
  *  - revealInFolder:false (ADR 0028 决策 4: 无本地文件夹概念);
  *  - organizeAvailable + organizeReason: 探测媒体卷是否可写。只读卷 (Docker `:ro`)

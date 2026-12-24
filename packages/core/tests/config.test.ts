@@ -269,3 +269,48 @@ describe("脱敏值不许写回配置", () => {
     expect(loadSettings(paths).tmdbApiKey).toBe("another-real-key");
   });
 });
+
+describe("手机播放端口不再持久化 (ADR 0022)", () => {
+  test("旧 config.json 里遗留的 lanPort 被忽略且不会被写回", async () => {
+    expect("lanPort" in EMPTY_SETTINGS).toBe(false);
+    expect("lanPort" in loadSettings(paths)).toBe(false);
+
+    // 旧版本/测试可能留下 lanPort: 读取不报错、不进入 Settings; 之后再保存其它字段也不会保留它
+    await writeFile(
+      settingsPath(paths),
+      JSON.stringify({ proxy: "http://127.0.0.1:7890", lanPlay: true, lanToken: "tok-secret", lanPort: 48620 }),
+      "utf8",
+    );
+    const loaded = loadSettings(paths);
+    expect(loaded.proxy).toBe("http://127.0.0.1:7890");
+    expect(loaded.lanPlay).toBe(true);
+    expect(loaded.lanToken).toBe("tok-secret");
+    expect("lanPort" in loaded).toBe(false);
+    expect("lanPort" in maskSettings(loaded)).toBe(false);
+
+    saveSettings(paths, { proxy: "127.0.0.1:7890" });
+    const raw = await readFile(settingsPath(paths), "utf8");
+    expect(raw).not.toContain("lanPort");
+    expect(loadSettings(paths).lanPlay).toBe(true);
+
+    saveSettings(paths, { lanPlay: false });
+    const after = await readFile(settingsPath(paths), "utf8");
+    expect(after).not.toContain("lanPort");
+    expect(loadSettings(paths).lanPlay).toBe(false);
+  });
+
+  test("并发保存其它字段不会冲掉 lanPlay / lanToken / proxy / tmdbApiKey", async () => {
+    saveSettings(paths, { lanPlay: true, lanToken: "tok-secret" });
+    await Promise.all([
+      Promise.resolve().then(() => saveSettings(paths, { proxy: "http://127.0.0.1:7890" })),
+      Promise.resolve().then(() => saveSettings(paths, { lanPlay: true })),
+      Promise.resolve().then(() => saveSettings(paths, { tmdbApiKey: "real-key-abc" })),
+    ]);
+    const loaded = loadSettings(paths);
+    expect(loaded.proxy).toBe("http://127.0.0.1:7890");
+    expect(loaded.lanPlay).toBe(true);
+    expect(loaded.lanToken).toBe("tok-secret");
+    expect(loaded.tmdbApiKey).toBe("real-key-abc");
+    expect(await readFile(settingsPath(paths), "utf8")).not.toContain("lanPort");
+  });
+});

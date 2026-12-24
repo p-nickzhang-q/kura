@@ -53,8 +53,13 @@ android {
         applicationId = "com.kura.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 676
-        versionName = "0.6.76"
+        versionCode = 682
+        versionName = "0.6.82"
+
+        // libVLC 只带手机常见 ARM ABI (排除 x86/x86_64, 避免 APK 无谓膨胀)。
+        ndk {
+            abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a"))
+        }
     }
 
     signingConfigs {
@@ -96,11 +101,17 @@ android {
 
     buildFeatures {
         compose = true
+        // 版本更新检查显示当前版本 (BuildConfig.VERSION_NAME / VERSION_CODE), 随 build.gradle.kts 自动更新。
+        buildConfig = true
     }
 
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+        // libVLC 原生库体积大: 压缩存放 (安装时解压), 避免 APK 直接膨胀近百 MB。
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 }
@@ -124,13 +135,14 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // 原生播放器: 直连文件走 /video/:id 的 Range 流, 非直连文件走服务端 HLS 按需转码 (ADR 0016)。
-    implementation("androidx.media3:media3-exoplayer:1.4.1")
-    implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
-    implementation("androidx.media3:media3-ui:1.4.1")
+    // 原生播放内核: libVLC (VLC/FFmpeg, LGPL-2.1 动态链接, 见 THIRD-PARTY-NOTICES.md)。
+    // 直连文件走 /video/:id 的 HTTP Range, 兼容转码走服务端 HLS 2s 分段 (ADR 0016 / ADR 0026)。
+    implementation("org.videolan.android:libvlc-all:3.7.0")
 
     // 封面加载 (/image?key=...&kind=cover&token=...), Coil 自带占位/失败回退空间。
     implementation("io.coil-kt:coil-compose:2.7.0")
 
     testImplementation("junit:junit:4.13.2")
+    // JVM 单测里 org.json 只是 Android 空桩; 测试用同一 API 的纯 JVM 实现 (不进入 APK)。
+    testImplementation("org.json:json:20240303")
 }

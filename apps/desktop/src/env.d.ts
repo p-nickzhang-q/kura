@@ -295,6 +295,7 @@ interface KuraConfig {
     proxy: string;
     tmdbApiKey: string;
     lanPlay: boolean;
+    lanHardwareTranscode: boolean;
     lanToken: string;
     serverToken: string;
   };
@@ -310,7 +311,10 @@ interface KuraConfig {
 
 interface KuraLanPlayStatus {
   enabled: boolean;
+  /** 可选硬件转码偏好 (默认 false = 软件 libx264 兼容优先)。 */
+  hardwareTranscode: boolean;
   running: boolean;
+  /** 实际监听端口 (固定范围 48620–48639)。 */
   port: number | null;
   /** 完整访问链接 (含 token), 只在设置页展示给用户。 */
   urls: string[];
@@ -683,6 +687,7 @@ interface KuraBridge {
   lanPlayStatus(): Promise<KuraLanPlayStatus>;
   lanPlayStart(): Promise<KuraLanPlayStatus>;
   lanPlayStop(): Promise<KuraLanPlayStatus>;
+  lanPlaySetHardware(enabled: boolean): Promise<KuraLanPlayStatus>;
   configSet(patch: {
     apiId?: string;
     affiliateId?: string;

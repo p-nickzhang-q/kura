@@ -238,6 +238,16 @@ removes it again, character for character).
 Requirements: Windows 10/11 for the desktop app. The CLI is a single binary with no runtime
 dependency. The database is plain SQLite; schema migrations run automatically on open.
 
+## Phone playback (LAN)
+
+Optional and off by default: the desktop main process can serve a read-only LAN playback page and API with a random token.
+The port is always within the fixed range **48620–48639**, preferring 48620 so the phone's saved URL stays valid; there is no
+random/ephemeral port fallback and no port is persisted in config. On startup, bounded read-only diagnostics identify what holds
+a candidate port; **only a confirmed old Kura process** (never the current process, parents/ancestors, system PIDs, or debug /
+diagnostic-only mode) is gracefully terminated and, if needed, force-terminated before retrying from 48620. Non-Kura or unknown
+processes and Windows reserved ports are never killed; the error reports PID/process name or a `netsh` reserved-port hint.
+Closing the switch, quitting, or closing the window releases the listener. See ADR 0012 and ADR 0022 (Chinese).
+
 ## Development
 
 Requires [Bun](https://bun.sh) ≥ 1.1 and [pnpm](https://pnpm.io) ≥ 9. Behind a slow network, add
@@ -278,6 +288,7 @@ docs/dev           architecture and contracts
 | `KURA_DATA_DIR` | Override the data directory (default `%APPDATA%\kura`) |
 | `KURA_PROXY` | Override proxy config |
 | `KURA_DEBUG` | Print stack traces to stderr |
+| `KURA_LAN_NO_KILL` | When `1`, phone playback only diagnoses port occupancy and never terminates an old Kura process |
 
 > The CLI does **not** read the Windows system proxy (that's an Electron capability). Without
 > `KURA_PROXY` or `config.proxy` it connects directly and may time out behind a proxy.

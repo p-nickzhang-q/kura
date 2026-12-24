@@ -193,44 +193,113 @@ class PlaybackLogicTest {
     }
 
     @Test
-    fun hlsSourceSelectionMatchesServerSemantics() {
-        // 与服务端 /api/item 字段对齐: !directPlay && transcode 才走 HLS 转码
-        assertTrue(PlaybackLogic.preferHls(directPlay = false, transcode = true))
-        assertFalse(PlaybackLogic.preferHls(directPlay = true, transcode = false))
-        assertFalse(PlaybackLogic.preferHls(directPlay = true, transcode = true))
-        // 非直连但服务端没有 ffmpeg (transcode=false): 仍尝试直连 /video/:id
-        assertFalse(PlaybackLogic.preferHls(directPlay = false, transcode = false))
-
-        assertEquals("/hls/42/index.m3u8", PlaybackLogic.playbackPath(42, directPlay = false, transcode = true))
-        assertEquals("/video/42", PlaybackLogic.playbackPath(42, directPlay = true, transcode = false))
-        assertEquals("/video/42", PlaybackLogic.playbackPath(42, directPlay = false, transcode = false))
-
-        assertEquals("自动转码", PlaybackLogic.qualityLabel(usesHls = true))
-        assertEquals("原文件直连", PlaybackLogic.qualityLabel(usesHls = false))
+    fun pendingSeekAccumulatesOutsideBufferAndCommitsFinalTargetOnce() {
+        val state = PlaybackLogic.PendingSeekState()
+        val first = state.next(+10.0, currentPosition = 100.0, duration = 600.0, buffered = false, playing = true)
+        assertEquals(110.0, first.target, 1e-9)
+        assertFalse(first.immediate)
+        assertEquals(110.0, state.target!!, 1e-9)
+        val second = state.next(+10.0, currentPosition = 100.0, duration = 600.0, buffered = false, playing = true)
+        assertEquals(120.0, second.target, 1e-9)
+        assertFalse(second.immediate)
+        val third = state.next(-10.0, currentPosition = 100.0, duration = 600.0, buffered = false, playing = true)
+        assertEquals(110.0, third.target, 1e-9)
+        assertFalse(third.immediate)
+        // 连按结束后只提交一次, 最终位置是累加并钳制后的结果
+        val commit = state.take()
+        assertEquals(110.0, commit!!.first, 1e-9)
+        assertTrue(commit.second)
+        assertNull(state.take())
+        assertNull(state.target)
     }
 
     @Test
-    fun hlsFileBuildsPlaylistUrlAndDirectFileKeepsVideoUrl() {
-        val hlsFile = file(7, null).copy(directPlay = false, transcode = true, url = "/hls/7/index.m3u8")
-        assertTrue(PlaybackLogic.preferHls(hlsFile))
-        assertEquals("/hls/7/index.m3u8", PlaybackLogic.playbackPath(hlsFile))
-        assertEquals(
-            "http://192.168.1.2:48620/hls/7/index.m3u8?token=tok_1",
-            authUrl("http://192.168.1.2:48620", "tok_1", PlaybackLogic.playbackPath(hlsFile)),
-        )
+    fun pendingSeekClampsAtTailThenReverseFromClampedPreview() {
+        val state = PlaybackLogic.PendingSeekState()
+        assertEquals(599.9, state.next(+10.0, 595.0, 600.0, buffered = false, playing = true).target, 1e-9)
+        assertEquals(599.9, state.next(+10.0, 595.0, 600.0, buffered = false, playing = true).target, 1e-9)
+        val reversed = state.next(-10.0, 595.0, 600.0, buffered = false, playing = true)
+        assertEquals(589.9, reversed.target, 1e-9)
+        assertEquals(589.9, state.take()!!.first, 1e-9)
+    }
 
-        // directPlay=true 仍走原文件 /video/:id
-        val directFile = file(8, null)
-        assertFalse(PlaybackLogic.preferHls(directFile))
-        assertEquals("/video/8", PlaybackLogic.playbackPath(directFile))
-        assertEquals(
-            "http://192.168.1.2:48620/video/8?token=tok_1",
-            authUrl("http://192.168.1.2:48620", "tok_1", PlaybackLogic.playbackPath(directFile)),
-        )
+    @Test
+    fun pendingSeekImmediateInsideBufferClearsPendingAndKeepsPauseIntent() {
+        val state = PlaybackLogic.PendingSeekState()
+        val first = state.next(+10.0, 100.0, 600.0, buffered = false, playing = false)
+        assertFalse(first.immediate)
+        assertFalse(first.wasPlaying)
+        val second = state.next(+10.0, 100.0, 600.0, buffered = true, playing = false)
+        assertEquals(120.0, second.target, 1e-9)
+        assertTrue(second.immediate)
+        assertFalse(second.wasPlaying)
+        assertNull(state.target)
+        assertNull(state.take())
+        // 缓冲内立即跳不会留下待提交目标
+        val playing = state.next(-10.0, 120.0, 600.0, buffered = true, playing = true)
+        assertTrue(playing.immediate)
+        assertTrue(playing.wasPlaying)
+        assertEquals(110.0, playing.target, 1e-9)
+    }
 
-        // 非直连 + transcode=false: 退回直连 /video/:id (保持兼容)
-        val noFfmpeg = file(9, null).copy(directPlay = false, transcode = false)
-        assertFalse(PlaybackLogic.preferHls(noFfmpeg))
-        assertEquals("/video/9", PlaybackLogic.playbackPath(noFfmpeg))
+    @Test
+    fun forwardBufferedDoesNotAssumeUnknownHistory() {
+        assertTrue(PlaybackLogic.isForwardTargetBuffered(100.0, 130.0, 110.0))
+        assertTrue(PlaybackLogic.isForwardTargetBuffered(100.0, 130.0, 129.9))
+        assertTrue(PlaybackLogic.isForwardTargetBuffered(100.0, 130.0, 100.0))
+        // 回看历史缓冲未知, 不能当成已缓存
+        assertFalse(PlaybackLogic.isForwardTargetBuffered(100.0, 130.0, 90.0))
+        assertFalse(PlaybackLogic.isForwardTargetBuffered(100.0, 130.0, 130.0))
+        assertFalse(PlaybackLogic.isForwardTargetBuffered(100.0, 100.05, 100.02))
+        assertFalse(PlaybackLogic.isForwardTargetBuffered(Double.NaN, 130.0, 110.0))
+    }
+
+    @Test
+    fun timelineDragOnlyPreviewsThenCommitsOnceOrNever() {
+        val drag = PlaybackLogic.TimelineDragState()
+        drag.begin(10.0, wasPlaying = true)
+        assertEquals(10.0, drag.preview!!, 1e-9)
+        // 多次移动只更新预览, 不产生提交
+        assertEquals(100.0, drag.update(0.1, 1000.0)!!, 1e-9)
+        assertEquals(200.0, drag.update(0.2, 1000.0)!!, 1e-9)
+        assertEquals(350.0, drag.update(0.35, 1000.0)!!, 1e-9)
+        val commit = drag.commit(1000.0)!!
+        assertEquals(350.0, commit.target, 1e-9)
+        assertTrue(commit.wasPlaying)
+        assertNull(drag.preview)
+        // 提交后再结束不会重复提交
+        assertNull(drag.commit(1000.0))
+        assertNull(drag.commit(0.0))
+
+        // 取消: 不提交, 预览清空
+        drag.begin(10.0, wasPlaying = true)
+        drag.update(0.8, 1000.0)
+        drag.cancel()
+        assertNull(drag.preview)
+        assertNull(drag.commit(1000.0))
+
+        // 点击跳转: begin + 一次 update + commit 只提交一次; 暂停状态保留
+        drag.begin(10.0, wasPlaying = false)
+        assertEquals(420.0, drag.update(0.42, 1000.0)!!, 1e-9)
+        val click = drag.commit(1000.0)!!
+        assertEquals(420.0, click.target, 1e-9)
+        assertFalse(click.wasPlaying)
+    }
+
+    @Test
+    fun hlsPlaylistPathCarriesOptionalStartHint() {
+        val hlsFile = file(7, null).copy(directPlay = false, transcode = true)
+        assertEquals("/hls/7/index.m3u8", PlaybackSourceLogic.playbackPath(hlsFile, SourcePath.HLS, 0.0))
+        assertEquals("/hls/7/index.m3u8", PlaybackSourceLogic.playbackPath(hlsFile, SourcePath.HLS, -5.0))
+        assertEquals("/hls/7/index.m3u8", PlaybackSourceLogic.playbackPath(hlsFile, SourcePath.HLS, Double.NaN))
+        assertEquals("/hls/7/index.m3u8?start=12.500", PlaybackSourceLogic.playbackPath(hlsFile, SourcePath.HLS, 12.5))
+        assertEquals("/hls/7/index.m3u8?start=3.250", PlaybackSourceLogic.playbackPath(hlsFile, SourcePath.HLS, 3.25))
+        // 原画直连不带 start 提示
+        assertEquals("/video/7", PlaybackSourceLogic.playbackPath(hlsFile, SourcePath.DIRECT, 12.5))
+        // authUrl 正确用 & 拼 token
+        assertEquals(
+            "http://192.168.1.2:48620/hls/7/index.m3u8?start=12.500&token=tok_1",
+            authUrl("http://192.168.1.2:48620", "tok_1", PlaybackSourceLogic.playbackPath(hlsFile, SourcePath.HLS, 12.5)),
+        )
     }
 }

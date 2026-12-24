@@ -126,11 +126,11 @@ describe("api service 层: 条目 / facets / capabilities", () => {
     expect((listLanFacets(rt) as unknown as { limit: number }).limit).toBe(80);
   });
 
-  test("capabilitiesApi: 桌面保持三键, 服务端额外声明 revealInFolder:false", () => {
+  test("capabilitiesApi: 桌面直接回 transcodeCapabilities(), 服务端额外声明 revealInFolder:false", () => {
     const desktop = capabilitiesApi(rt, { host: "desktop" }) as unknown as Record<string, unknown>;
     const legacy = transcodeCapabilities();
     expect(desktop).toEqual(legacy);
-    expect(Object.keys(desktop).sort()).toEqual(["ffmpeg", "ffprobe", "transcode"]);
+    expect(Object.keys(desktop).sort()).toEqual(["duration", "ffmpeg", "ffprobe", "hls", "transcode"]);
 
     const server = capabilitiesApi(rt, { host: "server" }) as unknown as Record<string, unknown>;
     expect(server.ffmpeg).toBe(legacy.ffmpeg);

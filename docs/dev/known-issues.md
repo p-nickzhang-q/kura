@@ -368,3 +368,27 @@ Windows 不区分大小写, 那**是同一个目录**: 真计划里 `targetState
 番号域与影视域共用。按新判据重跑这份库: **真正不一致 0 条**。
 
 顺带说清: 清理(cleanup)只删空壳目录, 与「可整理」无关 —— 以前那行是数字, 清了不归零会像坏了。
+
+## 9. Windows 开启硬件转码后 QSV 被选中但极慢, HLS 兼容转码卡住/超时 — ✅ 已修 (当前源码)
+
+**来源**: 用户报 (2026-12-23, Windows Kura v0.6.81, `lanHardwareTranscode=true`)。
+
+**现象**: 对 1080p H.264 MP4（312MB）请求 `/hls/2504/index.m3u8` 得到 2s 分段计划，
+取 `seg/0.ts` 等要 19–24 秒、并发时 503，手机切换兼容转码像卡住；正在运行的 ffmpeg 命令是
+`-c:v h264_qsv -preset veryfast -global_quality 23 -look_ahead 0 ... -force_key_frames ... -f mpegts pipe:1`。
+用户在同机实测 2s 1080p `testsrc2` 24fps：`h264_qsv` 2.2s，`libx264 -preset veryfast` 0.4s。
+
+**根因 (代码确认)**: `packages/core/src/hardware-encode.ts` 旧探测只跑
+`testsrc2=256x144:rate=24:duration=0.25` + `-frames:v 4`，只看退出码 0，不测耗时、不与软件基线比较；
+QSV 在这台机器上能初始化并编码几帧小画面，于是被缓存选中，实际 1080p 分段每段慢 5 倍。
+
+**修法**: 探测改为代表性 `1920x1080 / 2s / 24fps` + 实际全转码包线（profile/level/GOP/
+`-force_key_frames`/AAC/TS）输出到 pipe 并校验合法 MPEG-TS；先测同机 libx264 基线，再逐个测
+NVENC/QSV/AMF；单项有界超时默认 3s，候选超时按 `min(3s, max(1s, 2×软件基线))` 推导；
+候选必须成功、输出合法且耗时 <= 0.8×软件基线才合格，多个合格选最快，否则缓存软件/回退 libx264。
+配置关闭仍直接软件不探测；探测异步缓存/去重，不阻塞播放请求；运行期硬件失败沿用既有回退与负缓存。
+
+**验收**: 纯逻辑（注入 run/clock）覆盖 QSV 2.2s vs 软件 0.4s 被拒并回退、最快合格选择、失败/超时/
+输出异常、缓存去重、关闭配置不探测；真实 LAN 路由受控假 ffmpeg 覆盖 QSV 慢被拒后 HLS 只用 libx264、
+关闭配置零探测，既有硬编成功/假阳性/网页与 HLS 回退用例保持通过；全量 `bun test`、`pnpm typecheck`、
+桌面构建通过。未在真实 Windows 硬件上复测修复后的 QSV/NVENC；开发机 Linux 无真实 GPU。

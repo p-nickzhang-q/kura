@@ -20,8 +20,8 @@ services:
       dockerfile: packages/server/Dockerfile
       args:
         # 与 package.json / packages/server/src/version.ts 同步; 打镜像时注入
-        KURA_VERSION: ${KURA_VERSION:-0.6.76}
-    image: kura-server:${KURA_VERSION:-0.6.76}
+        KURA_VERSION: ${KURA_VERSION:-0.6.82}
+    image: kura-server:${KURA_VERSION:-0.6.82}
     container_name: kura-server
     ports:
       # 容器内固定 8080; 宿主推荐与桌面内嵌默认端口同号 (48620), 方便记。

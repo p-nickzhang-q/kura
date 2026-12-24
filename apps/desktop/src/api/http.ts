@@ -197,6 +197,8 @@ export function createHttpApi(options: HttpClientOptions): KuraApi {
     }
     return {
       enabled: true,
+      // 服务端宿主没有桌面那种硬编开关 (只由本机 config.json 决定), 网页侧固定报软件编码。
+      hardwareTranscode: false,
       running: true,
       port,
       // 服务端本身就是网页入口; 不在页面里回显带 token 的完整地址
@@ -437,6 +439,7 @@ export function createHttpApi(options: HttpClientOptions): KuraApi {
     lanPlayStatus: async () => syntheticLanStatus(),
     lanPlayStart: async () => syntheticLanStatus(),
     lanPlayStop: async () => syntheticLanStatus(),
+    lanPlaySetHardware: async () => syntheticLanStatus(),
     configSet: (patch) => postJson("/api/config", patch),
     testDmm: (probe) => postJson("/api/dmm/test", probe === undefined ? {} : { probe }),
     testLlm: () => postJson("/api/llm/test"),

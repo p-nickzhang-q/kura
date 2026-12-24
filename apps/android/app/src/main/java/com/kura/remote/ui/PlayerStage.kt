@@ -33,7 +33,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -64,17 +68,19 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.annotation.OptIn
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.ui.PlayerView
+import org.videolan.libvlc.util.VLCVideoLayout
 import com.kura.remote.data.ItemDetail
 import com.kura.remote.logic.DragAxis
 import com.kura.remote.logic.Format
 import com.kura.remote.logic.PlaybackLogic
+import com.kura.remote.logic.PlaybackSourceLogic
+import com.kura.remote.logic.DiagnosticsRow
+import com.kura.remote.logic.QualityOption
 import com.kura.remote.player.PlayerController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -87,12 +93,11 @@ private class TapHolder {
 }
 
 /**
- * 播放器画面 + 自绘控制层 (Media3 PlayerView useController=false)。
+ * 播放器画面 + 自绘控制层 (libVLC VLCVideoLayout, 自绘控制层, ADR 0026)。
  * 手势与网页版一致: 单击显隐控制层 (播放中 3s 自动淡出), 双击暂停/继续,
  * 画面内横拖 scrub (span=min(duration,180s), 横移>10dp 且横向主导), 竖滑忽略。
  */
 @Composable
-@OptIn(UnstableApi::class)
 fun PlayerStage(
     controller: PlayerController,
     item: ItemDetail,
@@ -103,11 +108,25 @@ fun PlayerStage(
     val thresholdPx = with(density) { PlaybackLogic.SCRUB_DRAG_THRESHOLD_DP.dp.toPx().toDouble() }
     val scope = rememberCoroutineScope()
     val tapHolder = remember { TapHolder() }
-    LaunchedEffect(Unit) {
-        // 离开画面时清掉待触发的单击计时器, 避免旧手势影响列表/下一次进入。
+    var showQualitySheet by remember { mutableStateOf(false) }
+    var showInfoSheet by remember { mutableStateOf(false) }
+    LaunchedEffect(showInfoSheet) {
+        if (!showInfoSheet) {
+            controller.clearPlaybackInfo()
+            return@LaunchedEffect
+        }
+        // 只在面板打开期间每 2 秒低频刷新服务端会话信息, 不增加后台高频请求。
+        while (true) {
+            controller.refreshPlaybackInfo()
+            delay(2000)
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            controller.clearPlaybackInfo()
+        }
     }
 
-    val currentPlayer = controller.player
     val hasSource = controller.hasSource
     val controlsHidden = controller.controlsHidden
     val errorText = controller.errorMessage
@@ -127,17 +146,13 @@ fun PlayerStage(
         } else {
             AndroidView(
                 factory = { ctx ->
-                    PlayerView(ctx).apply {
-                        setUseController(false)
-                        setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        setShutterBackgroundColor(android.graphics.Color.BLACK)
+                    VLCVideoLayout(ctx).apply {
                         keepScreenOn = true
+                        controller.attachVideoLayout(this)
                     }
                 },
-                update = { view ->
-                    if (view.player !== currentPlayer) view.setPlayer(currentPlayer)
-                },
+                update = { view -> controller.attachVideoLayout(view) },
+                onRelease = { view -> controller.detachVideoLayout(view) },
                 modifier = Modifier.fillMaxSize(),
             )
         }
@@ -252,14 +267,47 @@ fun PlayerStage(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         LivePill(controller)
-                        KuraPill(
-                            text = controller.qualityLabel,
-                            minHeight = 32.dp,
-                            background = KuraColors.Glass,
-                            border = KuraColors.Line,
-                            textColor = KuraColors.Muted,
-                            fontWeight = FontWeight.Medium,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            // 质量标签复用为手动选源入口 (44dp 触控目标, 横屏/竖屏都可用)。
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = 44.dp)
+                                    .clip(CircleShape)
+                                    .clickable(onClickLabel = "选择播放质量") {
+                                        controller.showControls()
+                                        showQualitySheet = true
+                                    }
+                                    .padding(vertical = 6.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                KuraPill(
+                                    text = controller.qualityLabel,
+                                    minHeight = 32.dp,
+                                    background = KuraColors.Glass,
+                                    border = KuraColors.LineStrong,
+                                    textColor = KuraColors.Text,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                            // 播放信息入口 (44dp 触控目标, 不抢占/阻挡手势层)。
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(KuraColors.Glass)
+                                    .border(1.dp, KuraColors.Line, RoundedCornerShape(12.dp))
+                                    .clickable(onClickLabel = "播放信息") {
+                                        controller.showControls()
+                                        showInfoSheet = true
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                KuraIcon(KuraIconKind.Info, 20.dp, KuraColors.Text)
+                            }
+                        }
                     }
                 }
             }
@@ -408,6 +456,267 @@ fun PlayerStage(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    if (showQualitySheet) {
+        QualityPickerSheet(
+            controller = controller,
+            onDismiss = { showQualitySheet = false },
+            onSelect = { preference ->
+                controller.selectPreference(preference)
+                showQualitySheet = false
+                controller.showControls()
+            },
+        )
+    }
+    if (showInfoSheet) {
+        PlaybackInfoSheet(
+            controller = controller,
+            onDismiss = {
+                showInfoSheet = false
+                controller.clearPlaybackInfo()
+                controller.showControls()
+            },
+        )
+    }
+}
+
+@Composable
+private fun PlaybackInfoSheet(
+    controller: PlayerController,
+    onDismiss: () -> Unit,
+) {
+    val rows: List<DiagnosticsRow> = controller.diagnosticsRows()
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(KuraColors.Scrim)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                ),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 560.dp)
+                    .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                    .background(KuraColors.Surface)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    )
+                    .navigationBarsPadding()
+                    .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 16.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "播放信息",
+                            color = KuraColors.Text,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = KuraColors.Sans,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "当前播放会话的只读诊断",
+                            color = KuraColors.Muted,
+                            fontSize = 12.sp,
+                            fontFamily = KuraColors.Sans,
+                        )
+                    }
+                    KuraIconButton(icon = KuraIconKind.Close, onClick = onDismiss, label = "关闭播放信息")
+                }
+                Box(Modifier.fillMaxWidth().height(1.dp).background(KuraColors.Line))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(top = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    rows.forEach { row ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(KuraColors.Surface2)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                text = row.label,
+                                color = KuraColors.Faint,
+                                fontSize = 12.sp,
+                                fontFamily = KuraColors.Sans,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = row.value,
+                                color = KuraColors.Text,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                fontFamily = KuraColors.Sans,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "仅显示当前播放会话可获取的数据，不包含地址、本地路径、token 或其它会话信息。",
+                        color = KuraColors.Faint,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        fontFamily = KuraColors.Sans,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QualityPickerSheet(
+    controller: PlayerController,
+    onDismiss: () -> Unit,
+    onSelect: (com.kura.remote.logic.PlaybackPreference) -> Unit,
+) {
+    val options: List<QualityOption> = controller.qualityOptions()
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(KuraColors.Scrim)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                ),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                    .background(KuraColors.Surface)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    )
+                    .navigationBarsPadding()
+                    .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 18.dp),
+            ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "播放质量",
+                        color = KuraColors.Text,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = KuraColors.Sans,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = "当前实际路径：${controller.qualityLabel}",
+                        color = KuraColors.Muted,
+                        fontSize = 12.sp,
+                        fontFamily = KuraColors.Sans,
+                    )
+                }
+                KuraIconButton(icon = KuraIconKind.Close, onClick = onDismiss, label = "关闭播放质量")
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(KuraColors.Line))
+            Spacer(Modifier.height(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                options.forEach { option ->
+                    val selected = option.current && option.enabled
+                    val shape = RoundedCornerShape(14.dp)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 64.dp)
+                            .clip(shape)
+                            .background(if (selected) KuraColors.Accent.copy(alpha = 0.12f) else KuraColors.Surface2)
+                            .border(
+                                1.dp,
+                                if (selected) KuraColors.Accent.copy(alpha = 0.65f) else KuraColors.Line,
+                                shape,
+                            )
+                            .clickable(enabled = option.enabled, onClickLabel = option.label) {
+                                onSelect(option.preference)
+                            }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = option.label,
+                                color = if (option.enabled) KuraColors.Text else KuraColors.Faint,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = KuraColors.Sans,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (selected) {
+                                KuraPill(
+                                    text = "当前",
+                                    minHeight = 24.dp,
+                                    background = KuraColors.Accent.copy(alpha = 0.16f),
+                                    border = KuraColors.Accent.copy(alpha = 0.45f),
+                                    textColor = KuraColors.Accent,
+                                    fontSize = 11,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            } else if (!option.enabled) {
+                                KuraPill(
+                                    text = "不可用",
+                                    minHeight = 24.dp,
+                                    background = KuraColors.Warm.copy(alpha = 0.12f),
+                                    border = KuraColors.Warm.copy(alpha = 0.4f),
+                                    textColor = KuraColors.Warm,
+                                    fontSize = 11,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = option.description,
+                            color = if (!option.enabled) KuraColors.Warm else KuraColors.Muted,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            fontFamily = KuraColors.Sans,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = "自动模式原画直连优先（libVLC 解码 HEVC/MKV 等，硬件优先、失败自动回退软件），解码/解析失败时自动回退兼容转码（HLS 2 秒分段）；手动原画直连不自动切换，兼容转码走 HLS 分段。不可用项会标明原因。",
+                color = KuraColors.Faint,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                fontFamily = KuraColors.Sans,
+            )
             }
         }
     }

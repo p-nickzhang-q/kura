@@ -1,8 +1,9 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { networkInterfaces } from "node:os";
 import { pipeline } from "node:stream/promises";
 import { AppError, EXIT } from "./exit";
@@ -13,8 +14,58 @@ import {
   findLanPublicAsset,
   lanManifestHref,
 } from "./lan-pwa";
+import {
+  MpegTsSegmentSplitter,
+  HlsContinuousSession,
+  buildHlsContinuousArgs,
+  buildHlsPlaylistFromPlan,
+  isHlsCopyCandidate,
+  selectHlsPlan,
+  type HlsPipelineMode,
+  type HlsSegmentOutcome,
+  type HlsSegmentPlan,
+} from "./hls-continuous";
+import {
+  hardwareVideoEncodeArgs,
+  markHardwareEncoderFailed,
+  resetHardwareEncoderProbe,
+  selectHardwareEncoder,
+  startHardwareEncoderProbe,
+  type HardwareEncoder,
+} from "./hardware-encode";
 import type { Runtime } from "./runtime";
-import { MAX_PLAYBACK_BODY_BYTES } from "./playback";
+import {
+  buildLanStartFailureMessage,
+  buildOldKuraCleanupFailureMessage,
+  collectProtectedPids,
+  decideOldKuraCleanup,
+  diagnoseWindowsLanPortOccupancy,
+  resolveLanCleanupTimeouts,
+  terminateLanProcess,
+  type LanCleanupTimeouts,
+  type LanPortOccupant,
+  type OldKuraCleanupTarget,
+  type TerminateLanProcessContext,
+  type TerminateLanProcessResult,
+} from "./lan-port-diagnostic";
+import { listLibraries } from "./db/rows";
+import { CONTENT_TYPES, CONTENT_TYPE_LABEL, DOMAIN_LABEL } from "./domain/types";
+import { countItems, getItem, itemFacets, listItems, type ListItemOptions } from "./tasks/scrape";
+import {
+  MAX_PLAYBACK_BODY_BYTES,
+  getPlaybackMap,
+  recordPlayback,
+  summarizeItemPlayback,
+  summarizeItemsPlayback,
+  type PlaybackFileEntry,
+} from "./playback";
+import {
+  cachedPanorama,
+  cachedPoster,
+  cachedWideThumb,
+  findSidecarImagesAsync,
+  resourceDir,
+} from "./tasks/resources";
 import {
   HLS_PLAYLIST_PREFETCH_SEGMENTS,
   HLS_PREFETCH_AHEAD,
@@ -38,6 +89,7 @@ import {
   TRANSCODE_MAX_BUFFER_SEC,
   buildCopyArgs,
   buildCopyCodecs,
+  buildFilePlaybackMeta,
   buildHlsPlaylist,
   buildHlsSegmentArgs,
   buildLanEtag,
@@ -55,6 +107,7 @@ import {
   isPathWithinRoot,
   lanResourceValidators,
   matchesIfNoneMatch,
+  normalizeKeyframePts,
   parseFfprobeJson,
   parseFileId,
   parseHlsSegmentIndex,
@@ -64,6 +117,7 @@ import {
   parseLanPlaybackPayload,
   parseLanStreamMode,
   parseRangeHeader,
+  pickHlsStartSegmentIndex,
   pickKeyframe,
   planLanFileResponse,
   probeMedia,
@@ -85,6 +139,9 @@ import {
   type HlsSegmentArgsInput,
   type KuraRequestOptions,
   type LanConditionalHeaders,
+  type LanFileMediaInfo,
+  type LanFilePlaybackMeta,
+  type LanHlsUnavailableReason,
   type LanFilePlan,
   type LanImageKind,
   type LanItemFilters,
@@ -121,6 +178,7 @@ export {
   TRANSCODE_MAX_BUFFER_SEC,
   buildCopyArgs,
   buildCopyCodecs,
+  buildFilePlaybackMeta,
   buildHlsPlaylist,
   buildHlsSegmentArgs,
   buildLanEtag,
@@ -138,6 +196,7 @@ export {
   listLanFacets,
   listLanItems,
   matchesIfNoneMatch,
+  normalizeKeyframePts,
   parseFfprobeJson,
   parseFileId,
   parseHlsSegmentIndex,
@@ -147,6 +206,7 @@ export {
   parseLanPlaybackPayload,
   parseLanStreamMode,
   parseRangeHeader,
+  pickHlsStartSegmentIndex,
   pickKeyframe,
   planLanFileResponse,
   resolveItemImagePath,
@@ -157,7 +217,10 @@ export {
   type HlsSegmentArgsInput,
   type KuraRequestOptions,
   type LanConditionalHeaders,
+  type LanFileMediaInfo,
+  type LanFilePlaybackMeta,
   type LanFilePlan,
+  type LanHlsUnavailableReason,
   type LanImageKind,
   type LanItemFilters,
   type LanPlaybackPayload,
@@ -184,6 +247,7 @@ export {
 export const DEFAULT_LAN_PORT = 48620;
 export const LAN_PORT_ATTEMPTS = 20;
 
+
 /** 密码学随机 token (base64url, 32 字符)。 */
 export function generateLanToken(): string {
   return randomBytes(24).toString("base64url");
@@ -209,6 +273,8 @@ export function authorizeLanRequest(requestUrl: URL | string, expectedToken: str
 }
 
 
+
+/** 本机非 internal IPv4 地址; 可能为空 (没连局域网)。 */
 export function localIPv4Addresses(
   interfaces: ReturnType<typeof networkInterfaces> = networkInterfaces(),
 ): string[] {
@@ -233,6 +299,7 @@ export function buildLanUrls(port: number, token: string, addresses: string[]): 
   };
 }
 
+
 /* ---------------- 浏览器按需转码 (ADR 0013) ---------------- */
 
 /** 没有任何 segment/playlist 请求超过这么久, 就取消预取并 kill 预取 ffmpeg。 */
@@ -248,30 +315,264 @@ export function configureHlsIdleCleanup(ms: number | null): void {
   hlsIdleCleanupMs = typeof ms === "number" && Number.isFinite(ms) && ms >= 50 ? ms : HLS_IDLE_CLEANUP_MS;
 }
 
+
 let activeTranscodes = 0;
-let activeHlsSegments = 0;
 const hlsSegmentCache = new Map<string, Buffer>();
 let hlsSegmentCacheBytes = 0;
-/** 正在跑的 HLS 后台预取 ffmpeg 数 (受 HLS_PREFETCH_CONCURRENCY 限制)。 */
-let runningHlsPrefetch = 0;
-/** 累计 spawn 的 HLS ffmpeg 数 (单飞/无重复 spawn 的断言用)。 */
+/** 累计 spawn 的 HLS 连续会话数 (改前每段一次; 改后整段顺序播放应只 spawn 1 次)。 */
 let hlsSpawnedJobs = 0;
-/** 同一 cache key 的 HLS 分片生成任务单飞: 既有排队/在跑的走同一个 job, 不重复 spawn。 */
-const hlsJobs = new Map<string, HlsJob>();
-/** 前台队列 (有 HTTP 请求在等) 永远排在预取队列之前。 */
-const hlsForegroundQueue: HlsJob[] = [];
-const hlsPrefetchQueue: HlsJob[] = [];
-/** 每个文件的 HLS 活跃度: 超过 HLS_IDLE_CLEANUP_MS 没请求就清掉该文件的预取。 */
+/** 连续 HLS 会话池: 每个会话一个连续 ffmpeg, 上限 MAX_CONCURRENT_HLS_SEGMENTS。 */
+const hlsSessions: HlsSessionRecord[] = [];
+/** 每个文件的 HLS 活跃度: 超过 HLS_IDLE_CLEANUP_MS 没请求就停掉该文件全部会话。 */
 const hlsFileActivity = new Map<string, HlsFileActivity>();
+const hlsPlanCache = new Map<string, HlsSegmentPlan>();
+const HLS_PLAN_CACHE_MAX = 200;
+const HLS_SEGMENT_WAIT_TIMEOUT_MS = 30_000;
 
-/** 清掉二进制探测、ffprobe 结果与 HLS 分片缓存/调度 (测试/手动验证用)。 */
+
+/** 清掉二进制探测、ffprobe 结果与 HLS 分片缓存 (测试/手动验证用)。 */
 export function resetLanTranscodeCache(): void {
   resetMediaTranscodeCache();
   cancelAllHlsWork();
+  hlsPlanCache.clear();
   hlsSegmentCache.clear();
   hlsSegmentCacheBytes = 0;
   hlsIdleCleanupMs = HLS_IDLE_CLEANUP_MS;
+  resetHardwareEncoderProbe();
+  resetLanSessionRecords();
 }
+
+/** 只清硬件编码探测结果, 不动正在播放的 HLS 会话/缓存 (设置切换用)。 */
+export function resetLanHardwareEncoderCache(): void {
+  resetHardwareEncoderProbe();
+}
+
+/**
+ * 设置开启后异步预热硬编探测 (不 await、不阻塞启动/详情/首播)。
+ * 探测完成前后的请求按已缓存结果选择; 未完成时当前会话先用软件。
+ */
+export function warmLanHardwareTranscode(enabled = true): void {
+  if (!enabled) return;
+  const tools = detectTranscodeTools();
+  if (!tools.ffmpeg) return;
+  void startHardwareEncoderProbe(tools.ffmpeg);
+}
+
+
+/* ---------------- 播放诊断 (只读, 按播放会话归属) ---------------- */
+
+export type LanPlaybackMode = "direct" | "copy" | "remux" | "audio-only" | "transcode";
+
+export interface LanPlaybackMediaInfo {
+  videoCodec: string | null;
+  pixFmt: string | null;
+  width: number | null;
+  height: number | null;
+  audioCodec: string | null;
+  profile: string | null;
+  level: number | null;
+  audioProfile: string | null;
+}
+
+export interface LanPlaybackOutputInfo extends LanPlaybackMediaInfo {
+  audioChannels: number | null;
+}
+
+export interface LanPlaybackEncoderInfo {
+  codec: "libx264" | "h264_nvenc" | "h264_qsv" | "h264_amf";
+  hardware: boolean;
+  label: string;
+}
+
+export interface LanPlaybackInfoSnapshot {
+  source: LanPlaybackMediaInfo | null;
+  mode: Exclude<LanPlaybackMode, "direct"> | null;
+  encoder: LanPlaybackEncoderInfo | null;
+  output: LanPlaybackOutputInfo | null;
+  /** 只有可靠测得时才给数值; 当前实现未测转码速度, 恒 null (界面不编造)。 */
+  speed: number | null;
+}
+
+interface LanSessionRecord {
+  fileId: number;
+  mode: Exclude<LanPlaybackMode, "direct">;
+  encoder: HardwareEncoder | null;
+  encoderKey: string;
+  hardwareFailed: boolean;
+  updatedAt: number;
+}
+
+const LAN_SESSION_MAX = 128;
+const LAN_SESSION_TTL_MS = 10 * 60 * 1000;
+const lanSessionRecords = new Map<string, LanSessionRecord>();
+
+/** 会话 id 只是客户端随机生成的关联键: 限制字符与长度, 不接受任意字符串。 */
+export function parseLanSessionId(value: unknown): string | null {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (!text || text.length > 64) return null;
+  return /^[A-Za-z0-9_-]+$/.test(text) ? text : null;
+}
+
+function pruneLanSessions(now: number = Date.now()): void {
+  for (const [key, rec] of lanSessionRecords) {
+    if (now - rec.updatedAt > LAN_SESSION_TTL_MS) lanSessionRecords.delete(key);
+  }
+  while (lanSessionRecords.size > LAN_SESSION_MAX) {
+    const oldest = lanSessionRecords.keys().next();
+    if (oldest.done) break;
+    lanSessionRecords.delete(oldest.value);
+  }
+}
+
+function updateLanSession(
+  sessionId: string | null | undefined,
+  fileId: number,
+  mode: Exclude<LanPlaybackMode, "direct">,
+  encoder: HardwareEncoder | null,
+  hardwareFailed = false,
+): void {
+  const id = parseLanSessionId(sessionId);
+  if (!id || !Number.isInteger(fileId) || fileId <= 0) return;
+  pruneLanSessions();
+  const previous = lanSessionRecords.get(id);
+  const same = previous && previous.fileId === fileId && previous.mode === mode;
+  const failed = hardwareFailed || Boolean(same && previous.hardwareFailed);
+  const chosen = failed ? null : encoder;
+  lanSessionRecords.delete(id);
+  lanSessionRecords.set(id, {
+    fileId,
+    mode,
+    encoder: chosen,
+    encoderKey: chosen ? chosen.id : "software",
+    hardwareFailed: failed,
+    updatedAt: Date.now(),
+  });
+}
+
+function getLanSessionRecord(sessionId: string | null, fileId: number): LanSessionRecord | null {
+  if (!sessionId) return null;
+  pruneLanSessions();
+  const rec = lanSessionRecords.get(sessionId);
+  if (!rec || rec.fileId !== fileId || Date.now() - rec.updatedAt > LAN_SESSION_TTL_MS) return null;
+  return rec;
+}
+
+function resetLanSessionRecords(): void {
+  lanSessionRecords.clear();
+}
+
+function outputScale(probe: MediaProbeInfo | null): { width: number | null; height: number | null } {
+  if (!probe || typeof probe.width !== "number" || typeof probe.height !== "number") {
+    return { width: null, height: null };
+  }
+  if (probe.width <= 0 || probe.height <= 0) return { width: null, height: null };
+  if (probe.width <= 1920) return { width: probe.width, height: probe.height };
+  const scaled = Math.max(2, Math.round((probe.height * 1920) / probe.width / 2) * 2);
+  return { width: 1920, height: scaled };
+}
+
+function sourceMediaInfo(probe: MediaProbeInfo | null): LanPlaybackMediaInfo | null {
+  if (!probe) return null;
+  return {
+    videoCodec: probe.videoCodec,
+    pixFmt: probe.pixFmt,
+    width: probe.width,
+    height: probe.height,
+    audioCodec: probe.audioCodec,
+    profile: probe.profile,
+    level: probe.level,
+    audioProfile: probe.audioProfile,
+  };
+}
+
+function encoderInfo(encoder: HardwareEncoder | null): LanPlaybackEncoderInfo {
+  if (!encoder) return { codec: "libx264", hardware: false, label: "libx264" };
+  return { codec: encoder.codec, hardware: true, label: encoder.label };
+}
+
+/** 按实际路径/模式与探测结果给出输出编码/分辨率 (纯函数, 仅新端会话查询用)。 */
+export function buildPlaybackOutputInfo(
+  probe: MediaProbeInfo | null,
+  mode: Exclude<LanPlaybackMode, "direct">,
+  encoder: HardwareEncoder | null = null,
+): LanPlaybackOutputInfo {
+  const copy: LanPlaybackOutputInfo = {
+    videoCodec: probe?.videoCodec ?? null,
+    pixFmt: probe?.pixFmt ?? null,
+    width: probe?.width ?? null,
+    height: probe?.height ?? null,
+    audioCodec: probe?.audioCodec ?? null,
+    profile: probe?.profile ?? null,
+    level: probe?.level ?? null,
+    audioProfile: probe?.audioProfile ?? null,
+    audioChannels: probe?.audioChannels ?? null,
+  };
+  if (mode === "transcode") {
+    const scaled = outputScale(probe);
+    return {
+      videoCodec: "h264",
+      pixFmt: "yuv420p",
+      width: scaled.width,
+      height: scaled.height,
+      audioCodec: "aac",
+      profile: "High",
+      level: 42,
+      audioProfile: "LC",
+      audioChannels: 2,
+    };
+  }
+  if (mode === "audio-only") {
+    return {
+      ...copy,
+      audioCodec: "aac",
+      audioProfile: "LC",
+      audioChannels: 2,
+    };
+  }
+  // copy / remux: 音视频都直接复制, 输出与源相同
+  return copy;
+}
+
+function buildLanPlaybackInfo(
+  rt: Runtime,
+  url: URL,
+  probe: MediaProbeInfo | null,
+): LanPlaybackInfoSnapshot {
+  const fileId = parseFileId(url.searchParams.get("fileId"));
+  const sessionId = parseLanSessionId(url.searchParams.get("session"));
+  const record = fileId !== null ? getLanSessionRecord(sessionId, fileId) : null;
+  if (!record) {
+    return { source: sourceMediaInfo(probe), mode: null, encoder: null, output: null, speed: null };
+  }
+  const isTranscode = record.mode === "transcode";
+  const encoder = isTranscode ? (record.encoder ?? null) : null;
+  return {
+    source: sourceMediaInfo(probe),
+    mode: record.mode,
+    encoder: isTranscode ? encoderInfo(encoder) : null,
+    output: buildPlaybackOutputInfo(probe, record.mode, encoder),
+    speed: null,
+  };
+}
+
+function resolveHlsEncoder(opts: {
+  sessionId: string | null;
+  fileId: number;
+  mode: HlsPipelineMode;
+  hardwareEnabled: boolean;
+  ffmpeg: string;
+}): HardwareEncoder | null {
+  if (opts.mode !== "transcode" || !opts.hardwareEnabled) return null;
+  if (opts.sessionId) {
+    const rec = getLanSessionRecord(opts.sessionId, opts.fileId);
+    if (rec && rec.mode === opts.mode) {
+      if (rec.hardwareFailed) return null;
+      return rec.encoder;
+    }
+  }
+  return selectHardwareEncoder(opts.ffmpeg);
+}
+
 
 
 export interface BufferedRange {
@@ -291,6 +592,49 @@ export function clampPlaybackTarget(target: number, duration: number): number {
   const max = Math.max(0, duration - 0.1);
   if (!Number.isFinite(target)) return 0;
   return Math.min(max, Math.max(0, target));
+}
+
+/** 连续 ±10s 快速按键/按钮时, 缓冲外短暂合并意图的窗口 (ms)。 */
+export const SEEK_COALESCE_MS = 200;
+/** ±10s 按键/按钮步长 (秒)。 */
+export const SEEK_STEP_SEC = 10;
+
+/**
+ * 连续 ±10s 意图累加: 已有待提交预览目标时从它继续累加, 否则从当前位置起,
+ * 每次累加后都按 clampPlaybackTarget 钳制到 `[0, duration-0.1]`。
+ * 反向修正因此基于钳制后的预览目标 (与页面/Android 同一规则)。
+ */
+export function accumulateSeekTarget(
+  pendingTarget: number | null | undefined,
+  currentPosition: number,
+  delta: number,
+  duration: number,
+): number {
+  const base =
+    typeof pendingTarget === "number" && Number.isFinite(pendingTarget)
+      ? pendingTarget
+      : Number.isFinite(currentPosition)
+        ? currentPosition
+        : 0;
+  const step = Number.isFinite(delta) ? delta : 0;
+  return clampPlaybackTarget(base + step, duration);
+}
+
+/**
+ * 原生/ExoPlayer 的缓冲判定: 只知道 bufferedPosition 前沿, 不知道历史区间,
+ * 所以只把 `[current - tolerance, bufferedPosition - tolerance]` 视为可立即跳;
+ * 往回跳 (未知历史缓冲) 一律返回 false, 由调用方合并后真实 seek。
+ */
+export function isForwardTargetBuffered(
+  current: number,
+  bufferedPosition: number,
+  target: number,
+  tolerance: number = SEEK_BUFFER_TOLERANCE,
+): boolean {
+  if (!Number.isFinite(current) || !Number.isFinite(bufferedPosition) || !Number.isFinite(target)) return false;
+  const tol = Number.isFinite(tolerance) && tolerance > 0 ? tolerance : 0;
+  if (bufferedPosition - current <= tol * 2) return false;
+  return target >= current - tol && target <= bufferedPosition - tol;
 }
 
 /** 画面内横拖一整屏宽度覆盖的时长上限 (秒): 短片全屏宽=全片, 中长片≈3 分钟,
@@ -424,9 +768,44 @@ export function degradeBufferAhead(
 }
 
 
-/** 内存 LRU: 同一 fileId|size|mtime|index 重复请求/回拖直接命中, 不再起 ffmpeg。 */
-function hlsCacheKey(fileId: number, size: number, mtimeMs: number, index: number): string {
-  return `${fileId}|${size}|${mtimeMs}|${index}`;
+/* ---------------- 原生 App HLS 按需转码 (ADR 0016) ---------------- */
+
+
+/* ---------------- HLS 连续会话池 (阶段 2, ADR 0018) ---------------- */
+
+/** 每个文件的 HLS 活跃记录 (用于空闲清理会话)。 */
+interface HlsFileActivity {
+  identity: string;
+  lastRequestAt: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+interface HlsSessionRecord {
+  session: HlsContinuousSession;
+  fileId: number;
+  size: number;
+  mtimeMs: number;
+  path: string;
+  identity: string;
+  cacheIdentity: string;
+  mode: HlsPipelineMode;
+  plan: HlsSegmentPlan;
+  encoder: HardwareEncoder | null;
+  encoderKey: string;
+  hardwareAttempted: boolean;
+  createdAt: number;
+}
+
+/** 内存 LRU: 同一 fileId|size|mtime|mode|encoder|index 重复请求/回拖直接命中, 不再起 ffmpeg。 */
+function hlsCacheKey(
+  fileId: number,
+  size: number,
+  mtimeMs: number,
+  index: number,
+  mode: HlsPipelineMode = "transcode",
+  encoderKey = "software",
+): string {
+  return `${fileId}|${size}|${mtimeMs}|${mode}|${encoderKey}|${index}`;
 }
 
 function getCachedHlsSegment(key: string): Buffer | null {
@@ -460,54 +839,7 @@ function putCachedHlsSegment(key: string, body: Buffer): void {
   hlsSegmentCacheBytes += body.byteLength;
 }
 
-/* ---------------- HLS 预取调度 (ADR 0016 补充) ---------------- */
-
-/** 每个文件的 HLS 活跃记录 (用于空闲清理预取)。 */
-interface HlsFileActivity {
-  identity: string;
-  lastRequestAt: number;
-  timer: ReturnType<typeof setTimeout> | null;
-}
-
-type HlsJobOrigin = "foreground" | "prefetch";
-type HlsJobState = "queued" | "running" | "settled";
-
-interface HlsJobResult {
-  ok: boolean;
-  body?: Buffer;
-  reason?: "cancelled" | "spawn" | "failed" | "empty";
-  stderrTail?: string;
-}
-
-interface HlsJob {
-  key: string;
-  identity: string;
-  fileId: number;
-  path: string;
-  index: number;
-  /** 创建来源: 前台 HTTP 请求 / 后台预取。客户端断开时只杀前台创建的 job。 */
-  origin: HlsJobOrigin;
-  /** 正在等这个 job 的 HTTP 请求数; >0 时不会被抢占/空闲清理杀掉。 */
-  waiters: number;
-  state: HlsJobState;
-  child: ReturnType<typeof spawn> | null;
-  /** 是否占着一个 HLS ffmpeg 并发名额 (只能释放一次)。 */
-  slotHeld: boolean;
-  /** 占名额时的身份, 决定 runningHlsPrefetch 计数。 */
-  startedAs: HlsJobOrigin | null;
-  chunks: Buffer[];
-  bytes: number;
-  overflow: boolean;
-  cancelled: boolean;
-  stderrTail: string;
-  result: Promise<HlsJobResult>;
-  settle: (result: HlsJobResult) => void;
-}
-
-/**
- * 预取窗口 (纯函数): 当前段之后 startIndex+1 .. min(startIndex+ahead, segmentCount-1)。
- * 按播放顺序 (由近到远) 返回。
- */
+/** 预取窗口 (纯函数, 保留供兼容/单测): 当前段之后 startIndex+1 .. min(startIndex+ahead, segmentCount-1)。 */
 export function hlsPrefetchWindow(
   startIndex: number,
   segmentCount: number,
@@ -527,7 +859,7 @@ export interface HlsPrefetchPlanInput {
   ahead?: number;
   /** 已经缓存 / 已在生成 / 已排队的段序号, 不重复排队。 */
   available?: Iterable<number>;
-  /** 是否把 startIndex 本身也算进去 (playlist 预取 0..3 时用)。 */
+  /** 是否把 startIndex 本身也算进去 (playlist 预取开头一段时用)。 */
   includeStart?: boolean;
 }
 
@@ -554,7 +886,7 @@ export interface HlsPickJobKindInput {
   hasPrefetch: boolean;
 }
 
-/** 下一个该启动的任务类型 (纯函数): 前台优先; 预取只能占剩下的空位且不超预取并发。 */
+/** 下一个该启动的任务类型 (纯函数, 兼容旧单测)。 */
 export function pickHlsJobKind(input: HlsPickJobKindInput): "foreground" | "prefetch" | null {
   if (input.active >= input.maxTotal) return null;
   if (input.hasForeground) return "foreground";
@@ -562,7 +894,7 @@ export function pickHlsJobKind(input: HlsPickJobKindInput): "foreground" | "pref
   return null;
 }
 
-/** 抢占候选 (纯函数): 段序号最大的那个预取任务离播放点最远, 优先牺牲。 */
+/** 抢占候选 (纯函数, 兼容旧单测): 段序号最大的那个预取任务离播放点最远, 优先牺牲。 */
 export function selectHlsPreemptVictim<T extends { index: number }>(victims: readonly T[]): T | null {
   let best: T | null = null;
   for (const victim of victims) {
@@ -580,26 +912,38 @@ export interface HlsSchedulerSnapshot {
   cachedBytes: number;
   /** 累计 spawn 的 HLS ffmpeg 数 (reset 后归零)。 */
   spawnedJobs: number;
-  jobs: { key: string; index: number; origin: HlsJobOrigin; waiters: number; state: HlsJobState }[];
+  jobs: { key: string; index: number; origin: "foreground" | "prefetch"; waiters: number; state: "queued" | "running" | "settled" }[];
+  /** 连续会话快照 (新增, 单测/实测断言背压与生命周期)。 */
+  sessions?: {
+    startIndex: number;
+    lastEmittedIndex: number;
+    emitted: number;
+    paused: boolean;
+    waiting: number;
+    finished: boolean;
+    cancelled: boolean;
+  }[];
 }
 
-/** 调度器快照 (单测用): 正在跑的 ffmpeg 数 / 队列 / 缓存。 */
+/** 调度器快照 (单测/实测用): 活动连续会话数 / 缓存 / 累计 spawn。 */
 export function hlsSchedulerSnapshot(): HlsSchedulerSnapshot {
+  const live = hlsSessions.filter((rec) => !rec.session.finished && !rec.session.cancelled);
   return {
-    active: activeHlsSegments,
-    runningPrefetch: runningHlsPrefetch,
-    queuedForeground: hlsForegroundQueue.length,
-    queuedPrefetch: hlsPrefetchQueue.length,
+    active: live.length,
+    runningPrefetch: live.filter((rec) => rec.session.waitingCount === 0).length,
+    queuedForeground: 0,
+    queuedPrefetch: 0,
     cachedEntries: hlsSegmentCache.size,
     cachedBytes: hlsSegmentCacheBytes,
     spawnedJobs: hlsSpawnedJobs,
-    jobs: [...hlsJobs.values()].map((job) => ({
-      key: job.key,
-      index: job.index,
-      origin: job.origin,
-      waiters: job.waiters,
-      state: job.state,
+    jobs: live.map((rec) => ({
+      key: `session:${rec.session.startIndex}`,
+      index: rec.session.lastRequestedIndex,
+      origin: rec.session.waitingCount > 0 ? "foreground" : "prefetch",
+      waiters: rec.session.waitingCount,
+      state: "running" as const,
     })),
+    sessions: live.map((rec) => rec.session.snapshot()),
   };
 }
 
@@ -607,301 +951,218 @@ function hlsFileIdentity(fileId: number, size: number, mtimeMs: number): string 
   return `${fileId}|${size}|${mtimeMs}`;
 }
 
-function killHlsChild(child: ReturnType<typeof spawn>): void {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  try {
-    child.kill("SIGKILL");
-  } catch {
-    // 已退出
+function hlsCacheIdentity(
+  fileId: number,
+  size: number,
+  mtimeMs: number,
+  mode: HlsPipelineMode,
+  encoderKey = "software",
+): string {
+  return `${hlsFileIdentity(fileId, size, mtimeMs)}|${mode}|${encoderKey}`;
+}
+
+async function resolveHlsSegmentPlan(
+  path: string,
+  size: number,
+  mtimeMs: number,
+  probe: MediaProbeInfo,
+): Promise<HlsSegmentPlan> {
+  const key = `${path}|${size}|${Math.round(mtimeMs)}|${HLS_SEGMENT_SEC}`;
+  const hit = hlsPlanCache.get(key);
+  if (hit) return hit;
+  let keyframes: number[] | null = null;
+  if (isHlsCopyCandidate(probe)) {
+    const tools = detectTranscodeTools();
+    if (tools.ffprobe) keyframes = await getKeyframeIndex(tools.ffprobe, path, size, mtimeMs);
   }
+  const plan = selectHlsPlan({ probe, keyframes, segSec: HLS_SEGMENT_SEC });
+  if (hlsPlanCache.size >= HLS_PLAN_CACHE_MAX) {
+    const oldest = hlsPlanCache.keys().next();
+    if (!oldest.done) hlsPlanCache.delete(oldest.value);
+  }
+  hlsPlanCache.set(key, plan);
+  return plan;
 }
 
-function removeHlsJobFromQueues(job: HlsJob): void {
-  const fg = hlsForegroundQueue.indexOf(job);
-  if (fg >= 0) hlsForegroundQueue.splice(fg, 1);
-  const pf = hlsPrefetchQueue.indexOf(job);
-  if (pf >= 0) hlsPrefetchQueue.splice(pf, 1);
+function removeHlsSessionRecord(record: HlsSessionRecord): void {
+  const index = hlsSessions.indexOf(record);
+  if (index >= 0) hlsSessions.splice(index, 1);
 }
 
-function releaseHlsSlot(job: HlsJob): void {
-  if (!job.slotHeld) return;
-  job.slotHeld = false;
-  activeHlsSegments = Math.max(0, activeHlsSegments - 1);
-  if (job.startedAs === "prefetch") runningHlsPrefetch = Math.max(0, runningHlsPrefetch - 1);
-}
-
-function createHlsJob(opts: {
-  identity: string;
+function startHlsContinuousSession(opts: {
   fileId: number;
-  path: string;
   size: number;
   mtimeMs: number;
-  index: number;
-  origin: HlsJobOrigin;
-}): HlsJob {
-  const key = hlsCacheKey(opts.fileId, opts.size, opts.mtimeMs, opts.index);
-  let settle!: (result: HlsJobResult) => void;
-  const result = new Promise<HlsJobResult>((resolve) => {
-    settle = resolve;
-  });
-  const job: HlsJob = {
-    key,
-    identity: opts.identity,
-    fileId: opts.fileId,
-    path: opts.path,
-    index: opts.index,
-    origin: opts.origin,
-    waiters: 0,
-    state: "queued",
-    child: null,
-    slotHeld: false,
-    startedAs: null,
-    chunks: [],
-    bytes: 0,
-    overflow: false,
-    cancelled: false,
-    stderrTail: "",
-    result,
-    settle,
-  };
-  hlsJobs.set(key, job);
-  if (opts.origin === "foreground") hlsForegroundQueue.push(job);
-  else hlsPrefetchQueue.push(job);
-  return job;
-}
+  path: string;
+  probe: MediaProbeInfo;
+  plan: HlsSegmentPlan;
+  startIndex: number;
+  allowedThrough: number;
+  /** 仅 transcode 模式会传非空; 传入前由调用方 resolveHlsEncoder 选定并固定到会话。 */
+  encoder: HardwareEncoder | null;
+  sessionId: string | null;
+}): HlsSessionRecord | null {
+  const tools = detectTranscodeTools();
+  if (!tools.ffmpeg) return null;
+  const plan = opts.plan;
+  const startIndex = Math.max(0, Math.min(plan.segments.length - 1, Math.floor(opts.startIndex)));
+  const segment = plan.segments[startIndex];
+  if (!segment) return null;
+  const encoder = plan.mode === "transcode" ? opts.encoder : null;
 
-function finishHlsJob(job: HlsJob, outcome: HlsJobResult): void {
-  if (job.state === "settled") return;
-  job.state = "settled";
-  removeHlsJobFromQueues(job);
-  if (hlsJobs.get(job.key) === job) hlsJobs.delete(job.key);
-  // 完整跑完的段才写缓存 (半成品/失败/被杀的绝不入库)
-  if (outcome.ok && outcome.body && outcome.body.byteLength > 0) {
-    putCachedHlsSegment(job.key, outcome.body);
+  // 进程并发有界: 满额时只淘汰没人等且最久没访问的会话; 有人等的会话绝不误杀。
+  while (hlsSessions.filter((r) => !r.session.finished && !r.session.cancelled).length >= MAX_CONCURRENT_HLS_SEGMENTS) {
+    const victim = hlsSessions
+      .filter((r) => !r.session.finished && !r.session.cancelled && r.session.waitingCount === 0)
+      .sort((a, b) => a.session.lastAccessAt - b.session.lastAccessAt)[0];
+    if (!victim) return null;
+    victim.session.stop();
   }
-  job.settle(outcome);
-  scheduleHlsJobs();
-}
 
-function cancelHlsJob(job: HlsJob): void {
-  if (job.state === "settled") return;
-  const wasRunning = job.state === "running";
-  job.cancelled = true;
-  job.state = "settled";
-  removeHlsJobFromQueues(job);
-  if (hlsJobs.get(job.key) === job) hlsJobs.delete(job.key);
-  const child = job.child;
-  job.child = null;
-  if (wasRunning && child) {
-    // 先 SIGKILL; 并发名额等子进程 close 再释放 (不超并发), close 回调里会重新调度
-    killHlsChild(child);
-    job.settle({ ok: false, reason: "cancelled" });
-    return;
+  // 同一文件跳到新的起点时, 清掉已经闲置较久的旧会话, 避免同一段被两个会话重复生成;
+  // 仍在有人等或刚访问过的会话保留 (不同播放端并发互不误杀)。
+  const initialEncoderKey = encoder ? encoder.id : "software";
+  const cacheIdentity = hlsCacheIdentity(
+    opts.fileId,
+    opts.size,
+    opts.mtimeMs,
+    plan.mode,
+    initialEncoderKey,
+  );
+  const now = Date.now();
+  for (const rec of [...hlsSessions]) {
+    if (rec.cacheIdentity !== cacheIdentity) continue;
+    if (rec.session.waitingCount > 0) continue;
+    if (now - rec.session.lastAccessAt < 1500) continue;
+    rec.session.stop();
   }
-  if (wasRunning) releaseHlsSlot(job);
-  job.settle({ ok: false, reason: "cancelled" });
-  scheduleHlsJobs();
-}
 
-function startHlsJob(job: HlsJob): void {
-  job.state = "running";
-  job.startedAs = job.origin;
-  const ffmpeg = detectTranscodeTools().ffmpeg;
-  if (!ffmpeg) {
-    finishHlsJob(job, { ok: false, reason: "spawn" });
-    return;
-  }
-  activeHlsSegments += 1;
-  hlsSpawnedJobs += 1;
-  job.slotHeld = true;
-  if (job.startedAs === "prefetch") runningHlsPrefetch += 1;
-  let child: ReturnType<typeof spawn>;
-  try {
-    child = spawn(ffmpeg, buildHlsSegmentArgs({ inputPath: job.path, index: job.index }), {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
+  const identity = hlsFileIdentity(opts.fileId, opts.size, opts.mtimeMs);
+  const ffmpeg = tools.ffmpeg;
+  const buildArgs = (hardware: HardwareEncoder | null): string[] =>
+    buildHlsContinuousArgs({
+      inputPath: opts.path,
+      startSec: segment.startSec,
+      mode: plan.mode,
+      segmentDurationSec: plan.segmentDurationSec,
+      frameRate: opts.probe.frameRate ?? null,
+      width: opts.probe.width ?? null,
+      baseOffsetSec: HLS_TS_BASE_OFFSET_SEC,
+      hardware,
     });
-  } catch {
-    releaseHlsSlot(job);
-    finishHlsJob(job, { ok: false, reason: "spawn" });
-    return;
-  }
-  job.child = child;
-  child.stdout?.on("data", (chunk: Buffer) => {
-    if (job.cancelled) return;
-    if (job.bytes + chunk.byteLength > HLS_SEGMENT_CACHE_MAX_BYTES) {
-      // 超过内存上限就不缓存也不返回 (4s 段不可能到这)
-      job.overflow = true;
-      job.chunks.length = 0;
-      job.bytes = 0;
-      return;
-    }
-    job.chunks.push(chunk);
-    job.bytes += chunk.byteLength;
-  });
-  child.stderr?.on("data", (chunk: Buffer) => {
-    job.stderrTail = (job.stderrTail + chunk.toString("utf8")).slice(-800);
-  });
-  child.on("error", () => {
-    releaseHlsSlot(job);
-    if (job.state === "settled") {
-      scheduleHlsJobs();
-      return;
-    }
-    job.child = null;
-    finishHlsJob(job, { ok: false, reason: "spawn" });
-  });
-  child.on("close", (code) => {
-    releaseHlsSlot(job);
-    if (job.child === child) job.child = null;
-    if (job.state === "settled") {
-      // 被取消的 job 已给 waiter 结果; 这里只回收名额并让队列继续
-      scheduleHlsJobs();
-      return;
-    }
-    if (job.cancelled) {
-      finishHlsJob(job, { ok: false, reason: "cancelled" });
-      return;
-    }
-    if (code === 0 && job.overflow) {
-      finishHlsJob(job, { ok: false, reason: "failed", stderrTail: "segment exceeds memory limit" });
-      return;
-    }
-    if (code === 0 && job.bytes > 0) {
-      finishHlsJob(job, { ok: true, body: Buffer.concat(job.chunks, job.bytes) });
-      return;
-    }
-    if (code === 0) {
-      finishHlsJob(job, { ok: false, reason: "empty", stderrTail: job.stderrTail });
-      return;
-    }
-    finishHlsJob(job, { ok: false, reason: "failed", stderrTail: job.stderrTail });
-  });
-}
-
-function scheduleHlsJobs(): void {
-  if (activeHlsSegments >= MAX_CONCURRENT_HLS_SEGMENTS) {
-    if (hlsForegroundQueue.length > 0) {
-      // 前台请求不排队等预取: 杀掉离播放点最远的预取 ffmpeg 腾名额 (close 时再调度)
-      const victims = [...hlsJobs.values()].filter(
-        (job) => job.state === "running" && job.startedAs === "prefetch" && job.waiters === 0 && !job.cancelled,
+  const args = buildArgs(encoder);
+  const fallbackArgs = encoder ? buildArgs(null) : undefined;
+  const boundaryPts = plan.segments.slice(startIndex + 1).map((seg) => HLS_TS_BASE_OFFSET_SEC + seg.startSec);
+  let record: HlsSessionRecord | undefined;
+  let activeEncoderKey = initialEncoderKey;
+  const session = new HlsContinuousSession({
+    ffmpeg,
+    args,
+    fallbackArgs,
+    startIndex,
+    segmentCount: plan.segments.length - startIndex,
+    initialAllowedThrough: opts.allowedThrough,
+    boundaryPts,
+    onSegment: (index, body) => {
+      putCachedHlsSegment(
+        hlsCacheKey(opts.fileId, opts.size, opts.mtimeMs, index, plan.mode, activeEncoderKey),
+        body,
       );
-      const victim = selectHlsPreemptVictim(victims);
-      if (victim) cancelHlsJob(victim);
-    }
-    return;
-  }
-  for (;;) {
-    const kind = pickHlsJobKind({
-      active: activeHlsSegments,
-      maxTotal: MAX_CONCURRENT_HLS_SEGMENTS,
-      runningPrefetch: runningHlsPrefetch,
-      maxPrefetch: HLS_PREFETCH_CONCURRENCY,
-      hasForeground: hlsForegroundQueue.length > 0,
-      hasPrefetch: hlsPrefetchQueue.length > 0,
-    });
-    if (!kind) return;
-    const queue = kind === "foreground" ? hlsForegroundQueue : hlsPrefetchQueue;
-    const job = queue.shift();
-    if (!job) return;
-    if (job.state !== "queued") continue;
-    startHlsJob(job);
-  }
+    },
+    onHardwareFailure: () => {
+      markHardwareEncoderFailed(ffmpeg, encoder);
+      activeEncoderKey = "software";
+      if (record) {
+        record.encoder = null;
+        record.encoderKey = "software";
+        record.cacheIdentity = hlsCacheIdentity(
+          opts.fileId,
+          opts.size,
+          opts.mtimeMs,
+          plan.mode,
+          "software",
+        );
+      }
+      updateLanSession(opts.sessionId, opts.fileId, plan.mode, null, true);
+    },
+    onFinish: () => {
+      if (record) removeHlsSessionRecord(record);
+    },
+  });
+  record = {
+    session,
+    fileId: opts.fileId,
+    size: opts.size,
+    mtimeMs: opts.mtimeMs,
+    path: opts.path,
+    identity,
+    cacheIdentity,
+    mode: plan.mode,
+    plan,
+    encoder,
+    encoderKey: activeEncoderKey,
+    hardwareAttempted: encoder !== null,
+    createdAt: now,
+  };
+  updateLanSession(opts.sessionId, opts.fileId, plan.mode, encoder, false);
+  if (session.spawned) hlsSpawnedJobs += 1;
+  if (session.finished || session.cancelled) return null;
+  hlsSessions.push(record);
+  return record;
 }
 
-/** 单飞获取一个分片生成 job: 已有排队/在跑的直接复用, 不重复 spawn ffmpeg。 */
-function acquireHlsJob(opts: {
-  identity: string;
+function findHlsSessionForSegment(recordIdentity: string, index: number): HlsSessionRecord | null {
+  let best: HlsSessionRecord | null = null;
+  for (const rec of hlsSessions) {
+    if (rec.cacheIdentity !== recordIdentity) continue;
+    const session = rec.session;
+    if (session.finished || session.cancelled) continue;
+    if (index < session.startIndex || index > session.endIndex) continue;
+    // 只能向前续写 (已经过去的段靠内存 LRU 命中; 没命中就重建新会话)。
+    if (index <= session.lastEmittedIndex) continue;
+    if (index > session.lastEmittedIndex + HLS_PREFETCH_AHEAD + 2) continue;
+    if (
+      !best ||
+      session.startIndex > best.session.startIndex ||
+      (session.startIndex === best.session.startIndex && session.lastAccessAt > best.session.lastAccessAt)
+    ) {
+      best = rec;
+    }
+  }
+  return best;
+}
+
+function ensureHlsSessionForSegment(opts: {
   fileId: number;
-  path: string;
   size: number;
   mtimeMs: number;
+  path: string;
+  probe: MediaProbeInfo;
+  plan: HlsSegmentPlan;
   index: number;
-}): HlsJob {
-  const key = hlsCacheKey(opts.fileId, opts.size, opts.mtimeMs, opts.index);
-  const existing = hlsJobs.get(key);
-  if (existing && existing.state !== "settled") {
-    existing.waiters += 1;
-    if (existing.state === "queued") {
-      // 排队中的任务被前台请求要走: 提到前台队列最前 (预取不许挡当前请求)
-      removeHlsJobFromQueues(existing);
-      hlsForegroundQueue.unshift(existing);
-      scheduleHlsJobs();
-    }
+  allowedThrough: number;
+  encoder: HardwareEncoder | null;
+  sessionId: string | null;
+}): HlsSessionRecord | null {
+  const encoderKey = opts.encoder ? opts.encoder.id : "software";
+  const cacheIdentity = hlsCacheIdentity(opts.fileId, opts.size, opts.mtimeMs, opts.plan.mode, encoderKey);
+  const existing = findHlsSessionForSegment(cacheIdentity, opts.index);
+  if (existing) {
+    updateLanSession(opts.sessionId, opts.fileId, opts.plan.mode, existing.encoder, !existing.encoder && existing.hardwareAttempted);
     return existing;
   }
-  const job = createHlsJob({ ...opts, origin: "foreground" });
-  job.waiters = 1;
-  scheduleHlsJobs();
-  return job;
-}
-
-/** HTTP 请求不再等这个 job: 前台创建的 job 没人等就照旧 SIGKILL; 预取 job 留着继续生成。 */
-function detachHlsWaiter(job: HlsJob): void {
-  if (job.waiters > 0) job.waiters -= 1;
-  if (job.waiters === 0 && job.origin === "foreground" && job.state !== "settled") {
-    cancelHlsJob(job);
-  }
-}
-
-/**
- * 确保 startIndex 后的预取窗口都已缓存/已排队 (单飞, 幂等)。
- * 返回本次新排队的段序号 (测试用)。
- */
-function ensureHlsPrefetch(opts: {
-  identity: string;
-  fileId: number;
-  path: string;
-  size: number;
-  mtimeMs: number;
-  startIndex: number;
-  segmentCount: number;
-  includeStart?: boolean;
-  ahead?: number;
-}): number[] {
-  const available = new Set<number>();
-  const cachePrefix = `${opts.identity}|`;
-  for (const key of hlsSegmentCache.keys()) {
-    if (!key.startsWith(cachePrefix)) continue;
-    const index = Number(key.slice(cachePrefix.length));
-    if (Number.isInteger(index)) available.add(index);
-  }
-  for (const job of hlsJobs.values()) {
-    if (job.identity === opts.identity && job.state !== "settled") available.add(job.index);
-  }
-  const wanted = planHlsPrefetch({
-    startIndex: opts.startIndex,
-    segmentCount: opts.segmentCount,
-    ahead: opts.ahead,
-    available,
-    includeStart: opts.includeStart,
+  return startHlsContinuousSession({
+    fileId: opts.fileId,
+    size: opts.size,
+    mtimeMs: opts.mtimeMs,
+    path: opts.path,
+    probe: opts.probe,
+    plan: opts.plan,
+    startIndex: opts.index,
+    allowedThrough: opts.allowedThrough,
+    encoder: opts.encoder,
+    sessionId: opts.sessionId,
   });
-  const queued: number[] = [];
-  for (const index of wanted) {
-    const key = hlsCacheKey(opts.fileId, opts.size, opts.mtimeMs, index);
-    if (hlsJobs.has(key)) continue;
-    createHlsJob({
-      identity: opts.identity,
-      fileId: opts.fileId,
-      path: opts.path,
-      size: opts.size,
-      mtimeMs: opts.mtimeMs,
-      index,
-      origin: "prefetch",
-    });
-    queued.push(index);
-  }
-  scheduleHlsJobs();
-  return queued;
-}
-
-/** 拖到新位置后, 取消旧位置留下的纯预取任务 (只取消没人等的预取, 不杀前台等待)。 */
-function pruneStaleHlsPrefetch(identity: string, minIndex: number, maxIndex: number): void {
-  for (const job of [...hlsJobs.values()]) {
-    if (job.identity !== identity) continue;
-    if (job.waiters > 0 || job.origin !== "prefetch") continue;
-    if (job.index < minIndex || job.index > maxIndex) cancelHlsJob(job);
-  }
 }
 
 function touchHlsActivity(identity: string): void {
@@ -912,14 +1173,9 @@ function touchHlsActivity(identity: string): void {
   (record.timer as { unref?: () => void }).unref?.();
   hlsFileActivity.delete(identity);
   hlsFileActivity.set(identity, record);
-  // 切文件后旧文件的预取不该继续占着预取名额/CPU (有人在等的 job 不动)
-  for (const job of [...hlsJobs.values()]) {
-    if (job.identity === identity) continue;
-    if (job.waiters === 0 && job.origin === "prefetch") cancelHlsJob(job);
-  }
 }
 
-/** 空闲超时: 取消该文件所有没人等的排队/在跑预取并 kill 预取 ffmpeg, 清定时器。 */
+/** 空闲超时: 停掉该文件所有会话 (包括等待中的请求, 避免挂起), 清定时器。 */
 function onHlsIdleTimeout(identity: string): void {
   const record = hlsFileActivity.get(identity);
   if (!record) return;
@@ -931,28 +1187,21 @@ function onHlsIdleTimeout(identity: string): void {
   }
   record.timer = null;
   hlsFileActivity.delete(identity);
-  for (const job of [...hlsJobs.values()]) {
-    if (job.identity === identity && job.waiters === 0) cancelHlsJob(job);
+  for (const rec of [...hlsSessions]) {
+    if (rec.identity === identity) rec.session.stop();
   }
-  scheduleHlsJobs();
 }
 
-/** 服务关停/测试重置: 杀掉所有 HLS 子进程, 清队列与定时器, 计数归零。 */
+/** 服务关停/测试重置: 杀掉所有 HLS 连续会话, 清队列与定时器, 计数归零。 */
 function cancelAllHlsWork(): void {
   for (const record of hlsFileActivity.values()) {
     if (record.timer) clearTimeout(record.timer);
   }
   hlsFileActivity.clear();
-  for (const job of [...hlsJobs.values()]) {
-    cancelHlsJob(job);
-    // 关停路径不等子进程 close: 名额立即回收 (close 里 releaseHlsSlot 幂等)
-    releaseHlsSlot(job);
+  for (const rec of [...hlsSessions]) {
+    rec.session.stop();
   }
-  hlsJobs.clear();
-  hlsForegroundQueue.length = 0;
-  hlsPrefetchQueue.length = 0;
-  activeHlsSegments = 0;
-  runningHlsPrefetch = 0;
+  hlsSessions.length = 0;
   hlsSpawnedJobs = 0;
 }
 
@@ -963,6 +1212,7 @@ export type LanRoute =
   | { name: "api-item" }
   | { name: "api-facets" }
   | { name: "api-capabilities" }
+  | { name: "api-playback-info" }
   | { name: "playback" }
   | { name: "image" }
   | { name: "video"; id: number | null }
@@ -978,6 +1228,7 @@ export function classifyLanRoute(pathname: string): LanRoute {
   if (pathname === "/api/item") return { name: "api-item" };
   if (pathname === "/api/facets") return { name: "api-facets" };
   if (pathname === "/api/capabilities") return { name: "api-capabilities" };
+  if (pathname === "/api/playback-info") return { name: "api-playback-info" };
   if (pathname === "/playback") return { name: "playback" };
   if (pathname === "/image") return { name: "image" };
   const videoMatch = /^\/video\/([^/]+)$/.exec(pathname);
@@ -1027,6 +1278,7 @@ export function classifyLanRoute(pathname: string): LanRoute {
 }
 
 
+/** 读取有长度上限的请求体; 超限后停止收集并让路由回 413。 */
 function readBoundedBody(
   req: IncomingMessage,
   limit: number,
@@ -1110,6 +1362,45 @@ export interface LanServerInfo {
   close(): Promise<void>;
 }
 
+export interface StartLanServerOptions {
+  token: string;
+  /**
+   * 起始端口; 缺省 DEFAULT_LAN_PORT (48620)。只供测试/内部覆盖, 必须是 1–65535
+   * 的整数 (传 0 明确拒绝, 不允许系统随机/临时端口)。
+   */
+  port?: number;
+  /** 连续尝试个数; 缺省 LAN_PORT_ATTEMPTS (20)。 */
+  portAttempts?: number;
+  host?: string;
+  /** 测试注入: 实际监听实现 (默认 node server.listen)。 */
+  listen?: (server: Server, port: number, host: string) => Promise<void>;
+  /** 平台判断/端口占用诊断; 默认仅 win32 做有界 netstat/tasklist。 */
+  platform?: NodeJS.Platform;
+  /** 测试注入: 只读诊断占用者。 */
+  diagnosePortOccupancy?: (input: {
+    ports: readonly number[];
+    platform: NodeJS.Platform;
+  }) => Promise<LanPortOccupant[] | null>;
+  /**
+   * 调试/仅诊断模式传 false: 确认旧 Kura 时只给清晰错误, 不结束进程。
+   * 默认 true (仅确认是 Kura 且不在保护名单时才会结束)。
+   */
+  allowTerminateOldKura?: boolean;
+  /** 测试注入: 当前进程 PID; 默认 process.pid。 */
+  selfPid?: number;
+  /** 测试注入: 父进程 PID (沿此向上收集祖先进程); 默认 process.ppid。 */
+  parentPid?: number;
+  /** 测试注入: 保护 PID 集合 (当前/父/祖先进程与系统 PID); 默认自动收集。 */
+  protectedPids?: readonly number[];
+  /** 测试注入: 结束已确认旧 Kura 进程; 默认按平台先优雅再强制。 */
+  terminateOldKura?: (
+    target: OldKuraCleanupTarget,
+    context: TerminateLanProcessContext,
+  ) => Promise<TerminateLanProcessResult>;
+  /** 清理各阶段超时 (有界); 测试可缩短。 */
+  cleanup?: Partial<LanCleanupTimeouts>;
+}
+
 function listen(server: Server, port: number, host: string): Promise<void> {
   return new Promise((resolveListen, rejectListen) => {
     const onError = (err: Error): void => {
@@ -1126,65 +1417,291 @@ function listen(server: Server, port: number, host: string): Promise<void> {
   });
 }
 
-/** 启动内嵌服务; 默认端口被占用时自动顺序试后续端口。 */
+function errorCode(err: unknown): string | undefined {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : undefined;
+}
+
+function discardServer(server: Server): void {
+  // listen 失败后 server 没进入 listening, close 可能抛 ERR_SERVER_NOT_RUNNING; 清监听器防遗留。
+  server.removeAllListeners();
+  try {
+    server.close();
+  } catch {
+    // 忽略未运行/已关闭。
+  }
+  (server as Server & { closeAllConnections?: () => void }).closeAllConnections?.();
+  (server as Server & { closeIdleConnections?: () => void }).closeIdleConnections?.();
+}
+
+interface FixedPortPlan {
+  ports: number[];
+  rangeStart: number;
+  rangeEnd: number;
+}
+
+/**
+ * 固定端口计划: 默认 48620–48639, 顺序不变; 不生成范围外的系统/随机端口。
+ * `port` 只作显式覆盖 (测试/自定义起始端口), 0 与非法值直接拒绝。
+ */
+function planFixedPorts(options: StartLanServerOptions): FixedPortPlan {
+  const attempts = options.portAttempts ?? LAN_PORT_ATTEMPTS;
+  if (!Number.isInteger(attempts) || attempts < 1) {
+    throw new AppError("局域网播放端口尝试次数无效", EXIT.INTERNAL);
+  }
+  const explicit = options.port;
+  let rangeStart: number;
+  if (explicit === undefined) {
+    rangeStart = DEFAULT_LAN_PORT;
+  } else {
+    if (!Number.isInteger(explicit) || explicit < 1 || explicit > 65535) {
+      throw new AppError("局域网播放端口参数无效", EXIT.INTERNAL);
+    }
+    rangeStart = explicit;
+  }
+  const ports: number[] = [];
+  for (let i = 0; i < attempts; i++) {
+    const port = rangeStart + i;
+    if (port > 65535) break;
+    ports.push(port);
+  }
+  if (ports.length === 0) throw new AppError("局域网播放端口参数无效", EXIT.INTERNAL);
+  return { ports, rangeStart: ports[0]!, rangeEnd: ports[ports.length - 1]! };
+}
+
+async function diagnoseSafe(
+  diagnose: (input: { ports: readonly number[]; platform: NodeJS.Platform }) => Promise<LanPortOccupant[] | null>,
+  ports: readonly number[],
+  platform: NodeJS.Platform,
+): Promise<LanPortOccupant[] | null> {
+  try {
+    return await diagnose({ ports, platform });
+  } catch {
+    // 诊断失败静默降级, 不阻塞固定范围继续尝试/最终报错。
+    return null;
+  }
+}
+
+/**
+ * 启动内嵌服务 (ADR 0012 / ADR 0022)。
+ *
+ * 端口只走固定范围: 默认 48620–48639 顺序尝试, 尽量总是用 48620 让手机既有地址可用;
+ * 不再回退系统随机/临时端口。某个候选端口 EADDRINUSE/EACCES 时做一次有界只读诊断:
+ * 若确认是旧 Kura 进程 (非当前/父祖先/系统 PID), 先优雅后强制结束它, 再从范围第一个
+ * 端口 (优先 48620) 重试并验证可正常监听; 非 Kura/未知进程与系统保留端口绝不结束,
+ * 只给清晰诊断。token 鉴权/白名单/只读边界不变。
+ */
 export async function startLanServer(
   rt: Runtime,
-  options: { token: string; port?: number; portAttempts?: number; host?: string },
+  options: StartLanServerOptions,
 ): Promise<LanServerInfo> {
   if (!options.token) throw new AppError("手机播放缺少访问 token", EXIT.INTERNAL);
   // 先把 ffmpeg/ffprobe 探测一遍 (同步最多几秒), 别把首屏请求卡在探测上。
   detectTranscodeTools();
-  const startPort = options.port ?? DEFAULT_LAN_PORT;
-  const attempts = options.portAttempts ?? LAN_PORT_ATTEMPTS;
+  // 可选硬编探测在后台跑, 不 await: 首次播放可能先用软件, 探测完成后后续会话再用硬编。
+  if (rt.settings?.lanHardwareTranscode === true) warmLanHardwareTranscode(true);
+  const plan = planFixedPorts(options);
   const host = options.host ?? "0.0.0.0";
   const token = options.token;
-  let lastCode: string | undefined;
+  const listenImpl = options.listen ?? listen;
+  const platform = options.platform ?? process.platform;
+  const allowTerminate = options.allowTerminateOldKura !== false;
+  const selfPid = options.selfPid ?? process.pid;
+  const cleanupTimeouts = resolveLanCleanupTimeouts(options.cleanup);
+  const diagnose =
+    options.diagnosePortOccupancy ??
+    ((input: { ports: readonly number[]; platform: NodeJS.Platform }) =>
+      diagnoseWindowsLanPortOccupancy({
+        ports: input.ports,
+        platform: input.platform,
+        timeoutMs: cleanupTimeouts.diagnoseTimeoutMs,
+      }));
+  const terminateOldKura =
+    options.terminateOldKura ??
+    ((target: OldKuraCleanupTarget, context: TerminateLanProcessContext) =>
+      terminateLanProcess(target.pid, {
+        platform: context.platform,
+        processName: target.processName,
+        commandTimeoutMs: context.commandTimeoutMs,
+        gracefulTimeoutMs: context.gracefulTimeoutMs,
+        forceTimeoutMs: context.forceTimeoutMs,
+        pollIntervalMs: context.pollIntervalMs,
+      }));
 
-  for (let i = 0; i < attempts; i++) {
-    const port = startPort + i;
-    const server = createServer((req, res) => {
+  const createLanHttpServer = (): Server =>
+    createServer((req, res) => {
       void handleKuraRequest(rt, { token, host: "desktop" }, req, res).catch(() => {
         if (!res.headersSent) sendText(res, 500, "internal error", req.method === "HEAD");
         else res.destroy();
       });
     });
+
+  const succeed = (server: Server, boundPort: number): LanServerInfo => {
+    let address: ReturnType<Server["address"]> = null;
     try {
-      await listen(server, port, host);
+      address = server.address();
+      const actualPort = typeof address === "object" && address ? address.port : boundPort;
+      const addresses = localIPv4Addresses();
+      const built = buildLanUrls(actualPort, token, addresses);
+      let closed = false;
+      const close = (): Promise<void> => {
+        if (closed) return Promise.resolve();
+        closed = true;
+        // 服务关了就别留孤儿 HLS 预取 ffmpeg / 定时器
+        cancelAllHlsWork();
+        return new Promise((resolveClose) => {
+          let settled = false;
+          const done = (): void => {
+            if (settled) return;
+            settled = true;
+            resolveClose();
+          };
+          try {
+            server.close(done);
+          } catch {
+            done();
+          }
+          (server as Server & { closeAllConnections?: () => void }).closeAllConnections?.();
+          (server as Server & { closeIdleConnections?: () => void }).closeIdleConnections?.();
+        });
+      };
+      return { port: actualPort, urls: built.urls, hasLanAddress: built.hasLanAddress, close };
     } catch (err) {
-      lastCode = (err as { code?: string } | null)?.code;
-      try {
-        server.close();
-      } catch {
-        // 尚未 listen 成功, close 可能直接抛; 忽略。
-      }
-      if (lastCode === "EADDRINUSE" || lastCode === "EACCES") continue;
+      discardServer(server);
       throw err;
     }
+  };
 
-    const address = server.address();
-    const actualPort = typeof address === "object" && address ? address.port : port;
-    const addresses = localIPv4Addresses();
-    const built = buildLanUrls(actualPort, token, addresses);
-    let closed = false;
-    const close = (): Promise<void> => {
-      if (closed) return Promise.resolve();
-      closed = true;
-      // 服务关了就别留孤儿 HLS 预取 ffmpeg / 定时器
-      cancelAllHlsWork();
-      return new Promise((resolveClose) => {
-        server.close(() => resolveClose());
-        (server as Server & { closeAllConnections?: () => void }).closeAllConnections?.();
-        (server as Server & { closeIdleConnections?: () => void }).closeIdleConnections?.();
-      });
-    };
-    return { port: actualPort, urls: built.urls, hasLanAddress: built.hasLanAddress, close };
+  let lastCode: string | undefined;
+  let cleanupRounds = 0;
+  // undefined = 还没诊断过; null = 诊断失败/不可用; 数组 = 最近一次诊断结果。
+  let latestOccupants: LanPortOccupant[] | null | undefined;
+  let index = 0;
+
+  while (index < plan.ports.length) {
+    const port = plan.ports[index]!;
+    const server = createLanHttpServer();
+    let listenError: unknown = null;
+    try {
+      await listenImpl(server, port, host);
+    } catch (err) {
+      listenError = err;
+    }
+    if (listenError === null) {
+      return succeed(server, port);
+    }
+
+    lastCode = errorCode(listenError) ?? lastCode;
+    discardServer(server);
+    if (lastCode !== "EADDRINUSE" && lastCode !== "EACCES") throw listenError;
+
+    if (cleanupRounds < 1) {
+      cleanupRounds += 1;
+      const occupants = await diagnoseSafe(diagnose, plan.ports, platform);
+      latestOccupants = occupants;
+      if (occupants && occupants.length > 0) {
+        // 只有存在可能是 Kura 的候选时才收集父/祖先进程链 (Windows 上有界), 避免每次冲突都耗时。
+        const hasKuraCandidate = occupants.some((occupant) => occupant.kind === "kura");
+        const protectedPids =
+          options.protectedPids ??
+          (hasKuraCandidate
+            ? await collectProtectedPids({
+                selfPid,
+                parentPid: options.parentPid ?? process.ppid,
+                platform,
+                timeoutMs: cleanupTimeouts.diagnoseTimeoutMs,
+              })
+            : [selfPid, process.ppid]);
+        const decision = decideOldKuraCleanup({
+          occupants,
+          selfPid,
+          protectedPids,
+          allowTerminate,
+        });
+        if (decision.refused.length > 0) {
+          const first = decision.refused[0]!;
+          throw new AppError(
+            buildOldKuraCleanupFailureMessage({ targets: decision.refused, reason: first.reason }),
+            EXIT.RETRYABLE,
+            {
+              rangeStart: plan.rangeStart,
+              rangeEnd: plan.rangeEnd,
+              ...(lastCode ? { code: lastCode } : {}),
+              pids: decision.refused.map((target) => target.pid),
+            },
+          );
+        }
+        if (decision.targets.length > 0) {
+          const failures: Array<{ target: OldKuraCleanupTarget; result: TerminateLanProcessResult }> = [];
+          for (const target of decision.targets) {
+            let result: TerminateLanProcessResult;
+            try {
+              result = await terminateOldKura(target, {
+                platform,
+                processName: target.processName,
+                commandTimeoutMs: cleanupTimeouts.commandTimeoutMs,
+                gracefulTimeoutMs: cleanupTimeouts.gracefulTimeoutMs,
+                forceTimeoutMs: cleanupTimeouts.forceTimeoutMs,
+                pollIntervalMs: cleanupTimeouts.pollIntervalMs,
+              });
+            } catch {
+              result = { pid: target.pid, ok: false, method: "none", reason: "failed" };
+            }
+            if (!result.ok) failures.push({ target, result });
+          }
+          if (failures.length > 0) {
+            throw new AppError(
+              buildOldKuraCleanupFailureMessage({
+                targets: failures.map((failure) => failure.target),
+                reason: "terminate-failed",
+                detail: failures[0]!.result.reason ?? "failed",
+              }),
+              EXIT.RETRYABLE,
+              {
+                rangeStart: plan.rangeStart,
+                rangeEnd: plan.rangeEnd,
+                ...(lastCode ? { code: lastCode } : {}),
+                pids: failures.map((failure) => failure.target.pid),
+              },
+            );
+          }
+          // 旧 Kura 已退出: 丢弃旧诊断, 从固定范围的第一个端口 (优先 48620) 重试并验证能监听。
+          latestOccupants = undefined;
+          index = 0;
+          continue;
+        }
+      }
+    }
+    index += 1;
   }
 
-  throw new AppError(
-    `局域网播放端口 ${startPort}–${startPort + attempts - 1} 都被占用，无法启动${lastCode ? ` (${lastCode})` : ""}`,
-    EXIT.RETRYABLE,
-    { startPort, attempts },
-  );
+  if (latestOccupants === undefined) {
+    latestOccupants = await diagnoseSafe(diagnose, plan.ports, platform);
+  }
+  const occupants = latestOccupants ?? [];
+  const message = buildLanStartFailureMessage({
+    rangeStart: plan.rangeStart,
+    rangeEnd: plan.rangeEnd,
+    lastCode,
+    occupants,
+    platform,
+    cleanupAttempted: cleanupRounds > 0,
+  });
+  throw new AppError(message, EXIT.RETRYABLE, {
+    startPort: plan.rangeStart,
+    attempts: plan.ports.length,
+    ...(lastCode ? { code: lastCode } : {}),
+    ...(occupants.length > 0
+      ? {
+          occupants: occupants.map((occupant) => ({
+            pid: occupant.pid,
+            ports: occupant.ports,
+            processName: occupant.processName,
+            kind: occupant.kind,
+          })),
+        }
+      : {}),
+  });
 }
 
 function sendText(res: ServerResponse, status: number, text: string, head = false): void {
@@ -1286,29 +1803,38 @@ function streamFfmpegResponse(opts: {
   failureLabel: string;
   failureMessage: string;
   onRelease: () => void;
+  /** 硬编主尝试失败时回退的软件参数; 只在尚未向客户端写过任何字节时同请求重试。 */
+  fallbackArgs?: string[];
+  /** 主尝试失败 (探测假阳性/运行期硬编失败) 通知调用方禁用硬编; 只调一次。 */
+  onHardwareFailure?: () => void;
 }): void {
   const { req, res, headers } = opts;
-  let child: ReturnType<typeof spawn>;
-  try {
-    child = spawn(opts.ffmpeg, opts.args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-  } catch {
-    opts.onRelease();
-    if (!res.headersSent) sendText(res, 503, "无法启动 ffmpeg", false);
-    else res.destroy();
-    return;
-  }
-
+  let child: ReturnType<typeof spawn> | null = null;
   let headersWritten = false;
   let bytesWritten = 0;
   let stderrTail = "";
   let finished = false;
+  let usedFallback = false;
+  let hardwareFailureNotified = false;
 
   const killChild = (): void => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
+    const current = child;
+    if (!current || current.exitCode !== null || current.signalCode !== null) return;
     try {
-      child.kill("SIGKILL");
+      current.kill("SIGKILL");
     } catch {
       // 已退出
+    }
+  };
+  const releaseChild = (target: ReturnType<typeof spawn>): void => {
+    try {
+      target.stdout?.pause();
+      target.stdout?.removeAllListeners("data");
+      target.stdout?.destroy();
+      target.stderr?.removeAllListeners("data");
+      target.stderr?.destroy();
+    } catch {
+      // ignore
     }
   };
   // 客户端断开 / 取消 / 响应出错: 杀掉 ffmpeg, 不留下空转的转码/重封装进程
@@ -1316,7 +1842,7 @@ function streamFfmpegResponse(opts: {
     if (!res.writableEnded) killChild();
   };
   const onDrain = (): void => {
-    child.stdout?.resume();
+    child?.stdout?.resume();
   };
   res.on("close", onResponseClose);
   res.on("error", killChild);
@@ -1330,38 +1856,13 @@ function streamFfmpegResponse(opts: {
     req.off("aborted", killChild);
   };
 
-  child.stdout?.on("data", (chunk: Buffer) => {
-    if (res.destroyed) {
-      killChild();
-      return;
-    }
-    bytesWritten += chunk.byteLength;
-    if (!headersWritten) {
-      headersWritten = true;
-      res.socket?.setNoDelay(true);
-      res.writeHead(200, headers);
-    }
-    // 写不进去就暂停读 ffmpeg stdout, 靠 backpressure 压住产出速度
-    if (!res.write(chunk)) child.stdout?.pause();
-  });
-  child.stderr?.on("data", (chunk: Buffer) => {
-    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-800);
-  });
-  child.on("error", () => {
-    if (finished) return;
-    finished = true;
-    cleanup();
-    opts.onRelease();
-    if (!headersWritten) sendText(res, 503, "无法启动 ffmpeg", false);
-    else if (!res.writableEnded) res.end();
-  });
-  child.on("close", (code) => {
+  const finishSuccess = (): void => {
     if (finished) return;
     finished = true;
     cleanup();
     opts.onRelease();
     if (!headersWritten) {
-      if (code === 0 && bytesWritten === 0) {
+      if (bytesWritten === 0) {
         // 起点落在文件末尾之类: 没有可播内容, 回空 200 让客户端自行收尾
         res.writeHead(200, headers);
         res.end();
@@ -1372,7 +1873,99 @@ function streamFfmpegResponse(opts: {
       return;
     }
     if (!res.writableEnded) res.end();
-  });
+  };
+
+  const finishFailure = (): void => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    opts.onRelease();
+    if (!headersWritten) sendText(res, 503, "无法启动 ffmpeg", false);
+    else if (!res.writableEnded) res.end();
+  };
+
+  const finishFailedBeforeData = (spawnError: boolean): void => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    opts.onRelease();
+    if (headersWritten) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    if (spawnError) {
+      sendText(res, 503, "无法启动 ffmpeg", false);
+      return;
+    }
+    const tail = lastStderrLine(stderrTail);
+    sendText(res, 500, tail ? `${opts.failureLabel}: ${tail}` : opts.failureMessage, false);
+  };
+
+  const handleAttemptFailure = (isFallback: boolean, spawnError: boolean): void => {
+    if (finished) return;
+    if (!isFallback && !hardwareFailureNotified) {
+      hardwareFailureNotified = true;
+      opts.onHardwareFailure?.();
+    }
+    // 只重试一次, 且只在尚未给客户端发出任何内容 (没写响应头/字节) 时同请求回退软件,
+    // 不把软件输出拼到半截硬编流后面。
+    if (!isFallback && opts.fallbackArgs && !usedFallback && !headersWritten && bytesWritten === 0) {
+      usedFallback = true;
+      stderrTail = "";
+      spawnAttempt(opts.fallbackArgs, true);
+      return;
+    }
+    if (!headersWritten && bytesWritten === 0) {
+      finishFailedBeforeData(spawnError);
+      return;
+    }
+    finishFailure();
+  };
+
+  const spawnAttempt = (args: string[], isFallback: boolean): void => {
+    let spawned: ReturnType<typeof spawn>;
+    try {
+      spawned = spawn(opts.ffmpeg, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    } catch {
+      handleAttemptFailure(isFallback, true);
+      return;
+    }
+    child = spawned;
+    spawned.stdout?.on("data", (chunk: Buffer) => {
+      if (child !== spawned || finished) return;
+      if (res.destroyed) {
+        killChild();
+        return;
+      }
+      bytesWritten += chunk.byteLength;
+      if (!headersWritten) {
+        headersWritten = true;
+        res.socket?.setNoDelay(true);
+        res.writeHead(200, headers);
+      }
+      // 写不进去就暂停读 ffmpeg stdout, 靠 backpressure 压住产出速度
+      if (!res.write(chunk)) spawned.stdout?.pause();
+    });
+    spawned.stderr?.on("data", (chunk: Buffer) => {
+      if (child !== spawned) return;
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-800);
+    });
+    spawned.on("error", () => {
+      if (child !== spawned) return;
+      child = null;
+      releaseChild(spawned);
+      handleAttemptFailure(isFallback, true);
+    });
+    spawned.on("close", (code) => {
+      if (child !== spawned) return;
+      child = null;
+      releaseChild(spawned);
+      if (code === 0) finishSuccess();
+      else handleAttemptFailure(isFallback, false);
+    });
+  };
+
+  spawnAttempt(opts.args, false);
 }
 
 /**
@@ -1403,6 +1996,7 @@ async function handleTranscodeRequest(
     sendText(res, 503, "电脑端未找到 ffmpeg，无法转码播放", head);
     return;
   }
+  const ffmpegPath = tools.ffmpeg;
   const path = fileId === null ? null : resolveRegisteredVideoPath(rt, fileId);
   if (!path) {
     sendText(res, 404, "not found", head);
@@ -1436,30 +2030,52 @@ async function handleTranscodeRequest(
     activeTranscodes = Math.max(0, activeTranscodes - 1);
   };
 
+  const sessionId = parseLanSessionId(url.searchParams.get("session"));
   let args: string[];
+  let fallbackArgs: string[] | undefined;
+  let hardware: HardwareEncoder | null = null;
   try {
     const probe = await probeMedia(path);
     const startSec = clampTranscodeStart(url.searchParams.get("start"), probe?.durationSec ?? null);
+    hardware =
+      rt.settings?.lanHardwareTranscode === true ? selectHardwareEncoder(ffmpegPath) : null;
     args = buildTranscodeArgs({
       inputPath: path,
       startSec,
       width: probe?.width ?? null,
+      hardware,
     });
+    fallbackArgs = hardware
+      ? buildTranscodeArgs({
+          inputPath: path,
+          startSec,
+          width: probe?.width ?? null,
+          hardware: null,
+        })
+      : undefined;
   } catch {
     release();
     if (!res.headersSent) sendText(res, 503, "无法启动 ffmpeg", false);
     else res.destroy();
     return;
   }
+  if (fileId !== null) updateLanSession(sessionId, fileId, "transcode", hardware, false);
   streamFfmpegResponse({
     req,
     res,
-    ffmpeg: tools.ffmpeg,
+    ffmpeg: ffmpegPath,
     args,
     headers: LAN_TRANSCODE_HEADERS,
     failureLabel: "转码失败",
     failureMessage: "转码失败，请重试或改用外部播放器。",
     onRelease: release,
+    fallbackArgs,
+    onHardwareFailure: hardware
+      ? () => {
+          markHardwareEncoderFailed(ffmpegPath, hardware);
+          if (fileId !== null) updateLanSession(sessionId, fileId, "transcode", null, true);
+        }
+      : undefined,
   });
 }
 
@@ -1511,13 +2127,25 @@ async function handleCopyStreamRequest(
     sendText(res, 415, "该文件不支持原文件重封装缓冲，请改用普通播放", head);
     return;
   }
-  const keyframes = await getKeyframeIndex(tools.ffprobe, path, size, mtimeMs);
-  if (!keyframes) {
-    sendText(res, 415, "无法读取原文件关键帧，请改用普通播放", head);
-    return;
-  }
   const startSec = clampTranscodeStart(url.searchParams.get("start"), probe.durationSec);
-  const kf = pickKeyframe(keyframes, startSec);
+  // 从头播 (start<=0) 永远从关键帧 0 起, 不需要全片关键帧扫描:
+  // 网页直连 H.264 冷启动/重播因此不等待 ffprobe 扫完整个文件, 也不因扫描失败而无法起播。
+  // 非零续播/seek 才需要真实关键帧索引; 阶段 2 HLS 的分段索引仍走 getKeyframeIndex 原列表。
+  let kf = 0;
+  if (startSec > 0) {
+    const keyframes = await getKeyframeIndex(tools.ffprobe, path, size, mtimeMs);
+    if (!keyframes) {
+      sendText(res, 415, "无法读取原文件关键帧，请改用普通播放", head);
+      return;
+    }
+    // 非零原始 PTS 的源: 关键帧绝对时间减去容器格式起点后再与相对 startSec 比较,
+    // 否则会误回退到 0, 响应偏移与客户端定位都不准确。
+    const relativeKeyframes = normalizeKeyframePts(
+      keyframes,
+      probe.formatStartTime ?? probe.videoStartTime ?? null,
+    );
+    kf = pickKeyframe(relativeKeyframes, startSec);
+  }
   const offsetHeader = formatStreamOffset(kf);
   const headers: Record<string, string> = {
     ...LAN_TRANSCODE_HEADERS,
@@ -1540,6 +2168,9 @@ async function handleCopyStreamRequest(
     activeTranscodes = Math.max(0, activeTranscodes - 1);
   };
   const args = buildCopyArgs({ inputPath: path, startSec: kf });
+  if (fileId !== null) {
+    updateLanSession(parseLanSessionId(url.searchParams.get("session")), fileId, "copy", null, false);
+  }
   streamFfmpegResponse({
     req,
     res,
@@ -1553,13 +2184,14 @@ async function handleCopyStreamRequest(
 }
 
 /**
- * HLS 播放列表 (ADR 0016): `GET /hls/:fileId/index.m3u8?token=...`。
- * 段数由 ffprobe 的时长决定 (ceil(duration/4), 至少 1), 每段 4s; 只读不写盘。
- * 拿不到时长/没有 ffprobe/ffmpeg 一律给可读文本状态 (400/503), 不崩。
- * 响应后立即预取开头几段 (0..3), 让起播尽快建立领先 (不再逐段现转跟不上播放)。
+ * HLS 播放列表 (ADR 0016 / 0018): `GET /hls/:fileId/index.m3u8?token=...`。
+ * 分段计划真正由关键帧/帧率派生 (而非简单 ceil(duration/4)), 所以 EXTINF 与尾段
+ * 和实际连续编码器切出来的段一致。HEAD 只给 playlist, 不启动任何转码会话。
+ * GET 拿到 playlist 后按预取窗口启动/续推单会话预读 (开头 HLS_PLAYLIST_PREFETCH_SEGMENTS 段), 让起播尽快建立领先。
  */
 async function handleHlsPlaylistRequest(
   rt: Runtime,
+  url: URL,
   token: string,
   res: ServerResponse,
   fileId: number | null,
@@ -1591,12 +2223,12 @@ async function handleHlsPlaylistRequest(
   }
   const probe = await probeMedia(path);
   const duration = probe?.durationSec ?? null;
-  if (typeof duration !== "number" || !Number.isFinite(duration) || duration <= 0) {
+  if (!probe || typeof duration !== "number" || !Number.isFinite(duration) || duration <= 0) {
     sendText(res, 400, "无法读取视频时长，无法转码播放", head);
     return;
   }
-  const segCount = hlsSegmentCount(duration);
-  const playlist = buildHlsPlaylist(token, segCount, duration, HLS_SEGMENT_SEC);
+  const plan = await resolveHlsSegmentPlan(path, size, mtimeMs, probe);
+  const playlist = buildHlsPlaylistFromPlan(token, plan);
   const body = Buffer.from(playlist, "utf8");
   res.writeHead(200, {
     ...LAN_HLS_PLAYLIST_HEADERS,
@@ -1604,30 +2236,77 @@ async function handleHlsPlaylistRequest(
   });
   res.end(head ? undefined : body);
   if (head || fileId === null) return;
-  // 只探测不播放的 HEAD / 非播放器请求不会来这里; 真拿到 playlist 就认为要开播, 开始预取。
   const identity = hlsFileIdentity(fileId, size, mtimeMs);
   touchHlsActivity(identity);
-  ensureHlsPrefetch({
-    identity,
+  // 可选续播/非零起点提示: 只影响服务端从哪一段开始预取, 不改变播放列表的完整 VOD 时间轴,
+  // 也不改变分片 URL/绝对时间戳; 旧客户端不带 start 时仍从片头开始预取。
+  const startSec = clampTranscodeStart(url.searchParams.get("start"), duration);
+  const startIndex = pickHlsStartSegmentIndex(plan.segments, startSec);
+  const lastAllowed = Math.min(plan.segments.length - 1, startIndex + HLS_PLAYLIST_PREFETCH_SEGMENTS - 1);
+  const sessionId = parseLanSessionId(url.searchParams.get("session"));
+  const encoder = head
+    ? null
+    : resolveHlsEncoder({
+        sessionId,
+        fileId,
+        mode: plan.mode,
+        hardwareEnabled: rt.settings?.lanHardwareTranscode === true,
+        ffmpeg: tools.ffmpeg,
+      });
+  const encoderKey = encoder ? encoder.id : "software";
+  const cacheIdentity = hlsCacheIdentity(fileId, size, mtimeMs, plan.mode, encoderKey);
+  const existing = hlsSessions.find(
+    (rec) =>
+      rec.cacheIdentity === cacheIdentity &&
+      !rec.session.finished &&
+      !rec.session.cancelled &&
+      rec.session.startIndex <= startIndex &&
+      startIndex <= rec.session.endIndex &&
+      (rec.session.startIndex === startIndex || startIndex <= rec.session.lastEmittedIndex + 1),
+  );
+  if (existing) {
+    existing.session.allowThrough(lastAllowed);
+    updateLanSession(
+      sessionId,
+      fileId,
+      plan.mode,
+      existing.encoder,
+      !existing.encoder && existing.hardwareAttempted,
+    );
+    return;
+  }
+  startHlsContinuousSession({
     fileId,
-    path,
     size,
     mtimeMs,
-    startIndex: 0,
-    segmentCount: segCount,
-    includeStart: true,
-    ahead: HLS_PLAYLIST_PREFETCH_SEGMENTS - 1,
+    path,
+    probe,
+    plan,
+    startIndex,
+    allowedThrough: lastAllowed,
+    encoder,
+    sessionId,
   });
 }
 
 /**
- * 等一个 HLS 分片 job 的结果, 同时盯客户端断开:
- * 断开时不再等它 -> 前台创建的 job 照旧 SIGKILL (预取 job 留着继续生成)。
+ * 等一个连续会话产出指定分片的结果, 同时盯客户端断开:
+ * 断开时立刻取消本请求; 如果这会话已没有任何等待者, 立即 stop 释放子进程,
+ * 不等下一次空闲超时 (不同播放端还有请求在等时不会误杀)。
  */
-function awaitHlsJob(job: HlsJob, req: IncomingMessage, res: ServerResponse): Promise<HlsJobResult> {
-  return new Promise<HlsJobResult>((resolve) => {
+function awaitHlsSegment(
+  session: HlsContinuousSession,
+  index: number,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<HlsSegmentOutcome> {
+  if (res.destroyed || res.writableEnded || req.destroyed) {
+    if (session.waitingCount === 0 && !session.finished) session.stop();
+    return Promise.resolve({ ok: false, reason: "cancelled" });
+  }
+  return new Promise<HlsSegmentOutcome>((resolve) => {
     let done = false;
-    const finish = (outcome: HlsJobResult): void => {
+    const finish = (outcome: HlsSegmentOutcome): void => {
       if (done) return;
       done = true;
       res.off("close", onResClose);
@@ -1635,34 +2314,33 @@ function awaitHlsJob(job: HlsJob, req: IncomingMessage, res: ServerResponse): Pr
       req.off("aborted", onAbort);
       resolve(outcome);
     };
+    const { promise, cancel } = session.waitFor(index, HLS_SEGMENT_WAIT_TIMEOUT_MS);
+    const abort = (): void => {
+      cancel();
+      if (session.waitingCount === 0 && !session.finished) session.stop();
+      finish({ ok: false, reason: "cancelled" });
+    };
     const onResClose = (): void => {
-      if (!res.writableEnded) detachHlsWaiter(job);
-      finish({ ok: false, reason: "cancelled" });
+      if (!res.writableEnded) abort();
     };
-    const onResError = (): void => {
-      detachHlsWaiter(job);
-      finish({ ok: false, reason: "cancelled" });
-    };
-    const onAbort = (): void => {
-      detachHlsWaiter(job);
-      finish({ ok: false, reason: "cancelled" });
-    };
+    const onResError = (): void => abort();
+    const onAbort = (): void => abort();
     res.on("close", onResClose);
     res.on("error", onResError);
     req.on("aborted", onAbort);
-    job.result.then((outcome) => finish(outcome));
+    promise.then((outcome) => finish(outcome));
   });
 }
 
 /**
  * HLS 分片: `GET /hls/:fileId/seg/:index.ts?token=...`。
- * 先看内存 LRU (命中立即返回); 没命中就单飞取/建一个生成 job: 同一个 key 多个请求合并,
- * 完整的 ffmpeg stdout 收集完后才返给客户端并入库 (绝不发半成品)。
- * 同时在后台预取 N+1..N+A (受 HLS_PREFETCH_CONCURRENCY 限制), 让播放器顺序拉段时后面都是缓存命中。
- * 并发名额与 /transcode 分开计数 (MAX_CONCURRENT_HLS_SEGMENTS), 避免 HLS 播放把普通转码卡死。
+ * 先看内存 LRU (命中立即返回, 不发新 ffmpeg); 未命中就找覆盖该段的连续会话
+ * (顺序播放复用同一个 ffmpeg), 没有则从该段按需重建会话 (跳转/重启)。
+ * 同一段多个并发请求共享同一等待者, 只有完整段才写缓存/回客户端, 绝不发半成品。
  */
 async function handleHlsSegmentRequest(
   rt: Runtime,
+  url: URL,
   req: IncomingMessage,
   res: ServerResponse,
   fileId: number | null,
@@ -1703,43 +2381,125 @@ async function handleHlsSegmentRequest(
   }
   const probe = await probeMedia(path);
   const duration = probe?.durationSec ?? null;
-  if (typeof duration !== "number" || !Number.isFinite(duration) || duration <= 0) {
+  if (!probe || typeof duration !== "number" || !Number.isFinite(duration) || duration <= 0) {
     sendText(res, 400, "无法读取视频时长，无法转码播放", head);
     return;
   }
-  const segCount = hlsSegmentCount(duration);
-  if (index >= segCount) {
+  const plan = await resolveHlsSegmentPlan(path, size, mtimeMs, probe);
+  if (res.destroyed || req.destroyed) return;
+  if (index >= plan.segments.length) {
     sendText(res, 404, "not found", head);
     return;
   }
   const identity = hlsFileIdentity(fileId, size, mtimeMs);
-  const key = hlsCacheKey(fileId, size, mtimeMs, index);
-  const prefetch = (): void => {
-    touchHlsActivity(identity);
-    // 拖到新位置后旧位置留下的纯预取取消掉; 当前段之后的窗口补全
-    pruneStaleHlsPrefetch(identity, index, index + HLS_PREFETCH_AHEAD);
-    ensureHlsPrefetch({ identity, fileId, path, size, mtimeMs, startIndex: index, segmentCount: segCount });
-  };
+  const sessionId = parseLanSessionId(url.searchParams.get("session"));
+  const resolvedEncoder = head
+    ? null
+    : resolveHlsEncoder({
+        sessionId,
+        fileId,
+        mode: plan.mode,
+        hardwareEnabled: rt.settings?.lanHardwareTranscode === true,
+        ffmpeg: tools.ffmpeg,
+      });
+  const cacheIdentity = hlsCacheIdentity(
+    fileId,
+    size,
+    mtimeMs,
+    plan.mode,
+    resolvedEncoder ? resolvedEncoder.id : "software",
+  );
+  const key = hlsCacheKey(
+    fileId,
+    size,
+    mtimeMs,
+    index,
+    plan.mode,
+    resolvedEncoder ? resolvedEncoder.id : "software",
+  );
   const cached = getCachedHlsSegment(key);
+  if (head) {
+    if (cached) {
+      res.writeHead(200, {
+        ...LAN_HLS_SEGMENT_HEADERS,
+        "Content-Length": String(cached.byteLength),
+      });
+    } else {
+      res.writeHead(200, LAN_HLS_SEGMENT_HEADERS);
+    }
+    res.end();
+    return;
+  }
+  touchHlsActivity(identity);
   if (cached) {
+    // 若同一播放会话仍在，顺带推进预读窗口; 不在也不为一个缓存命中重新起进程。
+    const live = hlsSessions.find(
+      (rec) => rec.cacheIdentity === cacheIdentity && !rec.session.finished && !rec.session.cancelled,
+    );
+    if (live) live.session.allowThrough(index + HLS_PREFETCH_AHEAD);
     res.writeHead(200, {
       ...LAN_HLS_SEGMENT_HEADERS,
       "Content-Length": String(cached.byteLength),
     });
-    res.end(head ? undefined : cached);
-    if (!head) prefetch();
+    res.end(cached);
     return;
   }
-  if (head) {
-    res.writeHead(200, LAN_HLS_SEGMENT_HEADERS);
-    res.end();
+  let record = ensureHlsSessionForSegment({
+    fileId,
+    size,
+    mtimeMs,
+    path,
+    probe,
+    plan,
+    index,
+    allowedThrough: index + HLS_PREFETCH_AHEAD,
+    encoder: resolvedEncoder,
+    sessionId,
+  });
+  if (!record) {
+    sendText(res, 503, "HLS 转码并发已满，请稍后重试", head);
     return;
   }
-  // 先排好预取窗 (前台请求仍优先启动), 再取/建当前段的前台 job
-  prefetch();
-  const job = acquireHlsJob({ identity, fileId, path, size, mtimeMs, index });
-  const outcome = await awaitHlsJob(job, req, res);
-  if (res.destroyed || res.writableEnded) return;
+  record.session.allowThrough(index + HLS_PREFETCH_AHEAD);
+  // 在等待前把允许预读窗口推进到当前段 + 预读前瞻。
+  let outcome = await awaitHlsSegment(record.session, index, req, res);
+  if (res.destroyed || res.writableEnded || req.destroyed) {
+    if (record.session.waitingCount === 0 && !record.session.finished) record.session.stop();
+    return;
+  }
+  // 硬编已经产出过完整分段后才失败: 不在旧会话/半截流上继续拼, 从同一段序号安全重建软件会话;
+  // 全局已 markHardwareEncoderFailed, 重建会选 libx264, 且只会重试这一次。
+  if (
+    !outcome.ok &&
+    outcome.reason === "failed" &&
+    record.hardwareAttempted &&
+    !record.session.fallbackAttempted &&
+    !res.destroyed &&
+    !res.writableEnded &&
+    !req.destroyed
+  ) {
+    const retryRecord = ensureHlsSessionForSegment({
+      fileId,
+      size,
+      mtimeMs,
+      path,
+      probe,
+      plan,
+      index,
+      allowedThrough: index + HLS_PREFETCH_AHEAD,
+      encoder: null,
+      sessionId,
+    });
+    if (retryRecord) {
+      record = retryRecord;
+      record.session.allowThrough(index + HLS_PREFETCH_AHEAD);
+      outcome = await awaitHlsSegment(record.session, index, req, res);
+      if (res.destroyed || res.writableEnded || req.destroyed) {
+        if (record.session.waitingCount === 0 && !record.session.finished) record.session.stop();
+        return;
+      }
+    }
+  }
   if (outcome.ok && outcome.body) {
     res.writeHead(200, {
       ...LAN_HLS_SEGMENT_HEADERS,
@@ -1758,8 +2518,17 @@ async function handleHlsSegmentRequest(
     sendText(res, 503, "分片转码已取消，请重试", head);
     return;
   }
+  if (outcome.reason === "timeout") {
+    if (record.session.waitingCount === 0 && !record.session.finished) record.session.stop();
+    sendText(res, 504, "分片转码超时，请重试", head);
+    return;
+  }
   if (outcome.reason === "spawn") {
     sendText(res, 503, "无法启动 ffmpeg", head);
+    return;
+  }
+  if (outcome.reason === "finished") {
+    sendText(res, 500, "分片转码提前结束，请重试", head);
     return;
   }
   const tail = lastStderrLine(outcome.stderrTail ?? "");
@@ -1924,6 +2693,21 @@ export async function handleKuraRequest(
     sendJson(res, 200, capabilitiesApi(rt, { host: options.host }), head);
     return;
   }
+  if (route.name === "api-playback-info") {
+    const fileId = parseFileId(url.searchParams.get("fileId"));
+    if (fileId === null) {
+      sendJson(res, 400, { error: "bad fileId" }, head);
+      return;
+    }
+    const path = resolveRegisteredVideoPath(rt, fileId);
+    if (!path) {
+      sendJson(res, 404, { error: "not found" }, head);
+      return;
+    }
+    const probe = await probeMedia(path);
+    sendJson(res, 200, buildLanPlaybackInfo(rt, url, probe), head);
+    return;
+  }
   if (route.name === "image") {
     const key = (url.searchParams.get("key") ?? "").trim();
     const kind: LanImageKind = url.searchParams.get("kind") === "panorama" ? "panorama" : "cover";
@@ -1991,11 +2775,11 @@ export async function handleKuraRequest(
     return;
   }
   if (route.name === "hls-playlist") {
-    await handleHlsPlaylistRequest(rt, token, res, route.id, head);
+    await handleHlsPlaylistRequest(rt, url, token, res, route.id, head);
     return;
   }
   if (route.name === "hls-segment") {
-    await handleHlsSegmentRequest(rt, req, res, route.id, route.index, head);
+    await handleHlsSegmentRequest(rt, url, req, res, route.id, route.index, head);
     return;
   }
   sendText(res, 404, "not found", head);
@@ -2023,6 +2807,10 @@ const SERVER_PAGE_COPY: ReadonlyArray<readonly [string, string]> = [
     "服务端未找到 ffmpeg，无法转码播放；可复制直链用 VLC / MX。",
   ],
   ["检查电脑端 Kura 是否还开着。", "检查 Kura 服务端是否还开着。"],
+  // ADR 0017/0020 起播放器脚本新增的措辞 (旧版宿主/电脑端)
+  ["兼容转码（旧版电脑端未细分）", "兼容转码（旧版宿主未细分）"],
+  ["未知（旧版电脑端未提供详细输出）", "未知（旧版宿主未提供详细输出）"],
+  ["未知（旧版电脑端或当前会话信息不可用）", "未知（旧版宿主或当前会话信息不可用）"],
 ];
 
 /**
@@ -2898,6 +3686,103 @@ svg { display: block; flex: none; }
   top: calc(max(12px, env(safe-area-inset-top)) + 44px);
 }
 
+/* ---------- 播放信息面板 (只读诊断) ---------- */
+.stage-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.info-btn {
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--glass);
+  color: var(--text);
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1;
+  pointer-events: auto;
+  backdrop-filter: blur(10px);
+  transition: background-color 180ms ease, transform 180ms ease;
+}
+.info-btn:hover { background: rgba(244, 246, 250, 0.12); }
+.info-btn:active { transform: scale(0.96); }
+.stage.controls-hidden .info-btn { pointer-events: none; }
+.info-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 6;
+  background: rgba(9, 11, 15, 0.44);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+}
+.info-panel {
+  position: fixed;
+  z-index: 7;
+  top: 12px;
+  right: 12px;
+  bottom: 12px;
+  width: min(360px, calc(100% - 24px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 20px;
+  border: 1px solid var(--line-strong);
+  background: rgba(17, 21, 28, 0.95);
+  color: var(--text);
+  box-shadow: var(--shadow-2);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
+  pointer-events: auto;
+}
+.info-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 8px 12px 16px;
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+.info-title { font-family: var(--font-display); font-size: 16px; font-weight: 600; }
+.info-energy { font-size: 12px; color: var(--muted); }
+.info-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+}
+.info-row { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 12px; align-items: start; }
+.info-label { color: var(--faint); font-size: 12px; line-height: 1.5; }
+.info-value { color: var(--text); font-size: 13px; line-height: 1.5; word-break: break-word; font-variant-numeric: tabular-nums; }
+.info-note { margin: 2px 0 0; color: var(--faint); font-size: 12px; line-height: 16px; }
+.stage:fullscreen .info-panel, .stage:-webkit-full-screen .info-panel {
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+  bottom: max(12px, env(safe-area-inset-bottom));
+}
+@media (max-width: 900px) {
+  .info-panel {
+    top: auto;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    width: auto;
+    max-height: calc(100% - 16px);
+    border-radius: 20px;
+  }
+  .info-head { padding: 12px 8px 12px 16px; }
+  .info-body { padding: 16px; }
+}
+@media (max-width: 480px) {
+  .info-row { grid-template-columns: 82px minmax(0, 1fr); gap: 10px; }
+}
+
 /* ---------- responsive ---------- */
 @media (min-width: 901px) {
   .sheet {
@@ -3108,11 +3993,22 @@ svg { display: block; flex: none; }
       <div id="gesture-layer" class="gesture-layer" aria-hidden="true"></div>
       <div class="stage-top">
         <span class="live-pill"><span class="pulse" aria-hidden="true"></span><span id="player-state-text">已暂停</span></span>
-        <span id="quality-label" class="quality">原文件直连</span>
+        <div class="stage-actions">
+          <span id="quality-label" class="quality">原文件直连</span>
+          <button id="info-btn" class="info-btn" type="button" aria-label="播放信息" title="播放信息" aria-expanded="false" aria-controls="info-panel">i</button>
+        </div>
       </div>
       <div id="player-buffer" class="player-buffer" hidden><span class="spinner" aria-hidden="true"></span>缓冲中…</div>
       <div id="player-error" class="player-error" hidden></div>
       <div id="player-hint" class="player-hint" role="status" aria-live="polite" hidden></div>
+      <div id="info-scrim" class="info-scrim" hidden></div>
+      <section id="info-panel" class="info-panel" role="dialog" aria-modal="true" aria-label="播放信息" hidden>
+        <div class="info-head">
+          <span class="info-title">播放信息</span>
+          <button id="info-close" class="icon-btn" type="button" aria-label="关闭播放信息">×</button>
+        </div>
+        <div id="info-body" class="info-body"></div>
+      </section>
       <div id="seek-hud" class="seek-hud" aria-hidden="true" hidden>
         <div class="seek-hud-main"><span id="seek-hud-time" class="seek-hud-time">00:00</span><span id="seek-hud-total" class="seek-hud-total">/ --:--</span></div>
         <span id="seek-hud-delta" class="seek-hud-delta">快进 +00:00</span>
@@ -3340,6 +4236,11 @@ svg { display: block; flex: none; }
   var landscapeBtn = document.getElementById("landscape-btn");
   var playerHint = document.getElementById("player-hint");
   var qualityLabel = document.getElementById("quality-label");
+  var infoBtn = document.getElementById("info-btn");
+  var infoScrim = document.getElementById("info-scrim");
+  var infoPanel = document.getElementById("info-panel");
+  var infoClose = document.getElementById("info-close");
+  var infoBody = document.getElementById("info-body");
   var gestureLayer = document.getElementById("gesture-layer");
   var seekHud = document.getElementById("seek-hud");
   var seekHudTime = document.getElementById("seek-hud-time");
@@ -4142,6 +5043,12 @@ svg { display: block; flex: none; }
     pendingStartSec: null,
     pendingAutoPlay: false
   };
+  // 连续 ±10 秒按键/按钮: 缓冲内立即跳, 缓冲外短暂合并连续意图后再提交一次真实 seek。
+  var SEEK_COALESCE_MS = 200;
+  var SEEK_STEP_SEC = 10;
+  var pendingSeek = { timer: 0, target: null, wasPlaying: false };
+  // 切源/重建/清理时程序内部 pause 不应被当成用户暂停去落进度 (否则 offset 已切换会写错位置)。
+  var programmaticPausePending = 0;
   // 画面手势 / 沉浸式控件 (VidHub 风格) 的阈值与计时。
   // computeScrubTarget / classifyDragAxis 与 core 导出的同名函数同一规则。
   var SCRUB_SEEK_SPAN_SEC = 180;
@@ -4150,6 +5057,18 @@ svg { display: block; flex: none; }
   var TAP_TOGGLE_DELAY_MS = 280;
   var HUD_FADE_MS = 250;
   var controlsHidden = false;
+  var infoOpen = false;
+  var playbackInfo = { open: false, timer: 0, netTimer: 0, server: null, loading: false };
+  var diagnosticsState = {
+    sessionId: "",
+    hasStarted: false,
+    stalled: false,
+    rebufferCount: 0,
+    receiveBytes: 0,
+    receiveReadMs: 0
+  };
+  // 已发出部分转码内容后失败: 同位置重建一次 (有界), 不在半截流上继续拼。
+  var transcodeRecovery = { attempted: false };
   var autoHideTimer = 0;
   var tapTimer = 0;
   var tapPending = false;
@@ -4388,7 +5307,7 @@ svg { display: block; flex: none; }
     playbackState.seekTimer = setTimeout(function () {
       playbackState.seekTimer = null;
       if (!playbackState.active || !playbackState.ready) return;
-      if (playerState.dragging || playerState.scrubbing) return;
+      if (playerState.dragging || playerState.scrubbing || pendingSeek.target !== null) return;
       saveCurrentProgress({ force: true });
     }, PLAYBACK_SEEK_SAVE_DELAY_MS);
   }
@@ -4445,16 +5364,233 @@ svg { display: block; flex: none; }
     }
     return current;
   }
+  /** UI 显示用当前位置: 待提交的 ±10 预览目标优先; 进度保存仍只用 absCurrentTime (真实位置)。 */
+  function uiCurrentTime() {
+    if (!playerState.dragging && !playerState.scrubbing && pendingSeek.target !== null) {
+      return pendingSeek.target;
+    }
+    return absCurrentTime();
+  }
   function setQualityLabel() {
     qualityLabel.textContent = playerState.mode === "transcode" ? "自动转码" : "原文件直连";
   }
 
+  /* ---------- 播放信息 (当前会话只读诊断) ---------- */
+  function newPlaybackSessionId(prefix) {
+    return (prefix || "p") + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+  }
+  function nowMs() {
+    return (typeof performance !== "undefined" && typeof performance.now === "function")
+      ? performance.now()
+      : Date.now();
+  }
+  function resetPlaybackDiagnostics(prefix) {
+    diagnosticsState.sessionId = newPlaybackSessionId(prefix);
+    diagnosticsState.hasStarted = false;
+    diagnosticsState.stalled = false;
+    diagnosticsState.rebufferCount = 0;
+    diagnosticsState.receiveBytes = 0;
+    diagnosticsState.receiveReadMs = 0;
+    playbackInfo.server = null;
+    playbackInfo.loading = false;
+    if (infoOpen) {
+      clear(infoBody);
+      renderInfoPanel();
+    }
+  }
+  function codecDisplay(codec) {
+    var lower = String(codec || "").toLowerCase();
+    if (lower === "h264" || lower === "avc" || lower === "avc1") return "H.264";
+    if (lower === "hevc" || lower === "h265") return "HEVC";
+    if (lower === "vp9") return "VP9";
+    if (lower === "av1") return "AV1";
+    if (lower === "aac") return "AAC";
+    if (lower === "mp3") return "MP3";
+    if (lower === "ac3") return "AC-3";
+    if (lower === "eac3") return "E-AC-3";
+    return String(codec || "").toUpperCase();
+  }
+  function mediaSummary(media) {
+    if (!media) return "未知";
+    var bits = [];
+    if (media.videoCodec) {
+      var video = codecDisplay(media.videoCodec);
+      if (media.profile) video += " " + media.profile;
+      if (media.width && media.height) video += " " + media.width + "×" + media.height;
+      if (media.pixFmt) video += "（" + media.pixFmt + "）";
+      bits.push(video);
+    }
+    if (media.audioCodec) {
+      var audio = codecDisplay(media.audioCodec);
+      if (media.audioProfile) audio += " " + media.audioProfile;
+      if (media.audioChannels) audio += " " + media.audioChannels + " 声道";
+      bits.push(audio);
+    }
+    return bits.length ? bits.join(" · ") : "未知";
+  }
+  function playbackPathLabel() {
+    if (!playerState.hasSrc && !playerState.lastFile) return "未知";
+    if (playerState.mode === "direct") return "原画直连";
+    if (playerState.mode === "copy") return "无损重封装";
+    var server = playbackInfo.server;
+    if (server && server.mode === "remux") return "无损重封装";
+    if (server && server.mode === "audio-only") return "仅转音频";
+    if (server && server.mode === "transcode") return "全转码";
+    return "兼容转码（旧版电脑端未细分）";
+  }
+  function playbackOutputLabel(pathLabel, sourceMedia) {
+    if (playerState.mode === "direct") return mediaSummary(sourceMedia);
+    if (playerState.mode === "copy") return mediaSummary(sourceMedia);
+    var server = playbackInfo.server;
+    if (server && server.output) return mediaSummary(server.output);
+    if (pathLabel === "兼容转码（旧版电脑端未细分）") return "未知（旧版电脑端未提供详细输出）";
+    return "未知";
+  }
+  function playbackEncoderLabel(pathLabel) {
+    if (playerState.mode === "direct") return "不适用（原文件直通）";
+    if (playerState.mode === "copy") return "不适用（视频直通）";
+    if (pathLabel === "无损重封装" || pathLabel === "仅转音频") return "不适用（视频直通）";
+    var server = playbackInfo.server;
+    if (server && server.encoder) {
+      var name = server.encoder.label || server.encoder.codec || "未知";
+      return name + (server.encoder.hardware ? "（硬件）" : "（软件）");
+    }
+    return "未知（旧版电脑端或当前会话信息不可用）";
+  }
+  function playbackClientDecoderLabel() {
+    if (!playerState.hasSrc) return "尚未开始播放";
+    var modeLabel = isMseMode() ? "MSE 解码" : "原生视频解码";
+    return "未知（浏览器未公开解码器；" + modeLabel + "）";
+  }
+  function playbackDroppedLabel() {
+    if (typeof player.getVideoPlaybackQuality !== "function") return "未知（浏览器未提供）";
+    try {
+      var quality = player.getVideoPlaybackQuality();
+      if (quality && typeof quality.droppedVideoFrames === "number" && isFinite(quality.droppedVideoFrames)) {
+        return String(quality.droppedVideoFrames) + " 帧";
+      }
+    } catch (err) {}
+    return "未知（浏览器未提供）";
+  }
+  function playbackThroughputLabel() {
+    if (!(diagnosticsState.receiveBytes > 0) || !(diagnosticsState.receiveReadMs > 0)) return "";
+    var mbps = diagnosticsState.receiveBytes * 8 / (diagnosticsState.receiveReadMs / 1000) / 1000000;
+    if (!isFinite(mbps) || mbps <= 0) return "";
+    return mbps.toFixed(2) + " Mbps（接收估计）";
+  }
+  function renderInfoPanel() {
+    if (!infoPanel || infoPanel.hidden || !infoBody) return;
+    var file = playerState.lastFile;
+    var source = playbackInfo.server && playbackInfo.server.source
+      ? playbackInfo.server.source
+      : (file && file.media ? file.media : null);
+    var pathLabel = playbackPathLabel();
+    var rows = [
+      ["实际路径", pathLabel],
+      ["源视频/音频", mediaSummary(source)],
+      ["输出视频/音频", playbackOutputLabel(pathLabel, source)],
+      ["服务端编码器", playbackEncoderLabel(pathLabel)],
+      ["客户端解码器", playbackClientDecoderLabel()],
+      ["缓冲", bufferAheadSec().toFixed(1) + " 秒"],
+      ["掉帧", playbackDroppedLabel()],
+      ["重缓冲", String(diagnosticsState.rebufferCount) + " 次"]
+    ];
+    var throughput = playbackThroughputLabel();
+    if (throughput) rows.push(["吞吐量", throughput]);
+    clear(infoBody);
+    rows.forEach(function (pair) {
+      var row = el("div", "info-row");
+      row.appendChild(el("div", "info-label", pair[0]));
+      row.appendChild(el("div", "info-value", pair[1]));
+      infoBody.appendChild(row);
+    });
+    infoBody.appendChild(el("p", "info-note", "仅显示当前播放会话的可得数据；不包含地址、本地路径或其它会话信息。"));
+  }
+  function fetchPlaybackInfo() {
+    if (!infoPanel || infoPanel.hidden) return Promise.resolve(null);
+    var file = playerState.lastFile;
+    if (!file || !file.id) return Promise.resolve(null);
+    var requestFileId = file.id;
+    var requestSession = diagnosticsState.sessionId;
+    var path = "/api/playback-info?fileId=" + encodeURIComponent(String(requestFileId));
+    if (requestSession) path += "&session=" + encodeURIComponent(requestSession);
+    playbackInfo.loading = true;
+    return fetch(authUrl(path), { headers: { Accept: "application/json" } }).then(function (res) {
+      if (!res || !res.ok) return null;
+      return res.json();
+    }).then(function (data) {
+      playbackInfo.loading = false;
+      if (!infoPanel.hidden && requestFileId === (playerState.lastFile && playerState.lastFile.id) &&
+        requestSession === diagnosticsState.sessionId) {
+        playbackInfo.server = data && typeof data === "object" ? data : null;
+        renderInfoPanel();
+      }
+      return data;
+    }).catch(function () {
+      playbackInfo.loading = false;
+      if (!infoPanel.hidden && requestSession === diagnosticsState.sessionId) {
+        playbackInfo.server = null;
+        renderInfoPanel();
+      }
+      return null;
+    });
+  }
+  function stopInfoPolling() {
+    if (playbackInfo.timer) { clearInterval(playbackInfo.timer); playbackInfo.timer = 0; }
+    if (playbackInfo.netTimer) { clearInterval(playbackInfo.netTimer); playbackInfo.netTimer = 0; }
+  }
+  function startInfoPolling() {
+    stopInfoPolling();
+    // 本地指标 500ms 刷新; 服务端会话诊断只在面板打开时每 2 秒低频拉一次。
+    playbackInfo.timer = setInterval(function () { if (infoOpen) renderInfoPanel(); }, 500);
+    playbackInfo.netTimer = setInterval(function () { if (infoOpen) fetchPlaybackInfo(); }, 2000);
+  }
+  function openPlaybackInfo() {
+    if (!infoPanel || !infoBtn) return;
+    if (!playerState.hasSrc && !playerState.lastFile) return;
+    infoOpen = true;
+    playbackInfo.open = true;
+    controlsHidden = false;
+    if (playerBox) playerBox.classList.remove("controls-hidden");
+    clearAutoHide();
+    infoPanel.hidden = false;
+    if (infoScrim) infoScrim.hidden = false;
+    infoBtn.setAttribute("aria-expanded", "true");
+    document.body.classList.add("modal-open");
+    playbackInfo.server = null;
+    clear(infoBody);
+    infoBody.appendChild(el("div", "info-note", "正在读取当前播放会话信息…"));
+    renderInfoPanel();
+    fetchPlaybackInfo();
+    startInfoPolling();
+  }
+  function closePlaybackInfo() {
+    infoOpen = false;
+    playbackInfo.open = false;
+    stopInfoPolling();
+    if (infoPanel) infoPanel.hidden = true;
+    if (infoScrim) infoScrim.hidden = true;
+    if (infoBtn) infoBtn.setAttribute("aria-expanded", "false");
+    if (infoBody) clear(infoBody);
+    playbackInfo.server = null;
+    if (typeof filterPanel !== "undefined" && filterPanel && filterPanel.hidden) {
+      document.body.classList.remove("modal-open");
+    }
+  }
+
+  /** 程序内部 pause (切源/重建/清理): 让紧随的 pause 事件不触发进度保存。 */
+  function pausePlayerForSwitch() {
+    if (player.paused) return;
+    programmaticPausePending += 1;
+    try { player.pause(); } catch (err) { programmaticPausePending = Math.max(0, programmaticPausePending - 1); }
+  }
   /**
    * 停掉当前转码会话: 中止 fetch、释放 MediaSource/objectURL、清定时器。
    * 先 bump generation, 旧会话的所有回调从此失效, 不会污染新状态。
    */
   function stopTranscode() {
     transcode.generation++;
+    cancelPendingSeek();
     var session = transcode.session;
     transcode.session = null;
     playerState.offset = 0;
@@ -4482,7 +5618,7 @@ svg { display: block; flex: none; }
   }
   /** 只有正在播放、无缓冲提示/错误、没在拖时间轴或画面横拖时才允许自动隐藏控件。 */
   function canHideControls() {
-    return isPlayingNow() && playerError.hidden && playerBuffer.hidden &&
+    return isPlayingNow() && playerError.hidden && playerBuffer.hidden && !infoOpen &&
       !playerState.dragging && !playerState.scrubbing;
   }
   function clearAutoHide() {
@@ -4574,12 +5710,14 @@ svg { display: block; flex: none; }
   }
   function syncTimeUi() {
     var duration = playerState.duration;
-    var current = absCurrentTime();
+    var current = uiCurrentTime();
     timeCurrent.textContent = formatTime(current);
     timeTotal.textContent = "/ " + (duration > 0 ? formatTime(duration) : "--:--");
     if (!playerState.dragging && !playerState.scrubbing) setTimeline(current, duration, computeBuffered());
   }
   function cleanupPlayer() {
+    closePlaybackInfo();
+    resetPlaybackDiagnostics("p");
     stopProgressTracking();
     stopTranscode();
     resetStageGestures();
@@ -4593,7 +5731,7 @@ svg { display: block; flex: none; }
     playerState.duration = 0;
     playerState.pendingStartSec = null;
     playerState.pendingAutoPlay = false;
-    try { player.pause(); } catch (err) {}
+    pausePlayerForSwitch();
     player.removeAttribute("src");
     try { player.load(); } catch (err) {}
     playerBox.classList.remove("has-src");
@@ -4609,6 +5747,18 @@ svg { display: block; flex: none; }
   /* ---------- MSE 按需转码播放 ---------- */
   function failSession(session, message) {
     if (!isCurrentSession(session)) return;
+    // 已收到部分转码数据后失败: 不用半截流继续播, 同一绝对位置重建一次新会话 (有界);
+    // 服务端已因硬编失败禁用硬编, 新请求自动走软件。第二次仍失败才展示错误。
+    if (session.mode === "transcode" && session.hasData && !transcodeRecovery.attempted) {
+      var recoveryFile = playerState.lastFile;
+      var recoveryPos = absCurrentTime();
+      var recoveryPlaying = session.autoPlay || !player.paused;
+      if (recoveryFile && isFinite(recoveryPos) && recoveryPos >= 0) {
+        transcodeRecovery.attempted = true;
+        startTranscode(recoveryFile, recoveryPos, recoveryPlaying);
+        return;
+      }
+    }
     stopProgressTracking();
     stopTranscode();
     resetStageGestures();
@@ -4621,7 +5771,7 @@ svg { display: block; flex: none; }
     playerState.scrubbing = false;
     playerState.lastSeekTarget = null;
     playerState.duration = 0;
-    try { player.pause(); } catch (err) {}
+    pausePlayerForSwitch();
     player.removeAttribute("src");
     try { player.load(); } catch (err) {}
     playerBox.classList.remove("has-src");
@@ -4815,8 +5965,13 @@ svg { display: block; flex: none; }
   /** 逐 chunk 读转码/重封装流并追加: 每块等 append 完成 + 预读够会话目标 (默认 120s) 才读下一块 (自然背压)。 */
   function pumpTranscode(session) {
     if (!isCurrentSession(session) || !session.reader) return Promise.resolve();
+    var readStartedAt = nowMs();
     return session.reader.read().then(function (result) {
       if (!isCurrentSession(session)) return;
+      if (result && result.value && result.value.byteLength) {
+        diagnosticsState.receiveBytes += result.value.byteLength;
+        diagnosticsState.receiveReadMs += Math.max(1, nowMs() - readStartedAt);
+      }
       if (result.done) {
         if (session.mode === "copy" && !session.hasData) {
           // 空响应对 copy 等于数据开始前失败: 静默退回原生直连
@@ -4915,7 +6070,11 @@ svg { display: block; flex: none; }
   function fallbackCopyToDirect(session) {
     if (!isCurrentSession(session)) return;
     var file = playerState.lastFile;
-    var target = isFinite(session.targetAbs) ? session.targetAbs : 0;
+    // 若用户刚按过 ±10 还有待提交目标, 回退原文件时从该目标继续, 不丢掉意图。
+    var pendingTarget = pendingSeek.target;
+    var target = pendingTarget !== null
+      ? pendingTarget
+      : (isFinite(session.targetAbs) ? session.targetAbs : 0);
     if (!file) return;
     stopTranscode();
     startDirectPlayback(file, target, Boolean(session.autoPlay));
@@ -4924,6 +6083,9 @@ svg { display: block; flex: none; }
     var path = "/transcode/" + encodeURIComponent(String(file.id)) +
       (session.mode === "copy" ? "?mode=copy&start=" : "?start=") +
       Math.max(0, startSec).toFixed(3);
+    if (diagnosticsState.sessionId) {
+      path += "&session=" + encodeURIComponent(diagnosticsState.sessionId);
+    }
     fetch(authUrl(path), { signal: session.controller.signal, cache: "no-store" }).then(function (res) {
       if (!isCurrentSession(session)) return;
       if (!res.ok) {
@@ -5001,6 +6163,7 @@ svg { display: block; flex: none; }
 
     stopTranscode();
     resetStageGestures();
+    resetPlaybackDiagnostics("m");
     var generation = ++transcode.generation;
     playerState.lastFile = file;
     playerState.mode = mode;
@@ -5014,7 +6177,7 @@ svg { display: block; flex: none; }
     playerState.pendingStartSec = null;
     playerState.pendingAutoPlay = false;
     setError("");
-    try { player.pause(); } catch (err) {}
+    pausePlayerForSwitch();
     player.removeAttribute("src");
     try { player.load(); } catch (err) {}
     playerBox.classList.add("has-src");
@@ -5108,6 +6271,7 @@ svg { display: block; flex: none; }
     var shouldPlay = autoPlay === undefined ? true : Boolean(autoPlay);
     stopTranscode();
     resetStageGestures();
+    resetPlaybackDiagnostics("d");
     playerState.lastFile = file;
     playerState.mode = "direct";
     playerState.offset = 0;
@@ -5120,7 +6284,7 @@ svg { display: block; flex: none; }
     playerState.pendingAutoPlay = start > 0 && shouldPlay;
     setQualityLabel();
     setError("");
-    try { player.pause(); } catch (err) {}
+    pausePlayerForSwitch();
     player.removeAttribute("src");
     try { player.load(); } catch (err) {}
     playerBox.classList.add("has-src");
@@ -5142,8 +6306,11 @@ svg { display: block; flex: none; }
 
   function playFile(file, startSec) {
     if (!file) return;
+    closePlaybackInfo();
+    transcodeRecovery.attempted = false;
     var start = isFinite(Number(startSec)) && Number(startSec) > 0 ? Number(startSec) : 0;
-    // 切换文件/重播前先把上一条进度落下去, 避免丢失最后一次位置。
+    // 切换文件/重播前先清掉旧的待提交 seek, 避免旧定时器影响新片; 再落下上一条真实进度。
+    cancelPendingSeek();
     flushProgress();
     stopProgressTracking();
     if (fileNeedsTranscode(file)) {
@@ -5216,8 +6383,80 @@ svg { display: block; flex: none; }
     }
     return null;
   }
+  /** 与 core 导出的 accumulateSeekTarget 同一规则: 预览目标优先, 每次钳到 [0, duration-0.1]。 */
+  function accumulateSeekTarget(pendingTarget, currentPosition, delta, duration) {
+    var base = pendingTarget !== null && pendingTarget !== undefined && isFinite(pendingTarget)
+      ? pendingTarget
+      : (isFinite(currentPosition) ? currentPosition : 0);
+    var step = isFinite(delta) ? delta : 0;
+    return clampSeekTarget(base + step);
+  }
+  /** 连续 ±10s: 取消待提交的合并目标与定时器 (不触发 seek)。 */
+  function cancelPendingSeek() {
+    if (pendingSeek.timer) {
+      clearTimeout(pendingSeek.timer);
+      pendingSeek.timer = 0;
+    }
+    pendingSeek.target = null;
+    pendingSeek.wasPlaying = false;
+  }
+  /** 当前目标是否真的在已知缓冲区间内 (MSE 相对 offset / 直连绝对时间轴; 不猜测未知缓冲)。 */
+  function isTargetBufferedNow(target) {
+    if (!player.buffered || !player.buffered.length) return false;
+    if (isMseMode()) {
+      return relativeSeekInBuffered(player.buffered, playerState.offset, target) !== null;
+    }
+    return relativeSeekInBuffered(player.buffered, 0, target) !== null;
+  }
   /**
-   * 统一跳转入口 (±10 秒按钮 / 时间轴松手 / 键盘左右)。
+   * 连续 ±10 秒按键/按钮: 缓冲内立即 seek; 缓冲外把连续意图累加到预览目标,
+   * 短暂合并窗口结束后只提交一次真实 seek/重建 (避免 MSE 连按反复重建)。
+   */
+  function requestSeekBy(delta) {
+    if (!playerState.hasSrc || playerState.scrubbing) return;
+    var duration = playerState.duration;
+    if (!duration || duration <= 0) return;
+    var base = pendingSeek.target !== null ? pendingSeek.target : absCurrentTime();
+    var target = accumulateSeekTarget(pendingSeek.target, base, delta, duration);
+    var resume = pendingSeek.target !== null
+      ? pendingSeek.wasPlaying
+      : (!player.paused || player.ended);
+    if (isTargetBufferedNow(target)) {
+      cancelPendingSeek();
+      seekTo(target, resume);
+      showControls();
+      return;
+    }
+    pendingSeek.target = target;
+    pendingSeek.wasPlaying = resume;
+    if (pendingSeek.timer) clearTimeout(pendingSeek.timer);
+    pendingSeek.timer = setTimeout(function () {
+      var next = pendingSeek.target;
+      var was = pendingSeek.wasPlaying;
+      cancelPendingSeek();
+      if (next !== null && playerState.hasSrc && playerState.duration > 0) {
+        seekTo(next, was);
+        showControls();
+      }
+    }, SEEK_COALESCE_MS);
+    timeCurrent.textContent = formatTime(target);
+    setTimeline(target, duration, computeBuffered());
+    showControls();
+  }
+  /** 暂停等需要立刻落定待提交目标时调用; 返回是否提交了目标。 */
+  function flushPendingSeek(wasPlayingOverride) {
+    var target = pendingSeek.target;
+    if (target === null) return false;
+    var was = wasPlayingOverride === undefined ? pendingSeek.wasPlaying : Boolean(wasPlayingOverride);
+    cancelPendingSeek();
+    if (playerState.duration > 0) {
+      seekTo(target, was);
+      return true;
+    }
+    return false;
+  }
+  /**
+   * 统一跳转入口 (±10 秒按钮 / 时间轴松手 / 键盘左右 / 画面横拖松手)。
    * 转码模式下目标落在已缓冲区间内就直接改 MSE 的相对 currentTime: 瞬时生效,
    * 不重建会话、不新起 ffmpeg 请求; 超出缓冲才回退到从目标秒重启转码。
    * 直连模式交给浏览器自己跳 (已缓冲区间浏览器也是瞬时的)。
@@ -5225,6 +6464,8 @@ svg { display: block; flex: none; }
   function seekTo(target, wasPlaying) {
     var duration = playerState.duration;
     if (!duration || duration <= 0) return;
+    // 任何显式 seek 都作废旧待提交目标, 避免旧定时器随后再跳一次。
+    cancelPendingSeek();
     // 画面横拖进行中不接受其它入口的 seek (键盘/控件), 避免并发跳转; 松手时 finishGestureScrub 已先清掉 scrubbing。
     if (playerState.scrubbing) return;
     var clamped = clampSeekTarget(target);
@@ -5287,7 +6528,7 @@ svg { display: block; flex: none; }
     timeCurrent.textContent = formatTime(target);
     setTimeline(target, duration, computeBuffered());
   }
-  function endTimelineDrag(event) {
+  function endTimelineDrag(event, commit) {
     if (!playerState.dragging) return;
     playerState.dragging = false;
     var target = playerState.lastSeekTarget;
@@ -5295,7 +6536,8 @@ svg { display: block; flex: none; }
     var wasPlaying = playerState.dragWasPlaying;
     playerState.dragWasPlaying = false;
     try { timeline.releasePointerCapture(event.pointerId); } catch (err) {}
-    if (target !== null && playerState.duration > 0) {
+    // 按下/移动只预览; 松手真实定位一次, 取消 (pointercancel) 零次定位。
+    if (commit && target !== null && playerState.duration > 0) {
       seekTo(target, wasPlaying);
       showControls();
       return;
@@ -5408,6 +6650,7 @@ svg { display: block; flex: none; }
     gestureState.mode = "scrub";
     gestureState.target = null;
     playerState.scrubbing = true;
+    cancelPendingSeek();
     clearTapPending();
     showControls();
     updateGestureScrub(event);
@@ -5527,11 +6770,11 @@ svg { display: block; flex: none; }
   playToggleBtn.addEventListener("click", togglePlay);
   back10Btn.addEventListener("click", function () {
     if (!playerState.hasSrc) return;
-    seekTo(absCurrentTime() - 10);
+    requestSeekBy(-SEEK_STEP_SEC);
   });
   forward10Btn.addEventListener("click", function () {
     if (!playerState.hasSrc) return;
-    seekTo(absCurrentTime() + 10);
+    requestSeekBy(SEEK_STEP_SEC);
   });
   speedBtn.addEventListener("click", function () {
     var idx = RATES.indexOf(playerState.rate);
@@ -5539,11 +6782,32 @@ svg { display: block; flex: none; }
     player.playbackRate = playerState.rate;
     speedBtn.textContent = formatRate(playerState.rate);
   });
+  if (infoBtn) {
+    infoBtn.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (infoOpen) {
+        closePlaybackInfo();
+        showControls();
+      } else {
+        openPlaybackInfo();
+      }
+    });
+  }
+  if (infoClose) infoClose.addEventListener("click", function () {
+    closePlaybackInfo();
+    showControls();
+  });
+  if (infoScrim) infoScrim.addEventListener("click", function () {
+    closePlaybackInfo();
+    showControls();
+  });
 
   timeline.addEventListener("pointerdown", function (event) {
     if (event.button !== undefined && event.button !== 0) return;
     if (!playerState.duration || playerState.duration <= 0) return;
     event.preventDefault();
+    cancelPendingSeek();
     playerState.dragging = true;
     playerState.dragWasPlaying = !player.paused && !player.ended;
     try { timeline.setPointerCapture(event.pointerId); } catch (err) {}
@@ -5553,16 +6817,10 @@ svg { display: block; flex: none; }
     if (!playerState.dragging) return;
     event.preventDefault();
     previewSeek(timelineRatio(event.clientX));
-    // MSE 模式 (转码/重封装) 不能在已下载的流里直接 currentTime 跳: 松手时才重建会话, 拖动中只预览
-    if (isMseMode()) return;
-    var now = Date.now();
-    if (now - playerState.lastSeekAt > 80 && playerState.lastSeekTarget !== null) {
-      playerState.lastSeekAt = now;
-      try { player.currentTime = playerState.lastSeekTarget; } catch (err) {}
-    }
+    // 拖动中只预览, 不改 currentTime / 不重建会话; 松手才真实定位一次。
   });
-  timeline.addEventListener("pointerup", endTimelineDrag);
-  timeline.addEventListener("pointercancel", endTimelineDrag);
+  timeline.addEventListener("pointerup", function (event) { endTimelineDrag(event, true); });
+  timeline.addEventListener("pointercancel", function (event) { endTimelineDrag(event, false); });
   timeline.addEventListener("keydown", function (event) {
     if (!playerState.duration || playerState.duration <= 0) return;
     // 左右方向键统一交给 document 上的全局处理, 避免焦点在时间轴上时一次按键跳两次
@@ -5579,7 +6837,7 @@ svg { display: block; flex: none; }
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (target && target.isContentEditable)) return;
     if (!playerState.hasSrc || !(playerState.duration > 0)) return;
     event.preventDefault();
-    seekTo(absCurrentTime() + (event.key === "ArrowRight" ? 10 : -10));
+    requestSeekBy(event.key === "ArrowRight" ? SEEK_STEP_SEC : -SEEK_STEP_SEC);
     showControls();
   });
 
@@ -5587,15 +6845,37 @@ svg { display: block; flex: none; }
     player.addEventListener(name, function () {
       if (name === "seeking" && playerState.dragging) return;
       if (name === "loadstart") setError("");
+      if (name === "waiting" && playerState.hasSrc && diagnosticsState.hasStarted && !diagnosticsState.stalled) {
+        diagnosticsState.stalled = true;
+        diagnosticsState.rebufferCount += 1;
+      }
       setBuffering(true);
     });
   });
   ["playing", "canplay", "seeked", "pause", "emptied"].forEach(function (name) {
     player.addEventListener(name, function () {
-      if (name === "playing") updatePlayUi();
+      if (name === "playing") {
+        diagnosticsState.hasStarted = true;
+        diagnosticsState.stalled = false;
+        updatePlayUi();
+      } else if (name === "canplay" || name === "seeked") {
+        diagnosticsState.stalled = false;
+      }
       setBuffering(false);
       if (name === "pause") {
-        flushProgress();
+        if (programmaticPausePending > 0) {
+          programmaticPausePending -= 1;
+          showControls();
+          return;
+        }
+        if (pendingSeek.target !== null) {
+          // 暂停前若有待提交的 ±10 目标: 立即落定到最终位置 (保持暂停), 再把新位置写入进度;
+          // 不把旧位置/预览位置当成最终进度写库。
+          flushPendingSeek(false);
+          scheduleSeekSave();
+        } else {
+          flushProgress();
+        }
         // 暂停时保持控制层可见 (即使之前处于自动隐藏)
         showControls();
       }
@@ -5605,9 +6885,12 @@ svg { display: block; flex: none; }
   player.addEventListener("error", function () {
     setBuffering(false);
     if (!playerState.hasSrc) return;
+    var errorPendingTarget = pendingSeek.target;
+    cancelPendingSeek();
     if (isMseMode()) {
       var errorSession = transcode.session;
       if (errorSession && playerState.mode === "copy" && !errorSession.hasData) {
+        if (errorPendingTarget !== null) errorSession.targetAbs = errorPendingTarget;
         fallbackCopyToDirect(errorSession);
         return;
       }
@@ -5656,13 +6939,14 @@ svg { display: block; flex: none; }
     syncTimeUi();
     if (!playbackState.active || !playbackState.ready) return;
     if (player.paused || player.ended) return;
+    if (pendingSeek.target !== null) return;
     if (Date.now() - playbackState.lastSaveAt < PLAYBACK_SAVE_INTERVAL_MS) return;
     saveCurrentProgress();
   });
   player.addEventListener("progress", function () {
     if (playerState.dragging || playerState.scrubbing) return;
     if (!playerState.duration) return;
-    setTimeline(absCurrentTime(), playerState.duration, computeBuffered());
+    setTimeline(uiCurrentTime(), playerState.duration, computeBuffered());
   });
   player.addEventListener("play", updatePlayUi);
   player.addEventListener("pause", updatePlayUi);
@@ -5700,11 +6984,16 @@ svg { display: block; flex: none; }
   }
   // 关页/退后台时主动断掉转码会话, 服务端随之杀掉 ffmpeg; 顺便用 beacon 落下最后进度。
   window.addEventListener("pagehide", function () {
+    // 退出/生命周期: 取消未提交的预览目标, 只保存真实播放位置 (避免旧定时器/预览写进进度)。
+    cancelPendingSeek();
     flushProgress({ beacon: true });
     stopTranscode();
   });
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "hidden") flushProgress({ beacon: true });
+    if (document.visibilityState === "hidden") {
+      cancelPendingSeek();
+      flushProgress({ beacon: true });
+    }
   });
 
   if (!document.pictureInPictureEnabled || typeof player.requestPictureInPicture !== "function") {
@@ -6179,6 +7468,7 @@ svg { display: block; flex: none; }
 
   function openDetail(key) {
     var seq = ++detailSeq;
+    cancelPendingSeek();
     flushProgress();
     detailInfo = { key: key, item: null, files: [], actionSig: "" };
     cleanupPlayer();
@@ -6236,6 +7526,7 @@ svg { display: block; flex: none; }
       window.scrollTo(0, 0);
     } else {
       if (!detailView.hidden) {
+        cancelPendingSeek();
         flushProgress();
         detailSeq++;
         cleanupPlayer();
@@ -6294,6 +7585,11 @@ svg { display: block; flex: none; }
   });
 
   document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && infoOpen) {
+      closePlaybackInfo();
+      showControls();
+      return;
+    }
     if (event.key === "Escape" && !filterPanel.hidden) {
       closeFilterPanel();
       return;

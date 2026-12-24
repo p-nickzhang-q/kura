@@ -145,6 +145,62 @@ export async function resolveItemImagePath(rt: Runtime, key: string, kind: LanIm
 }
 
 
+/** 安卓选源需要的单文件媒体信息 (字段与 MediaProbeInfo 对齐, 缺探测时为 null)。 */
+export interface LanFileMediaInfo {
+  videoCodec: string | null;
+  pixFmt: string | null;
+  width: number | null;
+  height: number | null;
+  audioCodec: string | null;
+  profile: string | null;
+  level: number | null;
+  audioProfile: string | null;
+}
+
+export type LanHlsUnavailableReason =
+  | "ffmpeg-missing"
+  | "ffprobe-missing"
+  | "file-missing"
+  | "duration-unknown";
+
+export interface LanFilePlaybackMeta {
+  media: LanFileMediaInfo | null;
+  hls: boolean;
+  hlsReason: LanHlsUnavailableReason | null;
+}
+
+/**
+ * 由已有 probe 结果派生安卓选源字段 (纯函数, 不新增探测/扫盘):
+ * - media 只要有探测就给 (即使文件是直连也告诉客户端真实编码, 客户端按设备能力选源);
+ * - hls 表示 `/hls/:fileId/...` 此刻确实可用 (ffmpeg + ffprobe + 文件在库 + 有正时长)。
+ */
+export function buildFilePlaybackMeta(
+  probe: MediaProbeInfo | null,
+  filePresent: boolean,
+  caps: LanTranscodeCapabilities,
+): LanFilePlaybackMeta {
+  const media: LanFileMediaInfo | null = probe
+    ? {
+        videoCodec: probe.videoCodec,
+        pixFmt: probe.pixFmt,
+        width: probe.width,
+        height: probe.height,
+        audioCodec: probe.audioCodec,
+        profile: probe.profile,
+        level: probe.level,
+        audioProfile: probe.audioProfile,
+      }
+    : null;
+  let reason: LanHlsUnavailableReason | null = null;
+  if (!caps.ffmpeg) reason = "ffmpeg-missing";
+  else if (!caps.ffprobe) reason = "ffprobe-missing";
+  else if (!filePresent) reason = "file-missing";
+  else if (typeof probe?.durationSec !== "number" || !Number.isFinite(probe.durationSec) || probe.durationSec <= 0) {
+    reason = "duration-unknown";
+  }
+  return { media, hls: reason === null, hlsReason: reason };
+}
+
 /** 探测 ffmpeg/ffprobe 是否存在的超时; 正常机器上 `-version` 几十毫秒就返回。 */
 const BINARY_PROBE_TIMEOUT_MS = 4000;
 const FFPROBE_TIMEOUT_MS = 8000;
@@ -160,8 +216,14 @@ const KEYFRAME_OUTPUT_MAX_BYTES = 8 * 1024 * 1024;
 
 export interface LanTranscodeCapabilities {
   ffmpeg: boolean;
+  /** ffprobe 可用 (可读取时长/编码信息); 与 ffmpeg 不能互相代替。 */
   ffprobe: boolean;
+  /** `/transcode` 是否可用 (只依赖 ffmpeg)。 */
   transcode: boolean;
+  /** 是否能读取媒体时长 (依赖 ffprobe)。 */
+  duration: boolean;
+  /** HLS 按需转码是否可用 (playlist 与分片都要 ffmpeg + ffprobe)。 */
+  hls: boolean;
 }
 
 export interface MediaProbeInfo {
@@ -177,6 +239,14 @@ export interface MediaProbeInfo {
   level: number | null;
   /** 音频流 `profile` (如 AAC 的 LC)。 */
   audioProfile: string | null;
+  /** 以下为连续分段/重封装用的可选探测字段; 旧 JSON 缺失时不写入, 保持旧行为兼容。 */
+  audioChannels?: number | null;
+  frameRate?: number | null;
+  videoDurationSec?: number | null;
+  videoStartTime?: number | null;
+  audioStartTime?: number | null;
+  /** 容器格式起点 (ffprobe format.start_time); 非零原始 PTS 时用于把关键帧归一化成相对时间轴。 */
+  formatStartTime?: number | null;
 }
 
 interface TranscodeTools {
@@ -253,10 +323,14 @@ export function resetMediaTranscodeCache(): void {
 /** 只告诉调用方 ffmpeg/ffprobe 在不在, 不泄露具体路径。 */
 export function transcodeCapabilities(): LanTranscodeCapabilities {
   const tools = detectTranscodeTools();
+  const ffmpeg = tools.ffmpeg !== null;
+  const ffprobe = tools.ffprobe !== null;
   return {
-    ffmpeg: tools.ffmpeg !== null,
-    ffprobe: tools.ffprobe !== null,
-    transcode: tools.ffmpeg !== null,
+    ffmpeg,
+    ffprobe,
+    transcode: ffmpeg,
+    duration: ffprobe,
+    hls: ffmpeg && ffprobe,
   };
 }
 
@@ -293,7 +367,7 @@ export function parseFfprobeJson(text: string): MediaProbeInfo | null {
   const durationRaw = Number(root.format?.duration ?? video?.duration);
   const durationSec = Number.isFinite(durationRaw) && durationRaw > 0 ? Number(durationRaw.toFixed(3)) : null;
   if (!video && !audio && durationSec === null) return null;
-  return {
+  const info: MediaProbeInfo = {
     durationSec,
     videoCodec: typeof video?.codec_name === "string" ? video.codec_name.toLowerCase() : null,
     pixFmt: typeof video?.pix_fmt === "string" ? video.pix_fmt.toLowerCase() : null,
@@ -304,6 +378,37 @@ export function parseFfprobeJson(text: string): MediaProbeInfo | null {
     level: toPositiveInt(video?.level),
     audioProfile: typeof audio?.profile === "string" ? audio.profile : null,
   };
+  const channels = toPositiveInt(audio?.channels);
+  if (channels !== null && channels > 2) info.audioChannels = channels;
+  const fps = parseFrameRateField(video?.avg_frame_rate) ?? parseFrameRateField(video?.r_frame_rate);
+  if (fps !== null) info.frameRate = fps;
+  const videoDurRaw = Number(video?.duration);
+  if (Number.isFinite(videoDurRaw) && videoDurRaw > 0) info.videoDurationSec = Number(videoDurRaw.toFixed(6));
+  const videoStartRaw = Number(video?.start_time);
+  if (Number.isFinite(videoStartRaw)) info.videoStartTime = Number(videoStartRaw.toFixed(6));
+  const audioStartRaw = Number(audio?.start_time);
+  if (Number.isFinite(audioStartRaw)) info.audioStartTime = Number(audioStartRaw.toFixed(6));
+  const formatStartRaw = Number((root.format as { start_time?: unknown } | undefined)?.start_time);
+  if (Number.isFinite(formatStartRaw)) info.formatStartTime = Number(formatStartRaw.toFixed(6));
+  return info;
+}
+
+function parseFrameRateField(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value > 0 ? value : null;
+  }
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  if (!text) return null;
+  const slash = text.indexOf("/");
+  if (slash > 0) {
+    const num = Number(text.slice(0, slash));
+    const den = Number(text.slice(slash + 1));
+    if (Number.isFinite(num) && Number.isFinite(den) && num > 0 && den > 0) return num / den;
+    return null;
+  }
+  const n = Number(text);
+  return Number.isFinite(n) && n > 0 ? n : null;
 }
 
 /**
@@ -388,6 +493,34 @@ export function pickKeyframe(keyframes: readonly number[] | null | undefined, st
   }
   if (best > startSec) return 0;
   return best;
+}
+
+/**
+ * 把 ffprobe 给出的绝对 PTS 关键帧时间归一化成从文件开头 0 起的相对时间轴:
+ * 非零原始 PTS 的源 (如 MP4 start_time=10s) 若直接拿来和 startSec 比, 会误判成
+ * 「所有关键帧都在目标之后」而回退到 0; 减去容器格式起点 (ffmpeg -ss 的参考零点) 后 seek 偏移才准确。
+ * 只用于网页 copy MSE 的定位; 阶段 2 HLS 的真实分段索引仍用原始关键帧列表。
+ */
+export function normalizeKeyframePts(
+  keyframes: readonly number[] | null | undefined,
+  startTimeSec: number | null | undefined,
+): number[] {
+  if (!keyframes || keyframes.length === 0) return [];
+  const offset =
+    typeof startTimeSec === "number" && Number.isFinite(startTimeSec) ? startTimeSec : 0;
+  const out: number[] = [];
+  for (const value of keyframes) {
+    if (!Number.isFinite(value)) continue;
+    const relative = Number((value - offset).toFixed(3));
+    if (relative < -0.05) continue;
+    out.push(Math.max(0, relative));
+  }
+  out.sort((a, b) => a - b);
+  const unique: number[] = [];
+  for (const value of out) {
+    if (unique.length === 0 || value - unique[unique.length - 1]! > 0.0005) unique.push(value);
+  }
+  return unique;
 }
 
 /** 服务端响应头 `X-Kura-Stream-Offset` 的十进制秒格式 (最多 3 位小数, 0 输出 "0")。 */

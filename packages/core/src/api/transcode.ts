@@ -2,6 +2,8 @@
  * 按需转码 / 原文件重封装的参数规划 (纯函数, ADR 0013 / 0015)。
  * ffmpeg 进程生命周期与并发名额在 HTTP 适配层, 这里只回答"用什么参数"。
  */
+import { hardwareVideoEncodeArgs, type HardwareEncoder } from "../hardware-encode";
+
 export const MAX_CONCURRENT_TRANSCODES = 3;
 /** 客户端侧建议的预读上限 (秒), 也用于服务端参数之外的可读文档。 */
 export const TRANSCODE_MAX_BUFFER_SEC = 30;
@@ -30,6 +32,8 @@ export interface TranscodeArgsInput {
   startSec: number;
   width?: number | null;
   maxWidth?: number;
+  /** 可选硬件编码器; 仅全转码 fMP4 使用, 不支持时传 null/省略即 libx264。 */
+  hardware?: HardwareEncoder | null;
 }
 
 /**
@@ -44,12 +48,13 @@ export function buildTranscodeArgs(input: TranscodeArgsInput): string[] {
   const maxWidth = input.maxWidth ?? 1920;
   // 4K 源降到 1080p 能明显减负; 用探测到的宽度, 没探测结果就不加滤镜
   if (typeof input.width === "number" && input.width > maxWidth) args.push("-vf", `scale=${maxWidth}:-2`);
+  args.push("-map", "0:v:0?", "-map", "0:a:0?");
+  if (input.hardware) {
+    args.push(...hardwareVideoEncodeArgs(input.hardware));
+  } else {
+    args.push("-c:v", "libx264", "-preset", "veryfast", "-crf", "23");
+  }
   args.push(
-    "-map", "0:v:0?",
-    "-map", "0:a:0?",
-    "-c:v", "libx264",
-    "-preset", "veryfast",
-    "-crf", "23",
     "-pix_fmt", "yuv420p",
     "-profile:v", "high",
     "-level:v", "4.2",

@@ -108,6 +108,7 @@ export function createIpcApi(bridge: KuraBridge): KuraApi {
     lanPlayStatus: () => bridge.lanPlayStatus(),
     lanPlayStart: () => bridge.lanPlayStart(),
     lanPlayStop: () => bridge.lanPlayStop(),
+    lanPlaySetHardware: (enabled) => bridge.lanPlaySetHardware(enabled),
     configSet: (patch) => bridge.configSet(patch),
     testDmm: (probe) => bridge.testDmm(probe),
     testLlm: () => bridge.testLlm(),

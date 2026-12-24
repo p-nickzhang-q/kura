@@ -53,7 +53,12 @@ import com.kura.remote.AppState
 import com.kura.remote.data.ItemDetail
 import com.kura.remote.data.MediaFile
 import com.kura.remote.logic.Format
+import com.kura.remote.logic.HlsAvailability
 import com.kura.remote.logic.PlaybackLogic
+import com.kura.remote.logic.PlaybackPreference
+import com.kura.remote.logic.PlaybackSourceLogic
+import com.kura.remote.logic.SourceDecision
+import com.kura.remote.logic.SourcePath
 import com.kura.remote.logic.authUrl
 import com.kura.remote.player.PlayerController
 import com.kura.remote.state.DetailState
@@ -443,6 +448,7 @@ private fun DetailBody(
                     key(file.id) {
                         FileRow(
                             file = file,
+                            controller = controller,
                             onPlay = {
                                 controller.playFile(file, PlaybackLogic.fileStartSec(file.progress))
                             },
@@ -463,23 +469,53 @@ private fun DetailBody(
 @Composable
 private fun FileRow(
     file: MediaFile,
+    controller: PlayerController,
     onPlay: () -> Unit,
     onCopy: () -> Unit,
 ) {
     val shape = RoundedCornerShape(16.dp)
     val progress = file.progress
     val progressText = Format.progressSummaryText(progress)
+    val preference = controller.preference
+    val decision = controller.previewDecision(file)
+    val hls = controller.previewHlsAvailability(file)
+    val capabilities = controller.detailCapabilities()
+    val selectedLabel = when (decision) {
+        is SourceDecision.Play -> when (preference) {
+            PlaybackPreference.AUTO -> "自动 · ${PlaybackSourceLogic.sourceLabel(decision.path)}"
+            PlaybackPreference.DIRECT -> "原画直连（强制）"
+            PlaybackPreference.TRANSCODE -> "兼容转码（强制）"
+        }
+        is SourceDecision.Unavailable -> "所选模式不可用"
+    }
+    val hlsUnavailableText = (hls as? HlsAvailability.Unavailable)?.let {
+        PlaybackSourceLogic.hlsUnavailableMessage(it.reasonCode, capabilities)
+    }
+    val sourceDetail = when (decision) {
+        is SourceDecision.Unavailable -> "兼容转码不可用：${hlsUnavailableText ?: "电脑端未启用 HLS 分段转码"}"
+        is SourceDecision.Play -> when (decision.path) {
+            SourcePath.DIRECT -> when (preference) {
+                PlaybackPreference.DIRECT ->
+                    "强制用 libVLC 播放 /video 原文件，不自动切换；解码/解析失败时直接报错。"
+                else -> buildString {
+                    append("自动模式原画直连优先（libVLC 解码 HEVC/MKV 等，硬件优先、失败自动回退软件）；解码/解析失败时自动回退兼容转码（HLS 2 秒分段）。")
+                    if (hlsUnavailableText != null) append("兼容转码当前不可用：").append(hlsUnavailableText).append("。")
+                }
+            }
+            SourcePath.HLS -> if (hls is HlsAvailability.LegacyUnknown) {
+                "强制兼容转码（HLS 分段，2 秒分段 H.264/AAC，libVLC 播放），不自动切换；旧版电脑端未声明 HLS 能力，将尝试并在失败时显示原因。"
+            } else {
+                "强制兼容转码（HLS 分段，2 秒分段 H.264/AAC，libVLC 播放），不自动切换；失败时直接报错。"
+            }
+        }
+    }
     val metaBits = mutableListOf<String>()
     val ext = Format.fileExtension(file.name)
     if (ext.isNotEmpty()) metaBits += ext.uppercase()
     metaBits += Format.formatSize(file.size)
     file.season?.let { metaBits += "S${Format.pad2(it)}" }
     file.episode?.let { metaBits += "E${Format.pad2(it)}" }
-    metaBits += when {
-        file.directPlay -> "直连播放"
-        PlaybackLogic.preferHls(file) -> "自动转码 · HLS"
-        else -> "非直连编码 · 设备解码"
-    }
+    metaBits += selectedLabel
 
     Column(
         modifier = Modifier
@@ -528,20 +564,14 @@ private fun FileRow(
                         fontFamily = KuraColors.Sans,
                     )
                 }
-                if (!file.directPlay) {
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = if (PlaybackLogic.preferHls(file)) {
-                            "由电脑端自动转码为 H.264/AAC 分段播放（HLS）；电脑端缺少 ffmpeg 时可复制直链用 VLC / MX。"
-                        } else {
-                            "电脑端未启用转码，App 仍尝试直接播放原文件；设备不支持该编码时请复制直链用 VLC / MX。"
-                        },
-                        color = KuraColors.Warm,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                        fontFamily = KuraColors.Sans,
-                    )
-                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = sourceDetail,
+                    color = if (decision is SourceDecision.Unavailable) KuraColors.Warm else KuraColors.Faint,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    fontFamily = KuraColors.Sans,
+                )
             }
         }
         Spacer(Modifier.height(12.dp))

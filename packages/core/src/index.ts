@@ -25,9 +25,60 @@ export {
   parseRangeHeader,
   resolveItemImagePath,
   resolveRegisteredVideoPath,
+  resetLanHardwareEncoderCache,
   startLanServer,
+  warmLanHardwareTranscode,
 } from "./lan";
-export type { LanRoute, LanServerInfo, RangeParseResult } from "./lan";
+export type {
+  LanRoute,
+  LanServerInfo,
+  RangeParseResult,
+  StartLanServerOptions,
+} from "./lan";
+export { LanServiceController, createLanServiceController } from "./lan-service";
+export type {
+  LanServerOverrides,
+  LanServiceOptions,
+  LanServiceSnapshot,
+  LanSettingsPatch,
+} from "./lan-service";
+export {
+  buildLanPortOccupants,
+  buildLanStartFailureMessage,
+  buildOldKuraCleanupFailureMessage,
+  classifyLanPortProcessName,
+  collectProtectedPids,
+  decideOldKuraCleanup,
+  diagnoseWindowsLanPortOccupancy,
+  parseLinuxProcStatParentPid,
+  parseWindowsNetstatListeners,
+  parseWindowsTasklistProcesses,
+  resolveLanCleanupTimeouts,
+  sanitizeProcessName,
+  SYSTEM_PIDS,
+  terminateLanProcess,
+} from "./lan-port-diagnostic";
+export type {
+  CollectProtectedPidsOptions,
+  ExecFileText,
+  LanCleanupTimeouts,
+  LanPortDiagnosticOptions,
+  LanPortOccupant,
+  LanPortProcessKind,
+  LanStartFailureInput,
+  OldKuraCleanupDecision,
+  OldKuraCleanupFailureReason,
+  OldKuraCleanupRefusalReason,
+  OldKuraCleanupRefused,
+  OldKuraCleanupTarget,
+  TerminateFailureDetail,
+  TerminateFailureReason,
+  TerminateLanProcessContext,
+  TerminateLanProcessOptions,
+  TerminateLanProcessResult,
+  TerminateMethod,
+  WindowsPortListener,
+} from "./lan-port-diagnostic";
 export {
   MAX_PLAYBACK_BODY_BYTES,
   PLAYBACK_FINISHED_RATIO,
