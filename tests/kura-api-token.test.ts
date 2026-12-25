@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   TOKEN_STORAGE_KEY,
   bootstrapTokenFromLocation,
+  lanPlayerHref,
   normalizeToken,
   readStoredToken,
   setStoredToken,
@@ -78,6 +79,17 @@ describe("浏览器访问 token 解析", () => {
     expect(tokenFromSearch("?token=")).toBeNull();
     expect(tokenFromSearch("")).toBeNull();
     expect(normalizeToken("   ")).toBeNull();
+  });
+});
+
+describe("远程播放入口地址 (/lan)", () => {
+  test("带当前 token 返回 /lan?token=..., 没有 token 时返回 null, 特殊字符会编码", () => {
+    expect(lanPlayerHref("abc123")).toBe("/lan?token=abc123");
+    expect(lanPlayerHref("  a+b&c=d  ")).toBe("/lan?token=a%2Bb%26c%3Dd");
+    expect(lanPlayerHref("")).toBeNull();
+    expect(lanPlayerHref("   ")).toBeNull();
+    expect(lanPlayerHref(null)).toBeNull();
+    expect(lanPlayerHref(undefined)).toBeNull();
   });
 });
 

@@ -69,6 +69,16 @@ export function tokenFromSearch(search: string): string | null {
   }
 }
 
+/**
+ * 网页版「远程播放」入口地址: 指向流媒体播放页 `/lan` 并带上当前访问 token。
+ * 没有 token 时返回 null (入口不显示); 返回的只是相对路径, 调用方不得把它打进日志。
+ */
+export function lanPlayerHref(token: string | null | undefined): string | null {
+  const normalized = normalizeToken(token);
+  if (!normalized) return null;
+  return `/lan?token=${encodeURIComponent(normalized)}`;
+}
+
 export function readStoredToken(
   storage: Storage | null = localOrNull(),
   legacy: Storage | null = sessionOrNull(),

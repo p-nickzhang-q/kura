@@ -3,7 +3,7 @@ import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from "
 import { refreshCapabilities } from "./api/capabilities";
 import { KURA_API_KEY } from "./api/context";
 import type { KuraCapabilities } from "./api/types";
-import { setStoredToken } from "./api/token";
+import { lanPlayerHref, readStoredToken, setStoredToken } from "./api/token";
 import { subscribeKuraEvents } from "./composables/useKuraEvents";
 import AppTitleBar from "./components/AppTitleBar.vue";
 import TokenGate from "./components/TokenGate.vue";
@@ -603,6 +603,8 @@ const windowMaximized = ref(false);
 /** 浏览器传输时隐藏桌面专属交互 (能力位 / 传输) 与 token 门禁状态。 */
 const caps = ref<KuraCapabilities | null>(null);
 const isWeb = computed(() => api.transport === "http");
+/** 网页版专属: 用当前访问 token 拼出 `/lan` 远程播放页地址; 桌面端不显示这个入口。 */
+const remotePlayUrl = computed(() => (isWeb.value ? lanPlayerHref(readStoredToken()) : null));
 const canReveal = computed(() => api.transport === "ipc" && caps.value?.revealInFolder !== false);
 const organizeBlockedReason = computed(() =>
   isWeb.value && caps.value?.organizeAvailable === false
@@ -3843,6 +3845,17 @@ async function testDmm(): Promise<void> {
               </button>
             </div>
           </div>
+          <!-- 网页版 (Docker / HTTP) 专属入口: 新标签页打开手机远程播放页 /lan (带当前 token) -->
+          <a
+            v-if="remotePlayUrl"
+            class="remote-play"
+            :href="remotePlayUrl"
+            target="_blank"
+            rel="noopener"
+            title="打开远程播放页（/lan）"
+          >
+            远程播放 ↗
+          </a>
         </div>
 
         <p v-if="info" class="sources">
@@ -9234,6 +9247,28 @@ td.pick {
 
 .more-menu button:hover {
   background: var(--panel-3);
+}
+
+/* 网页版「远程播放」入口: 和侧栏主按钮同宽, 在新标签页打开 /lan */
+.remote-play {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--text);
+  font-size: var(--fs-body);
+  text-decoration: none;
+}
+
+.remote-play:hover,
+.remote-play:focus-visible {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 /* ---------------------------------------------------------------- 命令面板 */
