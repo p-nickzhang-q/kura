@@ -2,6 +2,7 @@ package com.kura.remote.logic
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -52,6 +53,25 @@ class UpdateLogicTest {
         assertNull(parseOfficialTag("v0.6.77+677+1"))
         assertNull(parseOfficialTag("v0.6.77+"))
         assertNull(parseOfficialTag("release-0.6.77"))
+    }
+
+    @Test
+    fun androidOnlyPatchTagParsesAndTieBreaksSameVersionName() {
+        val tag = parseOfficialTag("v0.6.84+685")
+        assertEquals(OfficialTag(SemVer(0, 6, 84), 685), tag)
+        assertNotNull(tag)
+        assertTrue(isUpdateAvailable(tag!!.version, tag.versionCode, SemVer(0, 6, 84), 684))
+        assertFalse(isUpdateAvailable(tag.version, tag.versionCode, SemVer(0, 6, 84), 685))
+        val asset = "https://github.com/p-nickzhang-q/kura/releases/download/v0.6.84+685/Kura-0.6.84-android.apk"
+        assertTrue(UpdateUrls.isValidReleaseAssetUrl(asset, "Kura-0.6.84-android.apk"))
+        assertTrue(UpdateUrls.isAllowedExternalUrl(asset))
+        assertEquals(
+            asset,
+            pickApkAsset(
+                listOf(UpdateAsset("Kura-0.6.84-android.apk", asset, 51_000_000)),
+                listOf("arm64-v8a"),
+            )?.downloadUrl,
+        )
     }
 
     @Test

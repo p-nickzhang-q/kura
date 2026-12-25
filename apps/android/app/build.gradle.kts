@@ -53,7 +53,7 @@ android {
         applicationId = "com.kura.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 684
+        versionCode = 685
         versionName = "0.6.84"
 
         // libVLC 只带手机常见 ARM ABI (排除 x86/x86_64, 避免 APK 无谓膨胀)。
