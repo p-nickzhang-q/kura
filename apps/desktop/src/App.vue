@@ -9,7 +9,14 @@ import AppTitleBar from "./components/AppTitleBar.vue";
 import TokenGate from "./components/TokenGate.vue";
 import PathPickerModal from "./components/PathPickerModal.vue";
 import CoverThumb from "./components/CoverThumb.vue";
-import { displayTitle, itemMetaLine, posterInitial } from "./components/itemPresentation";
+import { displayTitle, itemMetaLine, paletteItemSub, posterInitial } from "./components/itemPresentation";
+import {
+  PALETTE_SEARCH_DEBOUNCE_MS,
+  PALETTE_SEARCH_LIMIT,
+  filterPaletteActions,
+  paletteEmptyText,
+  stepPaletteIndex,
+} from "./components/paletteSearch";
 
 const api = inject(KURA_API_KEY)!;
 
@@ -678,6 +685,12 @@ const paletteOpen = ref(false);
 const paletteQuery = ref("");
 const paletteIndex = ref(0);
 const paletteInput = ref<HTMLInputElement | null>(null);
+/** 面板里「条目」命中的结果 (异步搜库, 防抖 180ms)。 */
+const paletteItemHits = ref<KuraItem[]>([]);
+const paletteItemLoading = ref(false);
+let paletteSearchTimer: number | null = null;
+/** 每发一次搜索/关面板就 +1: 晚回来的旧响应认得出自己过期了。 */
+let paletteSearchSeq = 0;
 
 const config = ref<KuraConfig | null>(null);
 /** 手机局域网播放的状态 (ADR 0012): null = 还没查到。 */
@@ -1166,25 +1179,112 @@ const paletteActions = computed<PaletteAction[]>(() => {
   ];
 });
 
-const paletteHits = computed<PaletteAction[]>(() => {
-  const query = paletteQuery.value.trim().toLowerCase();
-  if (!query) return paletteActions.value;
-  return paletteActions.value.filter(
-    (action) => action.title.toLowerCase().includes(query) || action.hint.toLowerCase().includes(query),
-  );
-});
+const paletteHits = computed<PaletteAction[]>(() => filterPaletteActions(paletteActions.value, paletteQuery.value));
+
+/**
+ * 面板里的结果行: 条目命中排在动作前面, 两者合成一份可选列表, 上下键 / Enter 走同一套索引。
+ * 分两个数组是为了模板里能分区渲染 (带「条目」/「动作」小标题) 又不丢统一索引。
+ */
+interface PaletteItemRow {
+  kind: "item";
+  id: string;
+  item: KuraItem;
+  disabled: false;
+}
+interface PaletteActionRow {
+  kind: "action";
+  id: string;
+  action: PaletteAction;
+  disabled: boolean;
+}
+type PaletteRow = PaletteItemRow | PaletteActionRow;
+
+const paletteItemRows = computed<PaletteItemRow[]>(() =>
+  paletteItemHits.value.map(
+    (item): PaletteItemRow => ({ kind: "item", id: `item:${item.key}`, item, disabled: false }),
+  ),
+);
+const paletteActionRows = computed<PaletteActionRow[]>(() =>
+  paletteHits.value.map(
+    (action): PaletteActionRow => ({ kind: "action", id: `action:${action.id}`, action, disabled: action.disabled }),
+  ),
+);
+const paletteRows = computed<PaletteRow[]>(() => [...paletteItemRows.value, ...paletteActionRows.value]);
+/** 禁用动作不进索引: 上下键跳过它们, Enter 也不会选中它们。 */
+const paletteSelectable = computed<PaletteRow[]>(() => paletteRows.value.filter((row) => !row.disabled));
+const paletteActiveId = computed<string | null>(() => paletteSelectable.value[paletteIndex.value]?.id ?? null);
+const paletteEmptyMessage = computed<string | null>(() =>
+  paletteEmptyText(paletteQuery.value, paletteRows.value.length, paletteItemLoading.value),
+);
+
+/** 关面板 / 重新打开 / 改词都要把在途搜索作废, 免得旧结果写到新状态里。 */
+function cancelPaletteSearch(): void {
+  if (paletteSearchTimer !== null) {
+    window.clearTimeout(paletteSearchTimer);
+    paletteSearchTimer = null;
+  }
+  paletteSearchSeq++;
+  paletteItemHits.value = [];
+  paletteItemLoading.value = false;
+}
 
 function openPalette(): void {
+  cancelPaletteSearch();
   paletteOpen.value = true;
   paletteQuery.value = "";
   paletteIndex.value = 0;
   void nextTick(() => paletteInput.value?.focus());
 }
 
-async function runPalette(action: PaletteAction | undefined): Promise<void> {
-  if (!action || action.disabled) return;
+function closePalette(): void {
   paletteOpen.value = false;
-  await action.run();
+  cancelPaletteSearch();
+}
+
+/** 搜条目: 走 KuraApi 的条目列表接口 (桌面 ipc / 网页 http 同一份)。 */
+async function searchPaletteItems(query: string, seq: number): Promise<void> {
+  try {
+    // 跟条目页同一口径: 只看当前选中的库; 没选库时搜全库
+    const result = await api.items({ q: query, limit: PALETTE_SEARCH_LIMIT, libraryId: selectedId.value ?? undefined });
+    if (seq !== paletteSearchSeq || !paletteOpen.value) return;
+    paletteItemHits.value = result.items;
+  } catch {
+    // 搜库失败只当没命中: 动作列表照常可用, 不弹错打断输入
+    if (seq !== paletteSearchSeq) return;
+    paletteItemHits.value = [];
+  } finally {
+    if (seq === paletteSearchSeq) paletteItemLoading.value = false;
+  }
+}
+
+watch(paletteQuery, (value) => {
+  paletteIndex.value = 0;
+  if (paletteSearchTimer !== null) {
+    window.clearTimeout(paletteSearchTimer);
+    paletteSearchTimer = null;
+  }
+  const query = value.trim();
+  const seq = ++paletteSearchSeq;
+  paletteItemHits.value = [];
+  if (!paletteOpen.value || !query) {
+    paletteItemLoading.value = false;
+    return;
+  }
+  paletteItemLoading.value = true;
+  paletteSearchTimer = window.setTimeout(() => {
+    paletteSearchTimer = null;
+    void searchPaletteItems(query, seq);
+  }, PALETTE_SEARCH_DEBOUNCE_MS);
+});
+
+async function runPaletteEntry(row: PaletteRow | undefined): Promise<void> {
+  if (!row || row.disabled) return;
+  closePalette();
+  if (row.kind === "item") {
+    await openDetail(row.item);
+    return;
+  }
+  await row.action.run();
 }
 
 function onKeydown(event: KeyboardEvent): void {
@@ -1201,7 +1301,7 @@ function onKeydown(event: KeyboardEvent): void {
     }
     moreOpen.value = false;
     if (paletteOpen.value) {
-      paletteOpen.value = false;
+      closePalette();
       return;
     }
     // 大图 / 绑定 / 手动加入 / NFO 弹层自己处理 Esc: 不能顺手把整页详情也关了
@@ -1219,19 +1319,19 @@ function onKeydown(event: KeyboardEvent): void {
   }
   if (!paletteOpen.value) return;
   if (event.key === "Escape") {
-    paletteOpen.value = false;
+    closePalette();
     return;
   }
-  const hits = paletteHits.value.filter((action) => !action.disabled);
+  const selectable = paletteSelectable.value;
   if (event.key === "ArrowDown") {
     event.preventDefault();
-    paletteIndex.value = (paletteIndex.value + 1) % Math.max(hits.length, 1);
+    paletteIndex.value = stepPaletteIndex(paletteIndex.value, 1, selectable.length);
   } else if (event.key === "ArrowUp") {
     event.preventDefault();
-    paletteIndex.value = (paletteIndex.value - 1 + Math.max(hits.length, 1)) % Math.max(hits.length, 1);
+    paletteIndex.value = stepPaletteIndex(paletteIndex.value, -1, selectable.length);
   } else if (event.key === "Enter") {
     event.preventDefault();
-    void runPalette(hits[paletteIndex.value]);
+    void runPaletteEntry(selectable[paletteIndex.value]);
   }
 }
 
@@ -5657,8 +5757,8 @@ async function testDmm(): Promise<void> {
       </div>
     </div>
 
-    <!-- Ctrl K 命令面板: 原来收在「更多操作」里的动作全在这里, 可搜可键盘执行 -->
-    <div v-if="paletteOpen" class="palette-veil" @click.self="paletteOpen = false">
+    <!-- Ctrl K 命令面板: 条目与动作都能搜, 上下键 / Enter 走同一份可选列表 -->
+    <div v-if="paletteOpen" class="palette-veil" @click.self="closePalette()">
       <div class="palette" role="dialog" aria-modal="true" aria-label="搜索条目、执行动作">
         <div class="palette-input">
           <span class="muted">›</span>
@@ -5666,28 +5766,58 @@ async function testDmm(): Promise<void> {
             ref="paletteInput"
             v-model="paletteQuery"
             type="text"
-            placeholder="扫、刮、翻、nfo、整理…"
-            aria-label="搜索动作"
-            @input="paletteIndex = 0"
-            @keydown.enter.prevent="runPalette(paletteHits.filter((a) => !a.disabled)[paletteIndex])"
+            placeholder="搜条目或动作：番号、标题、扫、刮、整理…"
+            aria-label="搜索条目或动作"
           />
           <kbd>Esc</kbd>
         </div>
         <ul class="palette-list">
-          <li
-            v-for="(action, index) in paletteHits"
-            :key="action.id"
-            class="palette-hit"
-            :class="{ on: index === paletteIndex, off: action.disabled }"
-          >
-            <button type="button" :disabled="action.disabled" @click="runPalette(action)">
-              <span>{{ action.title }}</span>
-              <small>{{ action.hint }}</small>
-              <span class="spacer" />
-              <kbd>Enter</kbd>
-            </button>
-          </li>
-          <li v-if="paletteHits.length === 0" class="palette-empty muted">没有匹配的动作</li>
+          <template v-if="paletteItemRows.length > 0">
+            <li class="palette-group">条目</li>
+            <li
+              v-for="row in paletteItemRows"
+              :key="row.id"
+              class="palette-hit palette-item-hit"
+              :class="{ on: row.id === paletteActiveId }"
+            >
+              <button type="button" @click="runPaletteEntry(row)">
+                <CoverThumb
+                  :src="imageUrl(row.item.coverUrl)"
+                  :alt="displayTitle(row.item)"
+                  :initial="posterInitial(row.item)"
+                  img-class="palette-cover"
+                  blank-class="palette-cover palette-cover-blank"
+                />
+                <span class="palette-item-text">
+                  <span class="palette-item-title">
+                    <span class="mono palette-item-number">{{ row.item.number }}</span>
+                    <span class="palette-item-name">{{ displayTitle(row.item) }}</span>
+                  </span>
+                  <small v-if="paletteItemSub(row.item)">{{ paletteItemSub(row.item) }}</small>
+                </span>
+                <span class="spacer" />
+                <kbd>Enter</kbd>
+              </button>
+            </li>
+          </template>
+          <li v-if="paletteItemLoading && paletteQuery.trim()" class="palette-hint muted">正在搜索条目…</li>
+          <template v-if="paletteActionRows.length > 0">
+            <li v-if="paletteItemRows.length > 0" class="palette-group">动作</li>
+            <li
+              v-for="row in paletteActionRows"
+              :key="row.id"
+              class="palette-hit"
+              :class="{ on: row.id === paletteActiveId, off: row.disabled }"
+            >
+              <button type="button" :disabled="row.disabled" @click="runPaletteEntry(row)">
+                <span>{{ row.action.title }}</span>
+                <small>{{ row.action.hint }}</small>
+                <span class="spacer" />
+                <kbd>Enter</kbd>
+              </button>
+            </li>
+          </template>
+          <li v-if="paletteEmptyMessage" class="palette-empty muted">{{ paletteEmptyMessage }}</li>
         </ul>
       </div>
     </div>
@@ -9258,6 +9388,76 @@ td.pick {
 .palette-empty {
   padding: 16px 20px;
   font-size: var(--fs-body);
+}
+
+/* 面板分区标题 (条目 / 动作) 与条目命中行 */
+.palette-group {
+  padding: 8px 20px 4px;
+  color: var(--text-faint);
+  font-size: var(--fs-label);
+  letter-spacing: 1px;
+}
+
+.palette-hint {
+  padding: 8px 20px;
+  font-size: var(--fs-label);
+}
+
+.palette-cover {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 46px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  object-fit: cover;
+  background: var(--panel-2);
+}
+
+.palette-cover-blank {
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-faint);
+  background: linear-gradient(160deg, var(--panel-3), var(--panel));
+}
+
+.palette-item-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.palette-item-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.palette-item-number {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: var(--fs-label);
+}
+
+.palette-item-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.palette-item-text small {
+  color: var(--text-faint);
+  font-size: var(--fs-label);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 </style>
