@@ -1,7 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { moveIndexPath, parsePhase } from "../db/rows";
 import { readdir, rmdir, unlink } from "node:fs/promises";
-import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { croppedCoverKey, findSidecarImages } from "./resources";
 import { isVideoFile } from "./scan";
 import {
@@ -22,6 +21,18 @@ import { renderEpisodeNfo, renderMovieNfo, renderTvShowNfo } from "../domain/nfo
 import { markNfoWritten } from "../db/nfo-baseline";
 import type { Runtime } from "../runtime";
 import { resolveRealPath } from "../path-map";
+import {
+  isLogicalWithin,
+  logicalBasename,
+  logicalDepth,
+  logicalDirname,
+  logicalExtname,
+  logicalJoin,
+  logicalRoot,
+  logicalStem,
+  sameHostPath,
+  sameLogicalPath,
+} from "../domain/logical-path";
 import { findResource } from "./resources";
 import { parseImageSize } from "../domain/image";
 
@@ -147,7 +158,7 @@ function parseList(json: string | null): string[] {
 
 /** 目标必须在库根内 —— 片名里带 `../` 或盘符时宁可不搬。 */
 function insideRoot(root: string, target: string): boolean {
-  return target === root || target.startsWith(`${root}${sep}`);
+  return isLogicalWithin(root, target);
 }
 
 /**
@@ -161,7 +172,7 @@ function insideRoot(root: string, target: string): boolean {
  */
 export function hasOrganizeVideoWork(rt: Runtime, library: Library): boolean {
   if (library.organizeEnabled === false) return false;
-  const root = resolve(library.root);
+  const root = logicalRoot(library.root);
   const rows = rt.db.all<ItemFilesRow>(
     `select i.number, i.title, i.title_original, i.domain, i.release_date, i.plot, i.studio,
             i.duration_min, i.tags, i.actors, i.content_type,
@@ -185,14 +196,14 @@ export function hasOrganizeVideoWork(rt: Runtime, library: Library): boolean {
     const head = files[0]!;
     if (!head.title) continue; // 没刮削的不整理
     const folder = folderName(head.title, yearOf(head.release_date));
-    let dir = resolve(join(root, folder));
+    let dir = logicalJoin(root, folder);
     // 与真计划同一个例外: 目录名只差空白时不搬, 拿现有目录当目标
-    const currentDir = dirname(files[0]!.path);
+    const currentDir = logicalDirname(files[0]!.path);
     if (normalizeForCompare(currentDir) === normalizeForCompare(dir)) dir = currentDir;
-    if (!(dir === root || dir.startsWith(`${root}${sep}`))) continue; // 目标在库外, 真计划会跳过
+    if (!insideRoot(root, dir)) continue; // 目标在库外, 真计划会跳过
 
     if (head.content_type === "ugc") {
-      for (const file of files) if (!inPlace(file.path, resolve(join(dir, basename(file.path))))) return true;
+      for (const file of files) if (!inPlace(file.path, logicalJoin(dir, logicalBasename(file.path)))) return true;
       continue;
     }
 
@@ -201,9 +212,9 @@ export function hasOrganizeVideoWork(rt: Runtime, library: Library): boolean {
       const cdOf = (row: ItemFilesRow): number | null => parsePhase(row.phase)?.cd ?? null;
       const primary = files.find((row) => cdOf(row) === null);
       // 正片没有 cd 标记时才算; 全是分碟就只比 cdN 那些
-      if (primary && !inPlace(primary.path, resolve(join(dir, `${base}${extname(primary.path)}`)))) return true;
+      if (primary && !inPlace(primary.path, logicalJoin(dir, `${base}${logicalExtname(primary.path)}`))) return true;
       for (const disc of files.filter((row) => cdOf(row) !== null)) {
-        if (!inPlace(disc.path, resolve(join(dir, `${base} - cd${cdOf(disc)}${extname(disc.path)}`)))) return true;
+        if (!inPlace(disc.path, logicalJoin(dir, `${base} - cd${cdOf(disc)}${logicalExtname(disc.path)}`))) return true;
       }
       continue;
     }
@@ -211,7 +222,7 @@ export function hasOrganizeVideoWork(rt: Runtime, library: Library): boolean {
     for (const file of files) {
       if (file.season === null || file.episode === null) continue; // 真计划会 skip
       const base = episodeBaseName(head.title, file.season, file.episode);
-      if (!inPlace(file.path, resolve(join(dir, seasonFolder(file.season), `${base}${extname(file.path)}`)))) return true;
+      if (!inPlace(file.path, logicalJoin(dir, seasonFolder(file.season), `${base}${logicalExtname(file.path)}`))) return true;
     }
   }
   return false;
@@ -220,7 +231,7 @@ export function hasOrganizeVideoWork(rt: Runtime, library: Library): boolean {
 export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Promise<VideoOrganizeReport> {
   const apply = opts.apply ?? false;
   const resolvePath = (path: string): string => resolveRealPath(rt, path);
-  const root = resolve(opts.library.root);
+  const root = logicalRoot(opts.library.root);
   const emptyPlan: Plan = {
     libraryId: opts.library.id,
     libraryRoot: root,
@@ -274,11 +285,11 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
 
     const year = yearOf(head.release_date);
     const folder = folderName(head.title, year);
-    let dir = resolve(join(root, folder));
+    let dir = logicalJoin(root, folder);
     // 目录名只差空白时别搬: `sanitizeName` 会合并连续空格, 于是
     // `...字幕  1080P...` 与 `...字幕 1080P...` 被当成不同目录 —— 126 个文件为了
     // 一个空格全搬一遍, 机械盘上要十几分钟, Emby 还得重扫。
-    const currentDir = dirname(files[0]!.path);
+    const currentDir = logicalDirname(files[0]!.path);
     if (normalizeForCompare(currentDir) === normalizeForCompare(dir)) dir = currentDir;
     if (!insideRoot(root, dir)) {
       warnings.push(`${key}: 目标目录在库根之外, 跳过`);
@@ -291,11 +302,11 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
       // 起的 —— 所以只搬目录, 一个字节都不改名。以前这类条目完全不动, 结果它们永远
       // 堆在 `movie\2014-12-9\` 这种旧目录里。
       for (const file of files) {
-        const target = resolve(join(dir, basename(file.path)));
+        const target = logicalJoin(dir, logicalBasename(file.path));
         // 两个本地条目同名(真机: `local:不期而爱` 与 `local:不期而爱-2` 都叫「不期而爱」)
         // 会搬进同一个目录, 同名文件必须让路, 否则第二个覆盖第一个。
         if (claimed.has(target)) {
-          warnings.push(`${basename(file.path)}: 另一个条目已经占了同一个文件名, 跳过`);
+          warnings.push(`${logicalBasename(file.path)}: 另一个条目已经占了同一个文件名, 跳过`);
           push({ action: "skip", from: file.path, to: target, reason: "另一个条目已经占了同一个文件名" });
           continue;
         }
@@ -328,7 +339,7 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
       // `rename` 会覆盖先搬的那个(Windows 上 rename 到已存在文件是覆盖), 索引再撞 UNIQUE。
       const planMovieMove = async (from: string, target: string): Promise<void> => {
         if (claimed.has(target)) {
-          warnings.push(`${basename(from)}: 同批另一个文件要搬到这里, 跳过`);
+          warnings.push(`${logicalBasename(from)}: 同批另一个文件要搬到这里, 跳过`);
           push({ action: "skip", from, to: target, reason: "同批另一个文件已经占了同一个目标" });
           return;
         }
@@ -338,15 +349,15 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
         else push({ action: "skip", from, to: target, reason: skipReason(state) });
       };
       if (primary) {
-        await planMovieMove(primary.path, resolve(join(dir, `${base}${extname(primary.path)}`)));
+        await planMovieMove(primary.path, logicalJoin(dir, `${base}${logicalExtname(primary.path)}`));
       }
       for (const disc of discs) {
-        await planMovieMove(disc.path, resolve(join(dir, `${base} - cd${cdOf(disc)}${extname(disc.path)}`)));
+        await planMovieMove(disc.path, logicalJoin(dir, `${base} - cd${cdOf(disc)}${logicalExtname(disc.path)}`));
       }
 
       push({
         action: "write-nfo",
-        to: resolve(join(dir, `${base}.nfo`)),
+        to: logicalJoin(dir, `${base}.nfo`),
         content: renderMovieNfo({
           title: head.title,
           originalTitle: head.title_original,
@@ -371,7 +382,7 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
     // 剧: tvshow.nfo + 海报 + 每集进 Season 目录
     push({
       action: "write-nfo",
-      to: resolve(join(dir, "tvshow.nfo")),
+      to: logicalJoin(dir, "tvshow.nfo"),
       content: renderTvShowNfo({
         title: head.title,
         originalTitle: head.title_original,
@@ -395,12 +406,12 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
 
     for (const file of files) {
       if (file.season === null || file.episode === null) {
-        warnings.push(`${file.path.split(sep).pop()}: 认不出集号, 没搬 (先补集号再整理)`);
+        warnings.push(`${logicalBasename(file.path)}: 认不出集号, 没搬 (先补集号再整理)`);
         push({ action: "skip", from: file.path, reason: "认不出集号, 先补集号再整理" });
         continue;
       }
       const base = episodeBaseName(head.title, file.season, file.episode);
-      const target = resolve(join(dir, seasonFolder(file.season), `${base}${extname(file.path)}`));
+      const target = logicalJoin(dir, seasonFolder(file.season), `${base}${logicalExtname(file.path)}`);
       if (claimed.has(target)) {
         warnings.push(`${base}: 两个文件抢同一个目标位置, 只搬第一个`);
         push({ action: "skip", from: file.path, to: target, reason: "另一个文件已经占了同一集的位置" });
@@ -415,7 +426,7 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
       const info = episodes.get(`${file.season}-${file.episode}`);
       push({
         action: "write-nfo",
-        to: resolve(join(dir, seasonFolder(file.season), `${base}.nfo`)),
+        to: logicalJoin(dir, seasonFolder(file.season), `${base}.nfo`),
         content: renderEpisodeNfo({
           title: info?.title ?? null,
           plot: info?.plot ?? null,
@@ -467,16 +478,19 @@ export async function organizeVideo(rt: Runtime, opts: VideoOrganizeOptions): Pr
       .map((entry) => entry.to!);
     const moved = applied
       .filter((result) => result.ok && result.entry.action === "move" && result.entry.from)
-      .map((result) => ({ from: result.entry.from!, base: basename(result.entry.from!, extname(result.entry.from!)) }))
-      .filter((item) => !targets.some((target) => target === dirname(item.from) || target.startsWith(`${dirname(item.from)}${sep}`)));
-    const byDir = new Map<string, string[]>();
+      .map((result) => ({ from: result.entry.from!, base: logicalStem(result.entry.from!) }))
+      .filter((item) => !targets.some((target) => isLogicalWithin(logicalDirname(item.from), target)));
+    const byDir = new Map<string, { dir: string; bases: string[] }>();
     for (const item of moved) {
-      const dir = dirname(item.from);
-      byDir.set(dir, [...(byDir.get(dir) ?? []), item.base]);
+      const dir = logicalDirname(item.from);
+      const key = normalizeForCompare(dir);
+      const entry = byDir.get(key) ?? { dir, bases: [] };
+      entry.bases.push(item.base);
+      byDir.set(key, entry);
     }
     prune = await pruneEmptyDirs(
       [root],
-      [...byDir].map(([dir, bases]) => ({ dir, bases })),
+      [...byDir.values()],
       resolvePath,
     );
     for (const item of prune.leftover.slice(0, 10)) {
@@ -541,25 +555,25 @@ function addImages(
   const sidecar = findSidecarImages(sourcePath, resolvePath);
 
   if (poster) {
-    push({ action: "copy-image", from: poster.path, to: resolve(join(dir, `${posterBase}${extname(poster.path) || ".jpg"}`)) });
+    push({ action: "copy-image", from: poster.path, to: logicalJoin(dir, `${posterBase}${logicalExtname(poster.path) || ".jpg"}`) });
   } else if (sidecar.poster) {
     // 源目录有图: 搬到目标的规范名(整理时顺手, 不用先「下载图片」)
-    const target = resolve(join(dir, `${posterBase}${extname(sidecar.poster) || ".jpg"}`));
-    if (resolve(sidecar.poster) !== target) push({ action: "copy-image", from: sidecar.poster, to: target });
+    const target = logicalJoin(dir, `${posterBase}${logicalExtname(sidecar.poster) || ".jpg"}`);
+    if (!sameHostPath(resolvePath(sidecar.poster), resolvePath(target))) push({ action: "copy-image", from: sidecar.poster, to: target });
   } else if (!onDisk(dir, posterBase, resolvePath)) {
     // 只有 fanart.jpg(横版背景图)不等于有海报 —— 竖版封面是另一个东西, 说清楚,
     // 否则用户看到目录里"明明有图"却被告知没有, 只会觉得程序瞎了。
     warnings.push(
       sidecar.thumb
-        ? `${title}: 缺竖版海报 (目录里只有背景图 ${basename(sidecar.thumb)}), 不会有 ${posterBase}.jpg —— 点「下载图片」补`
+        ? `${title}: 缺竖版海报 (目录里只有背景图 ${logicalBasename(sidecar.thumb)}), 不会有 ${posterBase}.jpg —— 点「下载图片」补`
         : `${title}: 缺竖版海报 (先「下载图片」), 不会有 ${posterBase}.jpg`,
     );
   }
   // 背景位只要横图: 展开图 (800×537) 优先, 其次是缓存里的横版缩略图。
   const background = fanart ?? (sidecar.thumb && isLandscapePath(sidecar.thumb, resolvePath) ? { path: sidecar.thumb } : null);
   if (background) {
-    const target = resolve(join(dir, `${fanartBase}${extname(background.path) || ".jpg"}`));
-    if (resolve(background.path) !== target) push({ action: "copy-image", from: background.path, to: target });
+    const target = logicalJoin(dir, `${fanartBase}${logicalExtname(background.path) || ".jpg"}`);
+    if (!sameHostPath(resolvePath(background.path), resolvePath(target))) push({ action: "copy-image", from: background.path, to: target });
   }
 }
 
@@ -576,7 +590,7 @@ function isLandscapePath(path: string, resolvePath: (path: string) => string = (
 /** 目标目录里已经有这张图了吗(任意常见扩展名)。 */
 function onDisk(dir: string, base: string, resolvePath: (path: string) => string = (p) => p): boolean {
   return [".jpg", ".jpeg", ".png", ".webp"].some((extension) =>
-    existsSync(resolvePath(join(dir, `${base}${extension}`))),
+    existsSync(resolvePath(logicalJoin(dir, `${base}${extension}`))),
   );
 }
 
@@ -618,7 +632,7 @@ export async function hasCleanupWork(
     options.libraryId === undefined ? [] : [options.libraryId],
   );
   for (const library of libraries) {
-    const root = resolve(library.root);
+    const root = logicalRoot(library.root);
     const stack = [root];
     while (stack.length > 0) {
       if (Date.now() >= deadline) return null;
@@ -631,9 +645,9 @@ export async function hasCleanupWork(
       }
       for (const entry of entries) {
         if (entry.isSymbolicLink() || !entry.isDirectory() || entry.name.startsWith(".")) continue;
-        stack.push(join(dir, entry.name));
+        stack.push(logicalJoin(dir, entry.name));
       }
-      if (dir === root) continue;
+      if (sameLogicalPath(dir, root)) continue;
       const judged = judgeShellDir(
         entries.filter((entry) => (entry as { isFile?(): boolean }).isFile?.() === true).map((entry) => entry.name),
         entries.some((entry) => entry.isDirectory()),
@@ -678,11 +692,11 @@ export async function cleanupEmptyDirs(
   const report: CleanupReport = { dryRun: !apply, removedDirs: [], removedFiles: [], kept: [] };
 
   for (const library of roots) {
-    const root = resolve(library.root);
+    const root = logicalRoot(library.root);
     const dirs = await listDirs(rt, root);
     // 由深到浅: 清完子目录, 父目录才有机会变空
-    for (const dir of dirs.sort((a, b) => b.split(sep).length - a.split(sep).length)) {
-      if (dir === root) continue;
+    for (const dir of dirs.sort((a, b) => logicalDepth(b) - logicalDepth(a))) {
+      if (sameLogicalPath(dir, root)) continue;
       let entries: { name: string; isFile(): boolean; isDirectory(): boolean }[];
       try {
         entries = await readdir(resolveRealPath(rt, dir), { withFileTypes: true });
@@ -698,7 +712,7 @@ export async function cleanupEmptyDirs(
       const remains = [...judged.remains];
 
       if (!apply) {
-        report.removedFiles.push(...artifacts.map((name) => join(dir, name)));
+        report.removedFiles.push(...artifacts.map((name) => logicalJoin(dir, name)));
         if (remains.length === 0) report.removedDirs.push(dir);
         else report.kept.push({ dir, files: remains.slice(0, 5) });
         continue;
@@ -706,8 +720,8 @@ export async function cleanupEmptyDirs(
 
       for (const name of artifacts) {
         try {
-          await unlink(resolveRealPath(rt, join(dir, name)));
-          report.removedFiles.push(join(dir, name));
+          await unlink(resolveRealPath(rt, logicalJoin(dir, name)));
+          report.removedFiles.push(logicalJoin(dir, name));
         } catch {
           // 删不掉就不算清掉
           remains.push(name);
@@ -741,7 +755,7 @@ async function listDirs(rt: Runtime, root: string): Promise<string[]> {
     for (const entry of entries) {
       if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
       if (entry.name.startsWith(".")) continue;
-      const next = join(dir, entry.name);
+      const next = logicalJoin(dir, entry.name);
       out.push(next);
       await walk(next);
     }

@@ -2,11 +2,11 @@ import { buildPlan, applyPlan, planTarget, pruneEmptyDirs, samePath, type ApplyR
 import type { Metadata } from "../domain/types";
 import { existsSync } from "node:fs";
 import { moveIndexPath } from "../db/rows";
-import { dirname, extname, resolve, sep } from "node:path";
 import { parsePhase, rowToMetadata, type ItemRow } from "../db/rows";
 import { markNfoWritten } from "../db/nfo-baseline";
 import type { Runtime } from "../runtime";
 import { resolveRealPath } from "../path-map";
+import { isLogicalWithin, logicalCompareKey, logicalDirname, logicalRoot, logicalStem } from "../domain/logical-path";
 import { cachedPanorama, cachedPoster, cachedThumb, cachedWideThumb, findSidecarImages } from "./resources";
 
 export interface OrganizeOptions {
@@ -78,7 +78,7 @@ export async function organize(rt: Runtime, opts: OrganizeOptions): Promise<Orga
     return {
       plan: {
         libraryId: opts.library.id,
-        libraryRoot: opts.library.root,
+        libraryRoot: logicalRoot(opts.library.root),
         entries: [],
         summary: { move: 0, writeNfo: 0, copyImage: 0, skip: 0 },
       },
@@ -149,18 +149,21 @@ export async function organize(rt: Runtime, opts: OrganizeOptions): Promise<Orga
 
   // 搬空的源目录顺手清掉 —— 只删空目录, 还有东西的一律留着并报出来
   const targets = plan.entries.filter((entry) => entry.action !== "skip" && entry.to).map((entry) => entry.to!);
-  const byDir = new Map<string, string[]>();
+  const byDir = new Map<string, { dir: string; bases: string[] }>();
   for (const result of applied) {
     if (!result.ok || result.entry.action !== "move" || !result.entry.from) continue;
-    const dir = dirname(result.entry.from);
+    const dir = logicalDirname(result.entry.from);
     // 目标目录可能就是源目录本身: 那是新结构, 不是"搬空的旧目录"
-    if (targets.some((target) => target === dir || target.startsWith(`${dir}${sep}`))) continue;
-    const base = result.entry.from.slice(result.entry.from.length - extname(result.entry.from).length);
-    byDir.set(dir, [...(byDir.get(dir) ?? []), base.slice(dir.length + 1)]);
+    if (targets.some((target) => isLogicalWithin(dir, target))) continue;
+    const base = logicalStem(result.entry.from);
+    const key = logicalCompareKey(dir);
+    const entry = byDir.get(key) ?? { dir, bases: [] };
+    entry.bases.push(base);
+    byDir.set(key, entry);
   }
   const prune = await pruneEmptyDirs(
     [opts.library.root],
-    [...byDir].map(([dir, bases]) => ({ dir, bases })),
+    [...byDir.values()],
     resolvePath,
   );
   return {

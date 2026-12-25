@@ -1,6 +1,7 @@
 import { existsSync, unlinkSync } from "node:fs";
 import { findLibrary, listLibraries } from "../db/rows";
 import { nfoPathFor } from "../domain/nfo";
+import { samePath } from "../domain/materialize";
 import type { Runtime } from "../runtime";
 import { resolveRealPath } from "../path-map";
 import { moveIndexPath } from "../db/rows";
@@ -70,7 +71,7 @@ export async function repairIndexPaths(
     );
 
     for (const entry of plan.entries) {
-      if (!entry.from || !entry.to || entry.from === entry.to) continue;
+      if (!entry.from || !entry.to || samePath(entry.from, entry.to)) continue;
       if (!indexed.has(entry.from)) continue;
       const fromThere = existsSync(resolveRealPath(rt, entry.from));
       const toThere = existsSync(resolveRealPath(rt, entry.to));

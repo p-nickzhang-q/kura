@@ -1,6 +1,18 @@
 import { readdir, rmdir } from "node:fs/promises";
 import { copyFile, mkdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { dirname, extname, join, resolve, sep } from "node:path";
+import { sep } from "node:path";
+import {
+  isLogicalWithin,
+  logicalCompareKey,
+  logicalDepth,
+  logicalDirname,
+  logicalExtname,
+  logicalJoin,
+  logicalNormalize,
+  logicalRoot,
+  sameHostPath,
+  sameLogicalPath,
+} from "./logical-path";
 import { CONTENT_TYPE_LABEL, type FileInfo, type LibraryDomain, type Metadata } from "./types";
 
 export interface Library {
@@ -190,6 +202,9 @@ export async function targetState(
   target: string,
   resolvePath: (path: string) => string = (path) => path,
 ): Promise<TargetState> {
+  // 逻辑上同一个位置 (大小写 / 混合分隔符 / 多余空白): 不用 stat —— Linux 上
+  // 大小写不同会 stat 不到, 却会把同一文件当成"可搬"而重复建目录。
+  if (samePath(source, target)) return "same";
   const realSource = resolvePath(source);
   const realTarget = resolvePath(target);
   try {
@@ -214,7 +229,7 @@ export async function targetState(
  * `sanitizeName` 会合并连续空格, 所以空白也要归一。
  */
 export function normalizeForCompare(path: string): string {
-  return resolve(path).replace(/\s+/g, " ").trim().toLowerCase();
+  return logicalCompareKey(path);
 }
 
 /** 两个路径是不是同一个位置 (不看大小写与多余空白)。 */
@@ -240,8 +255,8 @@ function baseNameOf(input: Pick<PlanInput, "metadata" | "phase">): string {
  */
 export function planTarget(libraryRoot: string, template: string, input: Pick<PlanInput, "path" | "metadata" | "phase">): string {
   const directory = renderTemplate(template, input.metadata, input.phase);
-  const extension = extname(input.path);
-  return resolve(join(resolve(libraryRoot), directory, `${baseNameOf(input)}${extension}`));
+  const extension = logicalExtname(input.path);
+  return logicalJoin(logicalRoot(libraryRoot), directory, `${baseNameOf(input)}${extension}`);
 }
 
 /**
@@ -254,21 +269,23 @@ export async function buildPlan(
   options: { resolvePath?: (path: string) => string } = {},
 ): Promise<Plan> {
   const resolvePath = options.resolvePath ?? ((path: string) => path);
-  const root = resolve(library.root);
+  const root = logicalRoot(library.root);
   const entries: PlanEntry[] = [];
   const summary = { move: 0, writeNfo: 0, copyImage: 0, skip: 0 };
 
   for (const input of inputs) {
-    const directory = renderTemplate(library.template, input.metadata, input.phase);
-    const extension = extname(input.path);
     const baseName = baseNameOf(input);
-    const target = planTarget(root, library.template, input);
+    let target = planTarget(root, library.template, input);
 
-    if (target !== root && !target.startsWith(`${root}${sep}`)) {
+    if (!isLogicalWithin(root, target)) {
       entries.push({ action: "skip", from: input.path, to: target, reason: "目标在库根之外" });
       summary.skip++;
       continue;
     }
+    // 逻辑上就是源文件本身 (大小写 / 混合分隔符 / 多余空白差异): 保留源的实际写法,
+    // 否则在 Linux/NAS 上会按模板的大小写再建一个同名目录放 nfo 与海报。
+    if (samePath(input.path, target)) target = input.path;
+    const targetDirectory = logicalDirname(target);
     const state = await targetState(input.path, target, resolvePath);
     if (state === "free") {
       entries.push({ action: "move", from: input.path, to: target });
@@ -283,9 +300,9 @@ export async function buildPlan(
     // 图片按 Emby/Kodi 的命名约定: 竖版 `<视频名>-poster.<ext>`, 横版 `<视频名>-thumb.<ext>`。
     let thumbFile: string | undefined;
     if (input.posterPath) {
-      const extension = extname(input.posterPath) || ".jpg";
+      const extension = logicalExtname(input.posterPath) || ".jpg";
       const posterName = `${baseName}-poster${extension}`;
-      entries.push({ action: "copy-image", from: input.posterPath, to: resolve(join(root, directory, posterName)) });
+      entries.push({ action: "copy-image", from: input.posterPath, to: logicalJoin(targetDirectory, posterName) });
       summary.copyImage++;
       thumbFile = posterName;
     }
@@ -293,9 +310,9 @@ export async function buildPlan(
     // 缩略图单独一张。与海报同源时**也要写**: Emby 的 thumb 位与 poster 位是两张,
     // 少一张就有一只眼睛看不到图。
     if (input.thumbPath) {
-      const extension = extname(input.thumbPath) || ".jpg";
+      const extension = logicalExtname(input.thumbPath) || ".jpg";
       const thumbName = `${baseName}-thumb${extension}`;
-      entries.push({ action: "copy-image", from: input.thumbPath, to: resolve(join(root, directory, thumbName)) });
+      entries.push({ action: "copy-image", from: input.thumbPath, to: logicalJoin(targetDirectory, thumbName) });
       summary.copyImage++;
       thumbFile = thumbName;
     }
@@ -303,14 +320,14 @@ export async function buildPlan(
     // 背景图 (横版展开图)。之前番号域根本不出这一项, 于是整理完只剩 poster/thumb,
     // 媒体服务器里每个条目都是空背景。
     if (input.fanartPath) {
-      const extension = extname(input.fanartPath) || ".jpg";
-      entries.push({ action: "copy-image", from: input.fanartPath, to: resolve(join(root, directory, `${baseName}-fanart${extension}`)) });
+      const extension = logicalExtname(input.fanartPath) || ".jpg";
+      entries.push({ action: "copy-image", from: input.fanartPath, to: logicalJoin(targetDirectory, `${baseName}-fanart${extension}`) });
       summary.copyImage++;
     }
 
     entries.push({
       action: "write-nfo",
-      to: target.replace(/\.[^.]+$/, ".nfo"),
+      to: `${target.slice(0, target.length - logicalExtname(target).length)}.nfo`,
       content: buildNfo(input.metadata, thumbFile, { cracked: input.cracked }),
     });
     summary.writeNfo++;
@@ -364,7 +381,9 @@ export async function applyPlan(plan: Plan, options: ApplyPlanOptions = {}): Pro
       if (!entry.to) throw new Error("计划缺少目标路径");
 
       const realTo = resolvePath(entry.to);
-      const directory = dirname(realTo);
+      // 目录从逻辑路径推出来再映射: 只对目标路径映射后取 dirname 在 Windows 风格逻辑路径
+      // 上没有映射时会拿到错目录; 逻辑 dirname 认得两种分隔符。
+      const directory = resolvePath(logicalDirname(entry.to));
       if (!roots.has(directory)) {
         await mkdir(directory, { recursive: true });
         roots.add(directory);
@@ -382,7 +401,7 @@ export async function applyPlan(plan: Plan, options: ApplyPlanOptions = {}): Pro
       } else if (entry.action === "copy-image" && entry.from) {
         const realFrom = resolvePath(entry.from);
         // 图片已经在目标位置 (整理过的库再跑一遍): 不复制, 否则等于自己覆盖自己
-        if (resolve(realFrom) !== resolve(realTo)) {
+        if (!sameHostPath(realFrom, realTo)) {
           // 目标已有同尺寸的图就跳过: 每次整理重抄 300 张海报, 在移动硬盘上是白等几分钟
           const [source, target] = await Promise.all([stat(realFrom).catch(() => null), stat(realTo).catch(() => null)]);
           if (target && source && target.size === source.size) {
@@ -461,31 +480,39 @@ export async function pruneEmptyDirs(
   resolvePath: (path: string) => string = (path) => path,
 ): Promise<PruneResult> {
   const result: PruneResult = { removed: [], removedFiles: [], leftover: [] };
-  const normalizedRoots = roots.map((root) => resolve(root));
+  const normalizedRoots = roots.map(logicalRoot);
   const inside = (path: string): boolean =>
-    normalizedRoots.some((root) => path.startsWith(`${root}${sep}`) && path !== root);
+    normalizedRoots.some((root) => isLogicalWithin(root, path) && !sameLogicalPath(root, path));
 
-  const basesByDir = new Map<string, Set<string>>();
+  const basesByDir = new Map<string, { dir: string; bases: Set<string> }>();
+  const remember = (dir: string): { dir: string; bases: Set<string> } => {
+    const key = logicalCompareKey(dir);
+    let entry = basesByDir.get(key);
+    if (!entry) {
+      entry = { dir, bases: new Set<string>() };
+      basesByDir.set(key, entry);
+    }
+    return entry;
+  };
   for (const item of moved) {
-    const dir = resolve(item.dir);
-    const set = basesByDir.get(dir) ?? new Set<string>();
-    for (const base of item.bases) set.add(base.toLowerCase());
-    basesByDir.set(dir, set);
+    const dir = logicalNormalize(item.dir);
+    const entry = remember(dir);
+    for (const base of item.bases) entry.bases.add(base.toLowerCase());
   }
 
   // 由深到浅: 先清最里层, 清了才有机会清掉父目录
-  const queue = new Set<string>();
+  const queue = new Map<string, string>();
   for (const item of moved) {
-    let current = resolve(item.dir);
+    let current = logicalNormalize(item.dir);
     while (inside(current)) {
-      queue.add(current);
-      current = dirname(current);
+      queue.set(logicalCompareKey(current), current);
+      current = logicalDirname(current);
     }
   }
-  const ordered = [...queue].sort((a, b) => b.split(sep).length - a.split(sep).length);
+  const ordered = [...queue.values()].sort((a, b) => logicalDepth(b) - logicalDepth(a));
 
   for (const dir of ordered) {
-    const bases = basesByDir.get(dir) ?? new Set<string>();
+    const bases = basesByDir.get(logicalCompareKey(dir))?.bases ?? new Set<string>();
     // 第一步: 清掉 Kura 生成的残留
     let entries: string[];
     try {
@@ -496,8 +523,9 @@ export async function pruneEmptyDirs(
     for (const name of entries) {
       if (!isKuraArtifact(name, bases)) continue;
       try {
-        await unlink(resolvePath(join(dir, name)));
-        result.removedFiles.push(join(dir, name));
+        const child = logicalJoin(dir, name);
+        await unlink(resolvePath(child));
+        result.removedFiles.push(child);
       } catch {
         // 删不掉就算了, 下面 rmdir 会失败并把它列进 leftover
       }

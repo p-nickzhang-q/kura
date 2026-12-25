@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { existsSync } from "node:fs";
-import { basename, extname, join } from "node:path";
+import { logicalExtname, logicalStem } from "./logical-path";
 import { load } from "cheerio";
 import { escapeXml, unescapeXml } from "./materialize";
 import type { Metadata } from "./types";
@@ -31,7 +31,7 @@ export interface NfoFields {
 
 export function nfoPathFor(videoPath: string): string {
   // 去掉扩展名后直接接 .nfo —— 不能用 join(), 那会把 ".nfo" 当成目录里的一项。
-  return `${videoPath.slice(0, videoPath.length - extname(videoPath).length)}.nfo`;
+  return `${videoPath.slice(0, videoPath.length - logicalExtname(videoPath).length)}.nfo`;
 }
 
 function text($: ReturnType<typeof load>, selector: string): string | undefined {
@@ -129,7 +129,7 @@ export function nfoToMetadata(fields: NfoFields, number: string): Metadata {
 
 /** 只是为了导出给测试/调试用。 */
 export function nfoBaseName(videoPath: string): string {
-  return basename(videoPath, extname(videoPath));
+  return logicalStem(videoPath);
 }
 
 /**
