@@ -10,6 +10,7 @@ import TokenGate from "./components/TokenGate.vue";
 import PathPickerModal from "./components/PathPickerModal.vue";
 import CoverThumb from "./components/CoverThumb.vue";
 import { displayTitle, itemMetaLine, paletteItemSub, posterInitial } from "./components/itemPresentation";
+import { matchDimensionId } from "./components/libraryDimension";
 import {
   PALETTE_SEARCH_DEBOUNCE_MS,
   PALETTE_SEARCH_LIMIT,
@@ -882,18 +883,7 @@ async function refreshAll(): Promise<void> {
     step("读取未识别文件", () => refreshUnparsed()),
     step("读取待办", () => refreshTodo()),
   ]);
-  // 把当前模板反查成维度, 让下拉框显示"现在是什么"。
-  // 不能只做精确比对: 默认建的番号库模板是 `{content_type}/{studio}/{number}`,
-  // 而"按类型"这个维度的模板是 `{content_type}/{number}` —— 精确比对不上, 下拉框
-  // 就永远是空的(界面显示"当前模板: ..."但选不中任何一项)。
-  const current = libraries.value.find((library) => library.id === selectedId.value);
-  const dimensions = info.value?.dimensions ?? [];
-  const exact = dimensions.find((item) => item.template === current?.template);
-  const firstPlaceholder = current?.template.match(/\{(\w+)\}/)?.[1];
-  const byFirstPlaceholder = firstPlaceholder
-    ? dimensions.find((item) => item.template.replace(/\/?\{number\}$/, "") === `{${firstPlaceholder}}`)
-    : undefined;
-  dimension.value = (exact ?? byFirstPlaceholder)?.id ?? "";
+  syncDimensionFromSelected();
   // 选中项**不**按当前页裁剪: 用户在第 1 页全选, 翻到第 2 页接着选, 第 1 页那批必须还在
   // ——以前这里减一次, 于是"跨页全选"永远是空的。换库/换筛选才会清 (见 clearPicked)。
   // 详情 tab 还开着时把当前激活那条重新读一遍; 其它详情 tab 切回来时还会再刷新
@@ -2440,6 +2430,7 @@ async function finishAddLibrary(domain: "av" | "video", root?: string): Promise<
     closeAllDetailTabs();
     await refreshAll();
     selectedId.value = library.id;
+    syncDimensionFromSelected();
     note.value = `已添加 ${library.name}`;
   }
 }
@@ -2561,11 +2552,26 @@ function animateLibReflow(before: Map<number, number>): void {
   }
 }
 
+/**
+ * 把当前选中库的模板反查成「整理维度」下拉的值, 让下拉显示"现在是什么"。
+ *
+ * 换库时要重算: 库1 是 `{content_type}/{studio}/{number}` (按类型), 库3 是
+ * `{actor}/{number}` (按演员), 只刷新条目不清下拉的话, 切过去还停在旧维度上,
+ * 顺手点「切换」就把别的库的模板写进这个库了。
+ * 用户自己改下拉不会动模板, 所以不存在"被打断"的问题 —— 只有点「切换」才落库。
+ */
+function syncDimensionFromSelected(): void {
+  const current = libraries.value.find((library) => library.id === selectedId.value);
+  dimension.value = matchDimensionId(current?.template, info.value?.dimensions ?? []);
+}
+
 function selectLibrary(id: number | null): void {
   selectedId.value = id;
   page.value = 0;
   picked.value = [];
   closeAllDetailTabs();
+  // 选库当下就同步下拉, 不必等条目/待办那几路请求回来
+  syncDimensionFromSelected();
   void onScopeChange();
 }
 
@@ -2574,6 +2580,8 @@ async function onScopeChange(): Promise<void> {
   picked.value = [];
   // 换库/换范围后旧详情 tab 指向的条目可能已经不在范围里了, 一并关掉
   closeAllDetailTabs();
+  // 模板里「全部库」是模板直接改 selectedId 的, 不走 selectLibrary, 这里兜住
+  syncDimensionFromSelected();
   await refreshItems();
   await refreshUnparsed();
   await refreshTodo();
