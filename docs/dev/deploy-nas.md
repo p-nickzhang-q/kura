@@ -30,7 +30,7 @@ docker run -d --name kura-server \
   -v kura-data:/data \
   -v /volume1/video:/media \
   --restart unless-stopped \
-  kura-server:0.6.76
+  kura-server:0.6.84
 ```
 
 - **端口**：容器内固定 `8080`，宿主映射建议 `48620:8080`（与桌面内嵌 LAN 默认端口同号，好记）。
@@ -233,7 +233,7 @@ docker compose -f packages/server/docker-compose.yml start kura
 
 镜像带元数据标签：
 
-- `org.opencontainers.image.version` = 镜像版本（构建参数 `KURA_VERSION`，例如 `0.6.76`）；
+- `org.opencontainers.image.version` = 镜像版本（构建参数 `KURA_VERSION`，例如 `0.6.84`）；
 - `kura.schema-version` = 该镜像内置的数据库 schema 版本（当前 `21`）。
 
 启动时服务端会自动 `migrate()` 把 `/data/kura.db` 升到镜像支持的 schema，并把版本打到

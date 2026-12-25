@@ -104,7 +104,7 @@ Windows 桌面应用 + 面向 agent 的 CLI + 可选自托管服务端/网页版
 - **一份界面**：网页版与桌面端是同一份 Vue 构建产物（`KuraApi` 的 `ipc` / `http` 双传输）；`/lan?token=...` 是手机播放页。
 - **Android 零改动**：App 只需填 baseUrl + token；CLI 也能连同一个库（跨进程长任务租约锁，冲突返回可重试的退出码 `3` / HTTP 409）。
 - **迁移旧库**：`pathMappings` 把旧 Windows/桌面的逻辑路径映射到 Linux/NAS 挂载路径（库里永远存逻辑路径，不改数据库）；同路径挂载则零配置。
-- **镜像**：`registry.cn-hangzhou.aliyuncs.com/nickzhang/kura-server:0.6.83`（`latest` 同标签），AMD64，内置 `ffmpeg`/`ffprobe`；也可在仓库根自建：`docker build -f packages/server/Dockerfile -t kura-server:0.6.83 .`。
+- **镜像**：`registry.cn-hangzhou.aliyuncs.com/nickzhang/kura-server:0.6.84`（`latest` 同标签），AMD64，内置 `ffmpeg`/`ffprobe`；也可在仓库根自建：`docker build -f packages/server/Dockerfile -t kura-server:0.6.84 .`。
 
 **三步跑起来**：
 
@@ -114,7 +114,7 @@ docker run -d --name kura-server -p 48620:8080 \
   -e PUID=1000 -e PGID=1000 -e KURA_BROWSE_ROOTS=/media \
   -v kura-data:/data -v /volume1/video:/media \
   --restart unless-stopped \
-  registry.cn-hangzhou.aliyuncs.com/nickzhang/kura-server:0.6.83
+  registry.cn-hangzhou.aliyuncs.com/nickzhang/kura-server:0.6.84
 
 # 2) 取访问 token：首次启动未设 KURA_TOKEN 时自动生成并写入 /data/config.json（0600）
 docker exec kura-server cat /data/config.json   # 看 serverToken；日志与 /healthz 不打印 token
@@ -403,7 +403,7 @@ pnpm --filter @kura/desktop package:installer:cli  # 同上 + 命令行工具（
 # 服务端（Node 22+）+ Docker 镜像 / compose
 pnpm --filter @kura/server build                # -> packages/server/dist/index.js
 KURA_DATA_DIR=/tmp/kura-data KURA_PORT=8080 node packages/server/dist/index.js
-docker build -f packages/server/Dockerfile -t kura-server:0.6.83 .
+docker build -f packages/server/Dockerfile -t kura-server:0.6.84 .
 docker compose -f packages/server/docker-compose.yml up -d --build
 ```
 

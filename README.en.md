@@ -251,7 +251,7 @@ Besides the desktop app and CLI, Kura has an **optional self-hosted server** ([A
 - **One UI**: the web UI is the same Vue build as the desktop app (`KuraApi` with `ipc` / `http` transports); `/lan?token=...` is the phone playback page.
 - **Android needs no changes**: the app just takes baseUrl + token. The CLI can open the same database too (cross-process lease lock for long tasks; conflicts return retryable exit code `3` / HTTP 409).
 - **Migrating an old library**: `pathMappings` maps logical paths from an old Windows/desktop library onto Linux/NAS mounts (the database always stores logical paths and is never rewritten); same-path mounts need no config.
-- **Image**: `registry.cn-hangzhou.aliyuncs.com/nickzhang/kura-server:0.6.83` (`latest` is the same tag), AMD64, with `ffmpeg`/`ffprobe` built in. Or build it from the repo root: `docker build -f packages/server/Dockerfile -t kura-server:0.6.83 .`.
+- **Image**: `registry.cn-hangzhou.aliyuncs.com/nickzhang/kura-server:0.6.84` (`latest` is the same tag), AMD64, with `ffmpeg`/`ffprobe` built in. Or build it from the repo root: `docker build -f packages/server/Dockerfile -t kura-server:0.6.84 .`.
 
 **Three steps**:
 
@@ -261,7 +261,7 @@ docker run -d --name kura-server -p 48620:8080 \
   -e PUID=1000 -e PGID=1000 -e KURA_BROWSE_ROOTS=/media \
   -v kura-data:/data -v /volume1/video:/media \
   --restart unless-stopped \
-  registry.cn-hangzhou.aliyuncs.com/nickzhang/kura-server:0.6.83
+  registry.cn-hangzhou.aliyuncs.com/nickzhang/kura-server:0.6.84
 
 # 2) Get the access token: generated on first start (without KURA_TOKEN) into /data/config.json (0600)
 docker exec kura-server cat /data/config.json   # serverToken; logs and /healthz never print the token
@@ -309,7 +309,7 @@ pnpm --filter @kura/desktop package:installer:cli  # same + the CLI (+27MB)
 # server (Node 22+) + Docker image / compose
 pnpm --filter @kura/server build                # -> packages/server/dist/index.js
 KURA_DATA_DIR=/tmp/kura-data KURA_PORT=8080 node packages/server/dist/index.js
-docker build -f packages/server/Dockerfile -t kura-server:0.6.83 .
+docker build -f packages/server/Dockerfile -t kura-server:0.6.84 .
 docker compose -f packages/server/docker-compose.yml up -d --build
 ```
 
