@@ -1,6 +1,10 @@
 package com.kura.remote.logic
 
 import com.kura.remote.data.Facet
+import com.kura.remote.data.LibraryOption
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
 import java.net.URLEncoder
 
 /** 筛选状态, 与手机网页版 state.filters 一一对应。 */
@@ -78,16 +82,18 @@ object FilterQuery {
 
     /**
      * 构建 /api/items 的 query (不含 token, 由 KuraApi 拼)。
-     * 与网页 buildItemsPath 同参数: limit/offset/q/type/state/studio/label/series/director/
+     * 与网页 buildItemsPath 同参数: limit/offset/q/libraryId/type/state/studio/label/series/director/
      * tags(重复 AND)/actors(重复 OR)/favorite=1/cracked=1/missing=poster。
+     * libraryId 仅接受正整数; null/非法不带该参数。
      */
-    fun buildItemsQuery(f: Filters, q: String, offset: Int, limit: Int): String {
+    fun buildItemsQuery(f: Filters, q: String, offset: Int, limit: Int, libraryId: Int? = null): String {
         val parts = mutableListOf("limit=$limit", "offset=$offset")
         fun add(key: String, value: String?) {
             if (value.isNullOrEmpty()) return
             parts += encode(key) + "=" + encode(value)
         }
         add("q", q.trim())
+        if (libraryId != null && libraryId > 0) add("libraryId", libraryId.toString())
         add("type", f.type)
         add("state", f.state)
         add("studio", f.studio)
@@ -103,7 +109,16 @@ object FilterQuery {
     }
 
     /** 标题行主标题 (全部影片 / 收藏 / 破解版 / 缺封面 / 类型 / 状态 / 单标签 ...)。 */
-    fun libraryTitle(f: Filters): String {
+    fun libraryTitle(f: Filters): String = filterTitle(f) ?: "全部影片"
+
+    /**
+     * 带媒体库的标题 (对齐网页 updateHeader): 其它筛选/收藏优先覆盖标题,
+     * 都没有时选中库显示库名, 否则「全部影片」。
+     */
+    fun libraryTitle(f: Filters, libraryId: Int?, libraries: List<LibraryOption>): String =
+        filterTitle(f) ?: if (libraryId != null) libraryNameFor(libraryId, libraries) else "全部影片"
+
+    private fun filterTitle(f: Filters): String? {
         if (f.favorite) return "收藏"
         if (f.cracked) return "破解版"
         if (f.missing) return "缺封面"
@@ -115,8 +130,27 @@ object FilterQuery {
         if (f.series.isNotEmpty()) return f.series
         if (f.label.isNotEmpty()) return f.label
         if (f.director.isNotEmpty()) return f.director
-        return "全部影片"
+        return null
     }
+
+    /** 媒体库 id 对应显示名; 列表里找不到时回退「库 <id>」(同网页 libraryNameFor)。 */
+    fun libraryNameFor(id: Int, libraries: List<LibraryOption>): String =
+        libraries.firstOrNull { it.id == id }?.name ?: "库 $id"
+
+    /** /api/libraries 刷新后: 当前选中库仍存在则保留, 否则归零为全部库 (null)。 */
+    fun resolveLibraryId(current: Int?, libraries: List<LibraryOption>): Int? =
+        if (current != null && libraries.any { it.id == current }) current else null
+
+    /** 快捷「全部」active: 无其它筛选且未选媒体库 (网页 isAllFilters(f) && !state.libraryId)。 */
+    fun isAllSelected(f: Filters, libraryId: Int?): Boolean = isAllFilters(f) && libraryId == null
+
+    /** 空态/已筛选判断: 搜索词、其它筛选或选中媒体库任一即 filtered。 */
+    fun isEmptyFiltered(q: String, f: Filters, libraryId: Int?): Boolean =
+        q.isNotBlank() || activeFiltersCount(f) > 0 || libraryId != null
+
+    /** 只选了媒体库而没有搜索词/其它筛选 (空态专用文案与切回全部库)。 */
+    fun isOnlyLibraryFilter(q: String, f: Filters, libraryId: Int?): Boolean =
+        libraryId != null && q.isBlank() && activeFiltersCount(f) == 0
 
     /**
      * 快捷「收藏 / 破解 / 缺封面」行为: 已只选中它则清空, 否则清空其它条件只留它。
@@ -205,4 +239,43 @@ object FilterQuery {
     }
 
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
+}
+
+/**
+ * 解析 /api/libraries: 兼容顶层数组与 {libraries: []}; 只保留正整数 id 并去重(保留首个/服务端顺序),
+ * name trim 后为空回退「库 <id>」; 非法 JSON/结构返回空列表 (旧端 404 或异常时调用方隐藏库栏)。
+ */
+fun parseLibrariesJson(text: String): List<LibraryOption> {
+    val root = try {
+        JSONTokener(text).nextValue()
+    } catch (_: Exception) {
+        return emptyList()
+    }
+    val array: JSONArray = when (root) {
+        is JSONArray -> root
+        is JSONObject -> root.optJSONArray("libraries") ?: return emptyList()
+        else -> return emptyList()
+    }
+    val out = ArrayList<LibraryOption>(array.length())
+    val seen = HashSet<Int>()
+    for (i in 0 until array.length()) {
+        val obj = array.optJSONObject(i) ?: continue
+        val id = positiveIntId(obj.opt("id")) ?: continue
+        if (!seen.add(id)) continue
+        val rawName = obj.opt("name")
+        val name = if (rawName == null || rawName == JSONObject.NULL) "" else rawName.toString().trim()
+        out += LibraryOption(id, name.ifEmpty { "库 $id" })
+    }
+    return out
+}
+
+private fun positiveIntId(value: Any?): Int? {
+    val d = when (value) {
+        is Number -> value.toDouble()
+        is String -> value.trim().toDoubleOrNull() ?: return null
+        else -> return null
+    }
+    if (!d.isFinite() || d <= 0.0 || d > Int.MAX_VALUE.toDouble()) return null
+    if (d != kotlin.math.floor(d)) return null
+    return d.toInt()
 }

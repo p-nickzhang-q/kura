@@ -1,6 +1,7 @@
 package com.kura.remote.logic
 
 import com.kura.remote.data.Facet
+import com.kura.remote.data.LibraryOption
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -118,5 +119,112 @@ class FiltersTest {
         assertTrue(FilterQuery.matchesFacetQuery("S1 NOIR", "noir"))
         assertTrue(FilterQuery.matchesFacetQuery("anything", ""))
         assertFalse(FilterQuery.matchesFacetQuery("abc", "zzz"))
+    }
+
+    @Test
+    fun buildItemsQueryAddsLibraryIdAfterQBeforeFilters() {
+        val filters = Filters(type = "censored", tags = listOf("a"), favorite = true)
+        assertEquals(
+            "/api/items?limit=24&offset=48&q=hello+world&libraryId=7&type=censored&tags=a&favorite=1",
+            FilterQuery.buildItemsQuery(filters, " hello world ", 48, 24, 7),
+        )
+        // 空搜索词也保留 libraryId 在 type 前
+        assertEquals(
+            "/api/items?limit=24&offset=0&libraryId=7&type=censored&tags=a&favorite=1",
+            FilterQuery.buildItemsQuery(filters, "", 0, 24, 7),
+        )
+        // null / 非法 id (<=0) 不带 libraryId 参数
+        assertEquals(
+            "/api/items?limit=24&offset=0&type=censored&tags=a&favorite=1",
+            FilterQuery.buildItemsQuery(filters, "", 0, 24, null),
+        )
+        assertEquals(
+            "/api/items?limit=24&offset=0&type=censored&tags=a&favorite=1",
+            FilterQuery.buildItemsQuery(filters, "", 0, 24, 0),
+        )
+        assertEquals(
+            "/api/items?limit=24&offset=0&type=censored&tags=a&favorite=1",
+            FilterQuery.buildItemsQuery(filters, "", 0, 24, -3),
+        )
+    }
+
+    @Test
+    fun libraryTitlePrefersFiltersThenLibraryNameThenAll() {
+        val libraries = listOf(LibraryOption(1, "主库"), LibraryOption(2, "4K 库"))
+        assertEquals("主库", FilterQuery.libraryTitle(Filters(), 1, libraries))
+        assertEquals("4K 库", FilterQuery.libraryTitle(Filters(), 2, libraries))
+        // 其它筛选优先覆盖库名
+        assertEquals("收藏", FilterQuery.libraryTitle(Filters(favorite = true), 1, libraries))
+        assertEquals("破解版", FilterQuery.libraryTitle(Filters(cracked = true), 1, libraries))
+        assertEquals("缺封面", FilterQuery.libraryTitle(Filters(missing = true), 1, libraries))
+        assertEquals("有码", FilterQuery.libraryTitle(Filters(type = "censored"), 1, libraries))
+        assertEquals("未刮削", FilterQuery.libraryTitle(Filters(state = "unscraped"), 1, libraries))
+        assertEquals("标签: 单人", FilterQuery.libraryTitle(Filters(tags = listOf("单人")), 1, libraries))
+        assertEquals("演员: 某人", FilterQuery.libraryTitle(Filters(actors = listOf("某人")), 1, libraries))
+        assertEquals("S1", FilterQuery.libraryTitle(Filters(studio = "S1"), 1, libraries))
+        assertEquals("Ser", FilterQuery.libraryTitle(Filters(series = "Ser"), 1, libraries))
+        assertEquals("厂牌A", FilterQuery.libraryTitle(Filters(label = "厂牌A"), 1, libraries))
+        assertEquals("导演A", FilterQuery.libraryTitle(Filters(director = "导演A"), 1, libraries))
+        // 多标签/多演员不单独决定标题, 回退库名 (同网页)
+        assertEquals("主库", FilterQuery.libraryTitle(Filters(tags = listOf("a", "b")), 1, libraries))
+        assertEquals("全部影片", FilterQuery.libraryTitle(Filters(), null, libraries))
+        // 库 id 不在列表里回退「库 <id>」
+        assertEquals("库 99", FilterQuery.libraryTitle(Filters(), 99, libraries))
+        assertEquals("库 7", FilterQuery.libraryNameFor(7, emptyList()))
+    }
+
+    @Test
+    fun librarySelectionHelpersMatchWebSemantics() {
+        val libraries = listOf(LibraryOption(1, "主库"), LibraryOption(2, "4K 库"))
+        assertTrue(FilterQuery.isAllSelected(Filters(), null))
+        assertFalse(FilterQuery.isAllSelected(Filters(), 1))
+        assertFalse(FilterQuery.isAllSelected(Filters(favorite = true), null))
+
+        assertEquals(2, FilterQuery.resolveLibraryId(2, libraries))
+        assertNull(FilterQuery.resolveLibraryId(3, libraries))
+        assertNull(FilterQuery.resolveLibraryId(null, libraries))
+        assertNull(FilterQuery.resolveLibraryId(1, emptyList()))
+
+        assertFalse(FilterQuery.isEmptyFiltered("", Filters(), null))
+        assertTrue(FilterQuery.isEmptyFiltered("q", Filters(), null))
+        assertTrue(FilterQuery.isEmptyFiltered("", Filters(favorite = true), null))
+        assertTrue(FilterQuery.isEmptyFiltered("", Filters(), 1))
+
+        assertTrue(FilterQuery.isOnlyLibraryFilter("", Filters(), 1))
+        assertFalse(FilterQuery.isOnlyLibraryFilter("  ", Filters(), null))
+        assertFalse(FilterQuery.isOnlyLibraryFilter("q", Filters(), 1))
+        assertFalse(FilterQuery.isOnlyLibraryFilter("", Filters(type = "anime"), 1))
+    }
+
+    @Test
+    fun parseLibrariesJsonAcceptsArrayAndWrapper() {
+        val arrayJson = """
+            [
+              {"id": 2, "name": " 主库 "},
+              {"id": 1, "name": ""},
+              {"id": 2, "name": "重复"},
+              {"id": 0, "name": "零"},
+              {"id": -1, "name": "负"},
+              {"id": 1.5, "name": "小数"},
+              {"id": "abc", "name": "文本"},
+              {"name": "缺 id"},
+              null,
+              {"id": 3}
+            ]
+        """.trimIndent()
+        assertEquals(
+            listOf(LibraryOption(2, "主库"), LibraryOption(1, "库 1"), LibraryOption(3, "库 3")),
+            parseLibrariesJson(arrayJson),
+        )
+
+        assertEquals(
+            listOf(LibraryOption(5, "B")),
+            parseLibrariesJson("""{"libraries":[{"id":5,"name":"B"}]}"""),
+        )
+        // 无 libraries 字段 / 非法 JSON / 非数组结构 -> 空列表 (调用方隐藏库栏)
+        assertTrue(parseLibrariesJson("""{"foo":[]}""").isEmpty())
+        assertTrue(parseLibrariesJson("not json").isEmpty())
+        assertTrue(parseLibrariesJson("""{"libraries":"oops"}""").isEmpty())
+        assertTrue(parseLibrariesJson("").isEmpty())
     }
 }

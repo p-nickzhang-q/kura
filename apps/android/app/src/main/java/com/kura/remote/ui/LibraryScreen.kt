@@ -38,6 +38,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,6 +58,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -137,6 +141,7 @@ fun LibraryScreen(
                     keyboard?.hide()
                 },
             )
+            LibraryFilterBar(library)
             QuickChips(library)
             LibraryGrid(
                 library = library,
@@ -343,6 +348,108 @@ private fun FilterButton(activeCount: Int, onClick: () -> Unit) {
     }
 }
 
+/**
+ * 媒体库选择栏 (对齐网页顶部 library-bar): 仅多库时显示, 位于 Header 与 QuickChips 之间。
+ * 选项「全部库」+ 各库; 点击选择调用 applyLibraryFilter, 保留搜索词与其它筛选。
+ */
+@Composable
+private fun LibraryFilterBar(library: LibraryState) {
+    val libraries = library.libraries
+    if (libraries.size <= 1) return
+    var expanded by remember { mutableStateOf(false) }
+    val selectedId = library.libraryId
+    val currentName = if (selectedId != null) FilterQuery.libraryNameFor(selectedId, libraries) else "全部库"
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = "媒体库",
+            color = KuraColors.Muted,
+            fontSize = 12.sp,
+            fontFamily = KuraColors.Sans,
+            modifier = Modifier.width(52.dp),
+        )
+        Box(Modifier.weight(1f)) {
+            val shape = RoundedCornerShape(12.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .clip(shape)
+                    .background(KuraColors.Surface)
+                    .border(1.dp, KuraColors.Line, shape)
+                    .clickable(
+                        onClickLabel = "选择媒体库，当前：$currentName",
+                        onClick = { expanded = true },
+                    )
+                    .semantics { contentDescription = "媒体库：$currentName" }
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = currentName,
+                    color = KuraColors.Text,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFamily = KuraColors.Sans,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "▾",
+                    color = KuraColors.Muted,
+                    fontSize = 12.sp,
+                    fontFamily = KuraColors.Sans,
+                )
+            }
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
+            ) {
+                val allActive = selectedId == null
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = "全部库",
+                            color = if (allActive) KuraColors.Accent else KuraColors.Text,
+                            fontSize = 13.sp,
+                            fontWeight = if (allActive) FontWeight.SemiBold else FontWeight.Normal,
+                            fontFamily = KuraColors.Sans,
+                        )
+                    },
+                    onClick = {
+                        expanded = false
+                        library.applyLibraryFilter(null)
+                    },
+                )
+                libraries.forEach { option ->
+                    val active = selectedId == option.id
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = option.name,
+                                color = if (active) KuraColors.Accent else KuraColors.Text,
+                                fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                fontFamily = KuraColors.Sans,
+                            )
+                        },
+                        onClick = {
+                            expanded = false
+                            library.applyLibraryFilter(option.id)
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun QuickChips(library: LibraryState) {
     val filters = library.filters
@@ -358,7 +465,12 @@ private fun QuickChips(library: LibraryState) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         item {
-            KuraChip("全部", null, FilterQuery.isAllFilters(filters), onClick = { library.resetAll() })
+            KuraChip(
+                "全部",
+                null,
+                FilterQuery.isAllSelected(filters, library.libraryId),
+                onClick = { library.resetAll() },
+            )
         }
         item {
             KuraChip("收藏", null, filters.favorite, onClick = { library.navFlag("favorite") })
@@ -398,7 +510,7 @@ private fun LibraryGrid(
         item(span = { GridItemSpan(maxLineSpan) }) {
             TitleRow(library)
         }
-        val hasActiveChips = library.q.isNotBlank() || FilterQuery.activeFiltersCount(library.filters) > 0
+        val hasActiveChips = FilterQuery.isEmptyFiltered(library.q, library.filters, library.libraryId)
         if (hasActiveChips) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 ActiveFiltersRow(library)
@@ -419,9 +531,12 @@ private fun LibraryGrid(
             }
         } else if (!library.loading && banner == null && library.items.isEmpty() && library.loaded) {
             item(span = { GridItemSpan(maxLineSpan) }) {
+                val selectedLibraryId = library.libraryId
                 EmptyBox(
-                    filtered = library.q.isNotBlank() || FilterQuery.activeFiltersCount(library.filters) > 0,
+                    filtered = FilterQuery.isEmptyFiltered(library.q, library.filters, selectedLibraryId),
                     onClear = { library.resetAll() },
+                    onlyLibrary = FilterQuery.isOnlyLibraryFilter(library.q, library.filters, selectedLibraryId),
+                    onBackToAllLibraries = selectedLibraryId?.let { { library.applyLibraryFilter(null) } },
                 )
             }
         } else {
@@ -449,7 +564,7 @@ private fun TitleRow(library: LibraryState) {
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(
-            text = FilterQuery.libraryTitle(library.filters),
+            text = FilterQuery.libraryTitle(library.filters, library.libraryId, library.libraries),
             color = KuraColors.Text,
             fontSize = 24.sp,
             lineHeight = 28.sp,
@@ -483,6 +598,12 @@ private fun ActiveFiltersRow(library: LibraryState) {
             library.q = ""
             library.searchText = ""
             library.finishFilterChange(true)
+        }
+    }
+    val selectedLibraryId = library.libraryId
+    if (selectedLibraryId != null) {
+        chips += ("媒体库: ${FilterQuery.libraryNameFor(selectedLibraryId, library.libraries)}") to {
+            library.applyLibraryFilter(null)
         }
     }
     if (f.type.isNotEmpty()) {

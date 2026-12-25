@@ -1,6 +1,7 @@
 package com.kura.remote.data
 
 import com.kura.remote.logic.authUrl
+import com.kura.remote.logic.parseLibrariesJson
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -96,6 +97,12 @@ class KuraApi(private val config: ServerConfig) {
         } finally {
             conn.disconnect()
         }
+    }
+
+    /** 媒体库列表: 旧端没有 /api/libraries (404) 时抛错, 由调用方隐藏库栏不阻断列表。 */
+    fun fetchLibraries(): List<LibraryOption> {
+        val text = request("GET", "/api/libraries")
+        return parseLibrariesJson(text)
     }
 
     fun fetchFacets(limit: Int = 80): Facets {

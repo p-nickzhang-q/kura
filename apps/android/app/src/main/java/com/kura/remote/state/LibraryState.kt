@@ -9,6 +9,7 @@ import com.kura.remote.AppState
 import com.kura.remote.data.Facets
 import com.kura.remote.data.ItemSummary
 import com.kura.remote.data.KuraApi
+import com.kura.remote.data.LibraryOption
 import com.kura.remote.data.PlaybackSummary
 import com.kura.remote.logic.FilterQuery
 import com.kura.remote.logic.Filters
@@ -34,6 +35,12 @@ class LibraryState(private val app: AppState) {
     var filters by mutableStateOf(Filters())
     var searchText by mutableStateOf("")
     var q by mutableStateOf("")
+    /** 当前选中的媒体库 id; null = 全部库 (与网页 state.libraryId 同口径)。 */
+    var libraryId by mutableStateOf<Int?>(null)
+        private set
+    /** /api/libraries 返回的媒体库列表; 旧端 404/失败时为空 → UI 隐藏库栏。 */
+    var libraries by mutableStateOf<List<LibraryOption>>(emptyList())
+        private set
 
     val items = mutableStateListOf<ItemSummary>()
     var total by mutableStateOf(0)
@@ -66,10 +73,12 @@ class LibraryState(private val app: AppState) {
 
     private var loadSeq = 0
     private var started = false
+    private var librariesLoading = false
 
     fun ensureStarted() {
         if (started || app.config == null) return
         started = true
+        loadLibraries()
         loadFacets()
         loadItems(true)
     }
@@ -77,6 +86,38 @@ class LibraryState(private val app: AppState) {
     fun dispose() {
         scope.cancel()
         loadSeq++
+    }
+
+    /**
+     * 读取 /api/libraries; 失败/旧端 404 不阻断影片列表也不报大错, 只隐藏库栏。
+     * 刷新后当前选中的库不存在 (被删/改名) 时归零为全部库并重载 (同网页 renderLibraryFilter)。
+     */
+    fun loadLibraries() {
+        val cfg = app.config ?: return
+        if (librariesLoading) return
+        librariesLoading = true
+        scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { KuraApi(cfg).fetchLibraries() }
+                libraries = result
+                connected = true
+                val resolved = FilterQuery.resolveLibraryId(libraryId, result)
+                if (resolved != libraryId) {
+                    libraryId = resolved
+                    finishFilterChange(true)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                libraries = emptyList()
+                if (libraryId != null) {
+                    libraryId = null
+                    finishFilterChange(true)
+                }
+            } finally {
+                librariesLoading = false
+            }
+        }
     }
 
     fun loadFacets() {
@@ -119,7 +160,7 @@ class LibraryState(private val app: AppState) {
         val seq = ++loadSeq
         loading = true
         if (!reset) loadingMore = true
-        val query = FilterQuery.buildItemsQuery(filters, q, offset, PAGE_LIMIT)
+        val query = FilterQuery.buildItemsQuery(filters, q, offset, PAGE_LIMIT, libraryId)
         scope.launch {
             try {
                 val page = withContext(Dispatchers.IO) { KuraApi(cfg).fetchItems(query) }
@@ -131,7 +172,7 @@ class LibraryState(private val app: AppState) {
                 loaded = true
                 errorBanner = null
                 connected = true
-                if (q.isBlank() && FilterQuery.activeFiltersCount(filters) == 0) {
+                if (q.isBlank() && FilterQuery.activeFiltersCount(filters) == 0 && libraryId == null) {
                     libraryTotal = total
                 }
             } catch (e: CancellationException) {
@@ -174,6 +215,15 @@ class LibraryState(private val app: AppState) {
         filters = Filters()
         searchText = ""
         q = ""
+        libraryId = null
+        finishFilterChange(true)
+    }
+
+    /** 切换媒体库 (null = 全部库): 保留搜索词与其它筛选, 归零第一页并滚顶 (同网页 applyLibraryFilter)。 */
+    fun applyLibraryFilter(id: Int?) {
+        if (id != null && id <= 0) return
+        if (id == libraryId) return
+        libraryId = id
         finishFilterChange(true)
     }
 
@@ -193,6 +243,7 @@ class LibraryState(private val app: AppState) {
     }
 
     fun reload() {
+        loadLibraries()
         loadFacets()
         finishFilterChange(false)
     }

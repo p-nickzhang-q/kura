@@ -584,9 +584,15 @@ fun ErrorBanner(message: String, onRetry: () -> Unit, modifier: Modifier = Modif
     }
 }
 
-/** 空库 / 空筛选结果占位盒。 */
+/** 空库 / 空筛选结果占位盒; onlyLibrary/onBackToAllLibraries 用于「只选了媒体库」文案与切回全部库。 */
 @Composable
-fun EmptyBox(filtered: Boolean, onClear: () -> Unit, modifier: Modifier = Modifier) {
+fun EmptyBox(
+    filtered: Boolean,
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier,
+    onlyLibrary: Boolean = false,
+    onBackToAllLibraries: (() -> Unit)? = null,
+) {
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -616,7 +622,11 @@ fun EmptyBox(filtered: Boolean, onClear: () -> Unit, modifier: Modifier = Modifi
             fontFamily = KuraColors.Sans,
         )
         Text(
-            text = if (filtered) "试试移除筛选或换个关键词。" else "请先在电脑端的 Kura 里扫描、刮削，再回来刷新。",
+            text = when {
+                !filtered -> "请先在电脑端的 Kura 里扫描、刮削，再回来刷新。"
+                onlyLibrary -> "当前媒体库里还没有影片，可以切换到「全部库」。"
+                else -> "试试移除筛选或换个关键词。"
+            },
             color = KuraColors.Muted,
             fontSize = 14.sp,
             lineHeight = 22.sp,
@@ -624,7 +634,17 @@ fun EmptyBox(filtered: Boolean, onClear: () -> Unit, modifier: Modifier = Modifi
         )
         if (filtered) {
             Spacer(Modifier.height(4.dp))
-            KuraButton(text = "清空筛选", onClick = onClear, primary = false, height = 44.dp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (onBackToAllLibraries != null) {
+                    KuraButton(
+                        text = "切回全部库",
+                        onClick = onBackToAllLibraries,
+                        primary = false,
+                        height = 44.dp,
+                    )
+                }
+                KuraButton(text = "清空筛选", onClick = onClear, primary = false, height = 44.dp)
+            }
         }
     }
 }

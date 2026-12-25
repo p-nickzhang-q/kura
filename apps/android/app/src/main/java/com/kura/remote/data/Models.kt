@@ -32,6 +32,12 @@ data class Facet(
     val count: Int,
 )
 
+/** /api/libraries 的媒体库选项 (id 正整数; name 已 trim, 空名回退 "库 <id>")。 */
+data class LibraryOption(
+    val id: Int,
+    val name: String,
+)
+
 data class Facets(
     val type: List<Facet>,
     val tags: List<Facet>,
