@@ -2924,6 +2924,8 @@ svg { display: block; flex: none; }
 .btn-primary:hover { background: rgba(124, 150, 255, 0.88); }
 .btn-ghost { background: rgba(244, 246, 250, 0.05); border-color: var(--line); color: var(--text); }
 .btn-ghost:hover { background: rgba(244, 246, 250, 0.1); border-color: var(--line-strong); }
+/* 小号 ghost: 只缩横向留白与字号, 高度仍保持 44px 触控区 */
+.btn-compact { padding: 0 12px; font-size: 13px; gap: 6px; }
 .icon-btn {
   display: inline-flex;
   align-items: center;
@@ -3571,6 +3573,7 @@ svg { display: block; flex: none; }
 .watch-code { color: var(--muted); font-family: var(--font-display); font-size: 14px; margin: 0 0 16px; word-break: break-word; }
 .plot { color: var(--muted); font-size: 15px; line-height: 1.75; margin: 0 0 20px; max-width: 660px; white-space: pre-wrap; word-break: break-word; }
 .watch-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 28px; }
+.watch-toggle-btn.is-on { color: var(--ok); border-color: rgba(88, 211, 155, 0.35); }
 .meta-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 24px; margin: 0 0 28px; padding: 20px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
 .meta-grid dt { color: var(--faint); font-size: 12px; margin-bottom: 4px; }
 .meta-grid dd { margin: 0; color: var(--text); font-size: 14px; line-height: 1.5; word-break: break-word; }
@@ -3589,6 +3592,7 @@ svg { display: block; flex: none; }
 .file-hint.is-error { color: var(--danger); }
 .file-actions { display: flex; align-items: center; gap: 8px; }
 .file-actions .btn { min-height: 44px; }
+.file-watch-btn.is-on { color: var(--ok); border-color: rgba(88, 211, 155, 0.35); }
 #detail-body > .empty { grid-column: 1 / -1; }
 
 .player-hint {
@@ -3877,8 +3881,9 @@ svg { display: block; flex: none; }
   .meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; padding: 16px 0; margin-bottom: 24px; }
   .file-row { padding: 12px; flex-wrap: wrap; }
   .file-info { flex: 1 1 calc(100% - 56px); }
-  .file-actions { flex: 1 1 100%; }
-  .file-actions .btn { flex: 1; min-width: 0; padding: 0 10px; font-size: 13px; }
+  .file-actions { flex: 1 1 100%; gap: 6px; }
+  .file-actions .btn { flex: 1; min-width: 0; padding: 0 8px; font-size: 13px; gap: 4px; }
+  .file-actions .btn svg { flex: none; }
 }
 /* 窄屏 (手机竖屏): 播放/暂停 + 后退/前进 + 时间 + 倍速/全屏 挤在一行,
    390px 下放不下画中画按钮; 手机浏览器本来也没有画中画 API, 窄屏直接隐藏它。 */
@@ -4145,7 +4150,8 @@ svg { display: block; flex: none; }
     bolt: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M13 3l-8 11h6l-1 7 9-12h-6z"/></svg>',
     image: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5-9 9"/></svg>',
     link: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M10 14a5 5 0 007.1 0l2.1-2.1a5 5 0 00-7.1-7.1L11 5.9"/><path d="M14 10a5 5 0 00-7.1 0L4.8 12.1a5 5 0 007.1 7.1L13 18.1"/></svg>',
-    film: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9l5 3-5 3z" fill="currentColor" stroke="none"/></svg>'
+    film: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9l5 3-5 3z" fill="currentColor" stroke="none"/></svg>',
+    check: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7"/></svg>'
   };
 
   function emptyFilters() {
@@ -5182,7 +5188,7 @@ svg { display: block; flex: none; }
 
   function postPlayback(file, positionSec, durationSec, finished, options) {
     var payload = buildPlaybackPayload(file, positionSec, durationSec, finished);
-    if (!payload) return;
+    if (!payload) return Promise.resolve(false);
     var body = JSON.stringify(payload);
     // 先乐观更新本地状态 (回列表/清已看徽标立刻生效), 成功后用服务端返回的 updatedAt 校准。
     applyProgressLocal(payload.fileId, {
@@ -5195,23 +5201,26 @@ svg { display: block; flex: none; }
     if (beacon && navigator.sendBeacon) {
       try {
         var blob = new Blob([body], { type: "application/json" });
-        if (navigator.sendBeacon(authUrl("/playback"), blob)) return;
+        if (navigator.sendBeacon(authUrl("/playback"), blob)) return Promise.resolve(true);
       } catch (err) {}
     }
     try {
       // 失败/404/无 token 一律静默忽略: 不能打断播放, 也不刷 console。
-      fetch(authUrl("/playback"), {
+      return fetch(authUrl("/playback"), {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: body,
         keepalive: true
       }).then(function (res) {
-        if (!res || !res.ok) return null;
+        if (!res || !res.ok) return false;
         return res.json().then(function (data) {
           if (data && data.ok && data.progress) applyProgressLocal(data.progress.fileId, data.progress);
+          return true;
         });
-      }).catch(function () {});
-    } catch (err) {}
+      }).catch(function () { return false; });
+    } catch (err) {
+      return Promise.resolve(false);
+    }
   }
 
   function stopProgressTracking() {
@@ -7240,7 +7249,8 @@ svg { display: block; flex: none; }
     if (!progress) return "";
     var duration = Number(progress.durationSec);
     if (progress.finished === true) {
-      return duration > 0 ? "已看 · 共 " + formatTime(duration) : "已看";
+      // 未知时长标记已看时 payload 回退 durationSec=1, 不要把 00:01 当成真实总时长展示。
+      return duration > 1 ? "已看 · 共 " + formatTime(duration) : "已看";
     }
     var position = Number(progress.positionSec);
     if (!isFinite(position) || position < 1) return "";
@@ -7254,6 +7264,69 @@ svg { display: block; flex: none; }
     if (progress && progress.finished === true) return "重新播放";
     if (isResumableProgress(progress)) return "继续";
     return "播放";
+  }
+
+  /** 标记已看/未看用的时长: 优先 /api/item 的 file.durationSec, 其次已有进度, 最后回退 1 秒 (只要求 >0)。 */
+  function markPlaybackDuration(file) {
+    var candidates = [
+      file && file.durationSec,
+      file && file.progress && file.progress.durationSec
+    ];
+    for (var i = 0; i < candidates.length; i++) {
+      var duration = Number(candidates[i]);
+      if (isFinite(duration) && duration > 0) return duration;
+    }
+    return 1;
+  }
+
+  /** 构造标记已看/未看的进度值: 已看位置=时长 finished=true; 未看位置=0 finished=false。纯函数。 */
+  function markPlaybackState(file, watched) {
+    var duration = markPlaybackDuration(file);
+    return {
+      positionSec: watched === true ? duration : 0,
+      durationSec: duration,
+      finished: watched === true
+    };
+  }
+
+  function itemWatchToggleLabel(files, watched) {
+    var multiple = Boolean(files && files.length > 1);
+    if (watched === true) return multiple ? "全部标记未看" : "标记未看";
+    return multiple ? "全部标记已看" : "标记已看";
+  }
+
+  function fileWatchToggleLabel(file) {
+    return file && file.progress && file.progress.finished === true ? "标记未看" : "标记已看";
+  }
+
+  /** 单个文件标记已看/未看: 乐观更新 + POST /playback; 若正是当前播放文件, 同步节流基线避免旧定时器覆盖。 */
+  function markPlaybackFile(file, watched) {
+    if (!file) return Promise.resolve(false);
+    var state = markPlaybackState(file, watched);
+    if (playbackState.file && Number(playbackState.file.id) === Number(file.id)) {
+      if (playbackState.seekTimer) {
+        clearTimeout(playbackState.seekTimer);
+        playbackState.seekTimer = null;
+      }
+      playbackState.lastSavedPos = state.positionSec;
+      playbackState.lastSavedFinished = state.finished;
+      playbackState.lastSaveAt = Date.now();
+      playbackState.resetFinishedOnStart = false;
+    }
+    return postPlayback(file, state.positionSec, state.durationSec, state.finished);
+  }
+
+  function toggleFileWatched(file, watched) {
+    return markPlaybackFile(file, watched === true);
+  }
+
+  function toggleItemWatched(watched) {
+    if (!detailInfo.item || !detailInfo.files || detailInfo.files.length === 0) return Promise.resolve(false);
+    var target = watched === true;
+    // 逐文件独立提交: 一个失败不阻断其它文件; 乐观更新在 postPlayback 内同步完成。
+    return Promise.all(detailInfo.files.slice().map(function (file) {
+      return markPlaybackFile(file, target);
+    }));
   }
 
   function fileStartSec(file) {
@@ -7281,6 +7354,14 @@ svg { display: block; flex: none; }
       }
       var label = row.querySelector(".file-play-btn .btn-label");
       if (label) label.textContent = fileRowButtonLabel(file);
+      var watchBtn = row.querySelector(".file-watch-btn");
+      if (watchBtn) {
+        var fileWatchLabel = watchBtn.querySelector(".btn-label");
+        if (fileWatchLabel) fileWatchLabel.textContent = fileWatchToggleLabel(file);
+        var fileWatched = Boolean(file.progress && file.progress.finished === true);
+        watchBtn.setAttribute("aria-pressed", fileWatched ? "true" : "false");
+        watchBtn.className = "btn btn-ghost btn-compact file-watch-btn" + (fileWatched ? " is-on" : "");
+      }
     }
     renderWatchActions();
   }
@@ -7328,6 +7409,16 @@ svg { display: block; flex: none; }
         playFile(files[0], 0);
       }));
     }
+    var toggleBtn = el("button", "btn btn-ghost btn-compact watch-toggle-btn" + (watched ? " is-on" : ""));
+    toggleBtn.type = "button";
+    toggleBtn.id = "watch-toggle-btn";
+    toggleBtn.setAttribute("aria-pressed", watched ? "true" : "false");
+    toggleBtn.appendChild(svgIcon("check"));
+    toggleBtn.appendChild(el("span", "btn-label", itemWatchToggleLabel(files, watched)));
+    toggleBtn.addEventListener("click", function () {
+      toggleItemWatched(!watched);
+    });
+    box.appendChild(toggleBtn);
     var copyAllBtn = el("button", "btn btn-ghost");
     copyAllBtn.type = "button";
     copyAllBtn.appendChild(svgIcon("link"));
@@ -7376,6 +7467,16 @@ svg { display: block; flex: none; }
     playBtn.appendChild(svgIcon("play"));
     playBtn.appendChild(el("span", "btn-label", fileRowButtonLabel(file)));
     playBtn.addEventListener("click", function () { playFile(file, fileStartSec(file)); });
+    var fileWatched = Boolean(file.progress && file.progress.finished === true);
+    var watchBtn = el("button", "btn btn-ghost btn-compact file-watch-btn" + (fileWatched ? " is-on" : ""));
+    watchBtn.type = "button";
+    watchBtn.setAttribute("aria-pressed", fileWatched ? "true" : "false");
+    watchBtn.appendChild(svgIcon("check"));
+    watchBtn.appendChild(el("span", "btn-label", fileWatchToggleLabel(file)));
+    watchBtn.addEventListener("click", function () {
+      var isWatched = Boolean(file.progress && file.progress.finished === true);
+      toggleFileWatched(file, !isWatched);
+    });
     var copyBtn = el("button", "btn btn-ghost");
     copyBtn.type = "button";
     copyBtn.appendChild(svgIcon("link"));
@@ -7384,6 +7485,7 @@ svg { display: block; flex: none; }
       copyText(location.origin + authUrl(file.url), copyBtn);
     });
     actions.appendChild(playBtn);
+    actions.appendChild(watchBtn);
     actions.appendChild(copyBtn);
     row.appendChild(actions);
     return row;

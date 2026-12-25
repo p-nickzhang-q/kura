@@ -2072,6 +2072,111 @@ describe("局域网播放进度 POST /playback (ADR 0014)", () => {
   });
 });
 
+describe("远程播放页: 标记已看/未看 (条目级与单文件级)", () => {
+  test("页面包含条目级与文件级切换按钮、文案、样式与 POST /playback 调用", () => {
+    const html = renderLanPlayerPage("tok");
+    // 条目级按钮挂在 watch-actions 里, 文件级按钮在 file-actions 里
+    expect(html).toContain('toggleBtn.id = "watch-toggle-btn";');
+    expect(html).toContain("file-watch-btn");
+    expect(html).toContain("btn btn-ghost btn-compact");
+    expect(html).toContain(".btn-compact {");
+    expect(html).toContain(".watch-toggle-btn.is-on");
+    expect(html).toContain(".file-watch-btn.is-on");
+    // 文案: 单文件/多文件, 已看/未看
+    expect(html).toContain("全部标记已看");
+    expect(html).toContain("全部标记未看");
+    expect(html).toContain("标记已看");
+    expect(html).toContain("标记未看");
+    // 实现函数与状态同步
+    expect(html).toContain("function markPlaybackDuration(file)");
+    expect(html).toContain("function markPlaybackState(file, watched)");
+    expect(html).toContain("function itemWatchToggleLabel(files, watched)");
+    expect(html).toContain("function fileWatchToggleLabel(file)");
+    expect(html).toContain("function markPlaybackFile(file, watched)");
+    expect(html).toContain("function toggleFileWatched(file, watched)");
+    expect(html).toContain("function toggleItemWatched(watched)");
+    expect(html).toContain("Promise.all(detailInfo.files.slice().map(function (file)");
+    expect(html).toContain("updateDetailPlaybackUi();");
+    // 文件级按钮刷新: 文案 + 按下态
+    expect(html).toContain('row.querySelector(".file-watch-btn")');
+    expect(html).toContain("fileWatchToggleLabel(file)");
+    // 主播放按钮仍在最前: watch-actions 里 toggle 在 copy 之前, 且 toggle 不抢在首个播放按钮前
+    const watchStart = html.indexOf("function renderWatchActions()");
+    const watchEnd = html.indexOf("function renderFileRow(file)", watchStart);
+    const watchCode = html.slice(watchStart, watchEnd);
+    expect(watchCode.indexOf("box.appendChild(toggleBtn)")).toBeGreaterThan(watchCode.indexOf("box.appendChild(actionButton"));
+    expect(watchCode.indexOf("box.appendChild(copyAllBtn)")).toBeGreaterThan(watchCode.indexOf("box.appendChild(toggleBtn)"));
+    // 文件行操作区顺序: 播放 -> 标记 -> 复制直链
+    const rowStart = html.indexOf("function renderFileRow(file)");
+    const rowCode = html.slice(rowStart, html.indexOf("function renderDetail(item, files)", rowStart));
+    expect(rowCode.indexOf("actions.appendChild(playBtn)")).toBeLessThan(rowCode.indexOf("actions.appendChild(watchBtn)"));
+    expect(rowCode.indexOf("actions.appendChild(watchBtn)")).toBeLessThan(rowCode.indexOf("actions.appendChild(copyBtn)"));
+    // 当前播放文件标记时同步节流基线, 避免旧 seek/保存定时器覆盖
+    expect(html).toContain("if (playbackState.file && Number(playbackState.file.id) === Number(file.id))");
+    expect(html).toContain("playbackState.lastSavedFinished = state.finished;");
+    // 页面不引外网资源
+    expect(html).not.toContain("http://");
+    expect(html).not.toContain("https://");
+  });
+
+  test("markPlaybackState 纯逻辑: 时长优先级/未知回退 1/已看未看 payload", () => {
+    const html = renderLanPlayerPage("tok");
+    const start = html.indexOf("  function markPlaybackDuration(file) {");
+    const end = html.indexOf("  function markPlaybackFile(file, watched) {", start);
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const code = html.slice(start, end);
+    const factory = new Function(
+      code +
+        "\nreturn { markPlaybackDuration, markPlaybackState, itemWatchToggleLabel, fileWatchToggleLabel };",
+    );
+    const api = factory() as {
+      markPlaybackDuration: (file: unknown) => number;
+      markPlaybackState: (file: unknown, watched: boolean) => { positionSec: number; durationSec: number; finished: boolean };
+      itemWatchToggleLabel: (files: unknown[], watched: boolean) => string;
+      fileWatchToggleLabel: (file: unknown) => string;
+    };
+
+    // 优先 file.durationSec (即使已有 progress.durationSec)
+    expect(api.markPlaybackDuration({ id: 1, durationSec: 30, progress: { durationSec: 20 } })).toBe(30);
+    // 没有 file.durationSec 用 progress.durationSec
+    expect(api.markPlaybackDuration({ id: 1, durationSec: null, progress: { durationSec: 12 } })).toBe(12);
+    // 都没有/非法时回退 1 (>0), 保证 buildPlaybackPayload 合法
+    expect(api.markPlaybackDuration({ id: 1, durationSec: null, progress: null })).toBe(1);
+    expect(api.markPlaybackDuration({ id: 1, durationSec: 0, progress: { durationSec: -3 } })).toBe(1);
+    expect(api.markPlaybackDuration({ id: 1, durationSec: "abc", progress: { durationSec: Number.NaN } })).toBe(1);
+
+    // 标记已看: position=duration, finished=true
+    expect(api.markPlaybackState({ id: 1, durationSec: 30 }, true)).toEqual({
+      positionSec: 30,
+      durationSec: 30,
+      finished: true,
+    });
+    // 未知时长: 仍发合法 durationSec=1, 位置=1
+    expect(api.markPlaybackState({ id: 1, durationSec: null, progress: null }, true)).toEqual({
+      positionSec: 1,
+      durationSec: 1,
+      finished: true,
+    });
+    // 标记未看: position=0, finished=false
+    expect(api.markPlaybackState({ id: 1, durationSec: 30 }, false)).toEqual({
+      positionSec: 0,
+      durationSec: 30,
+      finished: false,
+    });
+
+    // 条目级文案: 单文件不带「全部」, 多文件带「全部」
+    expect(api.itemWatchToggleLabel([{ id: 1 }], false)).toBe("标记已看");
+    expect(api.itemWatchToggleLabel([{ id: 1 }], true)).toBe("标记未看");
+    expect(api.itemWatchToggleLabel([{ id: 1 }, { id: 2 }], false)).toBe("全部标记已看");
+    expect(api.itemWatchToggleLabel([{ id: 1 }, { id: 2 }], true)).toBe("全部标记未看");
+    // 文件级文案按该文件自己的 finished 状态
+    expect(api.fileWatchToggleLabel({ id: 1, progress: null })).toBe("标记已看");
+    expect(api.fileWatchToggleLabel({ id: 1, progress: { finished: false } })).toBe("标记已看");
+    expect(api.fileWatchToggleLabel({ id: 1, progress: { finished: true } })).toBe("标记未看");
+  });
+});
+
 describe("安卓选源增量字段 (阶段 1): buildFilePlaybackMeta", () => {
   const probe = parseFfprobeJson(
     JSON.stringify({
