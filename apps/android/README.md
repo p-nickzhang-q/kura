@@ -1,4 +1,4 @@
-# Kura Android（原生 App；当前发布基线 v0.6.84）
+# Kura Android（原生 App；当前发布基线 v0.6.84+688）
 
 面向局域网播放的 Kura 原生安卓客户端：**Kotlin + Jetpack Compose + libVLC（VLC/FFmpeg）原生播放内核**，
 UI 对照电脑端内嵌手机网页版（`packages/core/src/lan.ts`）的深色设计，不是 WebView 套壳。
@@ -41,15 +41,20 @@ cd apps/android
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-### 当前发布包（Android 专用 v0.6.84+687，ADR 0027）
+### 当前发布包（Android 专用 v0.6.84+688，ADR 0027）
 
-- 长期 release 签名（非 debuggable）正式包，`versionCode=687`、`versionName=0.6.84`；
+- 长期 release 签名（非 debuggable）正式包，`versionCode=688`、`versionName=0.6.84`；
   包名 `com.kura.remote`，`minSdk 26`、`targetSdk 35`，ABI `arm64-v8a` + `armeabi-v7a`，
   v2/v3 签名验证通过；证书 SHA-256 `12c2ec1088e17df5e0183a215534f613a35c31a797f9ea52506063e22ff4e6a8`
   （与长期 release 证书一致），APK 约 54MB。
-- 发布 tag `v0.6.84+687`、资产名 `Kura-0.6.84-android.apk`，可覆盖 0.6.8x（含 0.6.82/0.6.83/0.6.84）安装。
-- 这是**安卓专用更新**：`+687` 只用于 Android 更新检查的 versionCode tie-break（versionName 仍为 0.6.84）；
-  桌面端/CLI/网页版/Docker 仍为 v0.6.84，不变。`v0.6.84+686`、`v0.6.84+685` 是更早的安卓专用包（已被 `+687` 替代 latest）。
+- 发布 tag `v0.6.84+688`、资产名 `Kura-0.6.84-android.apk`，可覆盖 0.6.8x（含 0.6.82/0.6.83/0.6.84）安装。
+- 这是**安卓专用更新**：`+688` 只用于 Android 更新检查的 versionCode tie-break（versionName 仍为 0.6.84）；
+  桌面端/CLI/网页版/Docker 仍为 v0.6.84，不变。`v0.6.84+687`、`v0.6.84+686`、`v0.6.84+685` 是更早的安卓专用包（已被 `+688` 替代 latest）。
+- `+688` 统一筛选候选上限：安卓 App 和远程 `/lan` 从 80 调整为 **200**，与管理端一致
+  （演员/标签/片商/厂牌/系列/导演各维度按条数倒序取前 200 个；候选计数、筛选逻辑、媒体库筛选不变；
+   「搜候选」只在候选内搜索）。修复演员筛选中部分演员在远程/安卓看不到的问题。
+  更新检查：`v0.6.84+688` > `687`，已安装 `+686`/`+687`（带 `%2B` 链接兼容）的 App 内检查更新可正常下载覆盖安装；
+  0.6.84/684 或更早旧 APK 及 `+685` 的旧校验仍只指到 Releases 页，需手动安装一次（同签名可覆盖）。
 - `+687` 新增媒体库筛选（对齐网页 `/lan`：多库下拉栏/全部库、可移除媒体库 chip、标题/计数/空态/切回全部库、
   列表带 `libraryId`、facets 仍全库；旧服务端无 `/api/libraries` 自动隐藏库栏不崩）。
   更新检查：`v0.6.84+687` > `686`，已安装 `+686` 的 App 内检查更新可正常下载覆盖安装；0.6.84/684 或更早旧 APK 及 `+685`
@@ -85,7 +90,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
   $ANDROID_HOME/build-tools/35.0.0/zipalign -c -v 4 app/build/outputs/apk/release/app-release.apk
   ```
 
-- `versionCode` 随版本递增（当前 `687`，对应 `versionName 0.6.84` / 安卓专用 tag `v0.6.84+687`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
+- `versionCode` 随版本递增（当前 `688`，对应 `versionName 0.6.84` / 安卓专用 tag `v0.6.84+688`）；以后每次发布必须先递增 `versionCode` 才能覆盖安装。
 
 APK 信息：包名 `com.kura.remote`，应用名 `Kura`，`minSdk 26`，`compileSdk/targetSdk 35`，
 启动 Activity `com.kura.remote.MainActivity`，无 ActionBar、深色主题、edge-to-edge，
