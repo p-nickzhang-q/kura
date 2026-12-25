@@ -5109,7 +5109,7 @@ svg { display: block; flex: none; }
     state.facetsLoading = true;
     state.facetsError = "";
     if (!filterPanel.hidden) renderFilterPanel();
-    fetchApi("/api/facets?limit=80").then(function (data) {
+    fetchApi("/api/facets?limit=200").then(function (data) {
       state.facets = data;
     }).catch(function (err) {
       state.facetsError = err && err.message ? err.message : String(err);

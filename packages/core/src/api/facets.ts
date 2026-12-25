@@ -4,9 +4,7 @@
 import type { Runtime } from "../runtime";
 import { itemFacets } from "../tasks/scrape";
 import type { JsonValue } from "./types";
-
-const LAN_FACETS_DEFAULT_LIMIT = 80;
-const LAN_FACETS_MAX_LIMIT = 200;
+import { LAN_FACETS_DEFAULT_LIMIT, LAN_FACETS_MAX_LIMIT } from "./items";
 
 function clampFacetLimit(value: unknown, fallback: number, min: number, max: number): number {
   if (value === null || value === undefined || String(value).trim() === "") return fallback;
@@ -20,7 +18,7 @@ export interface FacetsApiInput {
   libraryId?: number;
 }
 
-/** GET /api/facets 的 service: limit 收在 1..200, 缺省 80。 */
+/** GET /api/facets 的 service: limit 收在 1..200, 缺省 200 (与管理端一致)。 */
 export function facetsApi(rt: Runtime, input: FacetsApiInput = {}): JsonValue {
   const limit = clampFacetLimit(input.limit, LAN_FACETS_DEFAULT_LIMIT, 1, LAN_FACETS_MAX_LIMIT);
   const libraryId = typeof input.libraryId === "number" && Number.isSafeInteger(input.libraryId)

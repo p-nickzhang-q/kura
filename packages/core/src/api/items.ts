@@ -28,7 +28,7 @@ export const LAN_FILTER_VALUE_MAX = 200;
 export const LAN_UNTYPED_FILTER = "__untyped__";
 /** 页面上这一组的显示标签。 */
 export const LAN_UNTYPED_LABEL = "影视";
-export const LAN_FACETS_DEFAULT_LIMIT = 80;
+export const LAN_FACETS_DEFAULT_LIMIT = 200;
 export const LAN_FACETS_MAX_LIMIT = 200;
 
 /** 手机端 /api/items 的筛选参数: 与电脑端 listItems/countItems 同一套口径。 */

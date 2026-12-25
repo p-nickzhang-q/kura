@@ -105,7 +105,7 @@ class KuraApi(private val config: ServerConfig) {
         return parseLibrariesJson(text)
     }
 
-    fun fetchFacets(limit: Int = 80): Facets {
+    fun fetchFacets(limit: Int = 200): Facets {
         val text = request("GET", "/api/facets?limit=$limit")
         val json = parseJson(text)
         return parseFacets(json) ?: throw ApiException(

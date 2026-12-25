@@ -562,7 +562,8 @@ describe("手机页筛选参数与只读查询", () => {
       "cracked",
     ]));
     expect(listLanFacets(rt, new URLSearchParams("limit=9999")).limit).toBe(200);
-    expect(listLanFacets(rt, new URLSearchParams("limit=bad")).limit).toBe(80);
+    expect(listLanFacets(rt, new URLSearchParams("limit=bad")).limit).toBe(200);
+    expect(listLanFacets(rt, new URLSearchParams("limit=80")).limit).toBe(80);
   });
 
   test("筛选后的列表与 total 复用 core 口径 (标签 AND / 演员 OR / 单值 / 收藏 / 状态)", async () => {

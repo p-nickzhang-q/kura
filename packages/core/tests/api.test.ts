@@ -115,15 +115,16 @@ describe("api service 层: 条目 / facets / capabilities", () => {
     }
   });
 
-  test("facetsApi 与旧 query 适配同形; limit 收在 1..200 缺省 80", () => {
+  test("facetsApi 与旧 query 适配同形; limit 收在 1..200 缺省 200", () => {
     const viaApi = facetsApi(rt, { limit: 2 }) as unknown as { limit: number; type: unknown[] };
     expect(viaApi.limit).toBe(2);
     expect(Array.isArray(viaApi.type)).toBe(true);
     expect((facetsApi(rt, { limit: 9999 }) as unknown as { limit: number }).limit).toBe(200);
-    expect((facetsApi(rt, { limit: Number.NaN }) as unknown as { limit: number }).limit).toBe(80);
+    expect((facetsApi(rt, { limit: Number.NaN }) as unknown as { limit: number }).limit).toBe(200);
     expect(listLanFacets(rt, new URLSearchParams("limit=9999"))).toEqual(facetsApi(rt, { limit: 9999 }));
     expect(facetsApiFromQuery(rt, new URLSearchParams("limit=bad"))).toEqual(facetsApi(rt, { limit: undefined }));
-    expect((listLanFacets(rt) as unknown as { limit: number }).limit).toBe(80);
+    expect((listLanFacets(rt) as unknown as { limit: number }).limit).toBe(200);
+    expect((facetsApi(rt, { limit: 80 }) as unknown as { limit: number }).limit).toBe(80);
   });
 
   test("capabilitiesApi: 桌面直接回 transcodeCapabilities(), 服务端额外声明 revealInFolder:false", () => {

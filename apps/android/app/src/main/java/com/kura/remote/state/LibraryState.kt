@@ -127,7 +127,7 @@ class LibraryState(private val app: AppState) {
         facetsError = ""
         scope.launch {
             try {
-                val result = withContext(Dispatchers.IO) { KuraApi(cfg).fetchFacets(80) }
+                val result = withContext(Dispatchers.IO) { KuraApi(cfg).fetchFacets(200) }
                 facets = result
                 facetsError = ""
                 connected = true

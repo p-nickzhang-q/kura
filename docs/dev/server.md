@@ -111,7 +111,7 @@ TMDB、图片下载）都按**同一套**代理解析：
 | GET/HEAD | `/api/items` | 条目列表（筛选/分页/封面/播放聚合；支持 `libraryId` 按库过滤；与桌面 LAN 同形 JSON） |
 | GET/HEAD | `/api/libraries` | LAN 选库用最小库列表（`id`/`name`/`domain`/`sortOrder?`，不含 `root`；服务端管理面同路径优先返回更完整库数组） |
 | GET/HEAD | `/api/item?key=` | 条目详情 + 文件列表 + 探测编码 + 进度 |
-| GET/HEAD | `/api/facets` | 筛选候选值（limit 1..200，默认 80） |
+| GET/HEAD | `/api/facets` | 筛选候选值（limit 1..200，默认 200，与桌面管理端一致） |
 | GET/HEAD | `/api/capabilities` | 宿主能力；见下「能力位」 |
 | GET/HEAD | `/image?key=&kind=cover\|panorama`（别名 `/api/image`） | 封面/展开图（ETag/304/Last-Modified；服务端额外提供 `/api/image` 别名） |
 | GET/HEAD | `/video/:fileId` | 已登记视频文件流（Range/If-Range/ETag/If-None-Match/304/416 与桌面完全一致） |
