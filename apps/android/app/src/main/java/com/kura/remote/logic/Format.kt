@@ -108,7 +108,8 @@ object Format {
         if (progress == null) return ""
         val duration = progress.durationSec
         if (progress.finished) {
-            return if (duration.isFinite() && duration > 0) "已看 · 共 ${formatTime(duration)}" else "已看"
+            // 未知时长标记已看时 payload 回退 durationSec=1, 不要把 00:01 当成真实总时长展示。
+            return if (duration.isFinite() && duration > 1) "已看 · 共 ${formatTime(duration)}" else "已看"
         }
         val position = progress.positionSec
         if (!position.isFinite() || position < 1) return ""

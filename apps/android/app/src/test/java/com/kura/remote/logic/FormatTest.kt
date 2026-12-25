@@ -71,6 +71,9 @@ class FormatTest {
         assertEquals("", Format.progressSummaryText(null))
         assertEquals("", Format.progressSummaryText(PlaybackProgress(0.5, 100.0, false, 1)))
         assertEquals("已看", Format.progressSummaryText(PlaybackProgress(100.0, 0.0, true, 1)))
+        // 未知时长标记已看回退 1s: 不把 00:01 当真实总时长展示
+        assertEquals("已看", Format.progressSummaryText(PlaybackProgress(1.0, 1.0, true, 1)))
+        assertEquals("已看", Format.progressSummaryText(PlaybackProgress(1.0, Double.NaN, true, 1)))
         assertEquals("已看 · 共 10:00", Format.progressSummaryText(PlaybackProgress(600.0, 600.0, true, 1)))
         assertEquals("看到 02:00 / 20% · 共 10:00", Format.progressSummaryText(PlaybackProgress(120.0, 600.0, false, 1)))
         assertEquals("看到 00:05", Format.progressSummaryText(PlaybackProgress(5.0, 0.0, false, 1)))

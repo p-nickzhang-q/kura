@@ -69,6 +69,13 @@ fun DetailScreen(app: AppState, detail: DetailState, onBack: () -> Unit) {
     val activity = remember(context) { context.findActivity() }
     val controller = remember(detail.key) { PlayerController(context, activity, app, detail) }
 
+    DisposableEffect(detail, controller) {
+        detail.onPlaybackMarked = { fileId, progress ->
+            controller.syncManualMarkedProgress(fileId, progress)
+        }
+        onDispose { detail.onPlaybackMarked = null }
+    }
+
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, controller) {
         val observer = LifecycleEventObserver { _, event ->
@@ -333,6 +340,17 @@ private fun DetailBody(
                         height = 48.dp,
                     )
                 }
+                val itemWatched = item.watched == true
+                KuraButton(
+                    text = PlaybackLogic.itemWatchToggleLabel(files, itemWatched),
+                    onClick = { detail.markItemWatched(!itemWatched) },
+                    primary = false,
+                    icon = KuraIconKind.Check,
+                    modifier = Modifier.fillMaxWidth(),
+                    height = 48.dp,
+                    active = itemWatched,
+                    stateDescription = if (itemWatched) "已看" else "未看",
+                )
                 KuraButton(
                     text = "复制直链给 VLC / MX",
                     onClick = {
@@ -458,6 +476,9 @@ private fun DetailBody(
                                     copyToClipboard(context, url, "已复制直链，可粘贴到 VLC / MX")
                                 }
                             },
+                            onToggleWatched = {
+                                detail.markFileWatched(file.id, file.progress?.finished != true)
+                            },
                         )
                     }
                 }
@@ -472,6 +493,7 @@ private fun FileRow(
     controller: PlayerController,
     onPlay: () -> Unit,
     onCopy: () -> Unit,
+    onToggleWatched: () -> Unit,
 ) {
     val shape = RoundedCornerShape(16.dp)
     val progress = file.progress
@@ -575,24 +597,38 @@ private fun FileRow(
             }
         }
         Spacer(Modifier.height(12.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            KuraButton(
-                text = PlaybackLogic.fileRowButtonLabel(progress),
-                onClick = onPlay,
-                primary = true,
-                icon = KuraIconKind.Play,
-                modifier = Modifier.weight(1f),
-                height = 44.dp,
-            )
+        // 窄屏下三按钮并排会把「标记已看」挤成省略号: 播放/标记一行, 复制直链单独一行。
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val fileWatched = progress?.finished == true
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                KuraButton(
+                    text = PlaybackLogic.fileRowButtonLabel(progress),
+                    onClick = onPlay,
+                    primary = true,
+                    icon = KuraIconKind.Play,
+                    modifier = Modifier.weight(1f),
+                    height = 44.dp,
+                )
+                KuraButton(
+                    text = PlaybackLogic.fileWatchToggleLabel(progress),
+                    onClick = onToggleWatched,
+                    primary = false,
+                    icon = KuraIconKind.Check,
+                    modifier = Modifier.weight(1f),
+                    height = 44.dp,
+                    active = fileWatched,
+                    stateDescription = if (fileWatched) "已看" else "未看",
+                )
+            }
             KuraButton(
                 text = "复制直链",
                 onClick = onCopy,
                 primary = false,
                 icon = KuraIconKind.Link,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxWidth(),
                 height = 44.dp,
             )
         }

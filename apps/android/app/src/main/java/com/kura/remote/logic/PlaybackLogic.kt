@@ -253,6 +253,74 @@ object PlaybackLogic {
         return PlaybackPayload(fileId, position, durationSec, finished)
     }
 
+    /**
+     * 手动标记已看/未看用的时长: 优先 /api/item 的 file.durationSec, 其次已有进度,
+     * 最后回退 1 秒 (只要求 >0, 与网页 markPlaybackDuration 同口径)。
+     */
+    fun markPlaybackDuration(file: MediaFile): Double {
+        val fileDuration = file.durationSec
+        if (fileDuration != null && fileDuration.isFinite() && fileDuration > 0) return fileDuration
+        val progressDuration = file.progress?.durationSec
+        if (progressDuration != null && progressDuration.isFinite() && progressDuration > 0) return progressDuration
+        return 1.0
+    }
+
+    /**
+     * 构造手动标记已看/未看的进度值: 已看=时长+finished=true; 未看=0+finished=false。
+     * 复用 buildPlaybackPayload 校验 fileId>0 / duration>0 / position 钳制; 非法返回 null。
+     */
+    fun markPlaybackState(file: MediaFile, watched: Boolean): PlaybackPayload? {
+        val duration = markPlaybackDuration(file)
+        val position = if (watched) duration else 0.0
+        return buildPlaybackPayload(file.id, position, duration, watched)
+    }
+
+    /** 条目级已看/未看切换文案 (与网页 itemWatchToggleLabel 完全一致)。 */
+    fun itemWatchToggleLabel(files: List<MediaFile>, watched: Boolean): String {
+        val multiple = files.size > 1
+        return if (watched) {
+            if (multiple) "全部标记未看" else "标记未看"
+        } else {
+            if (multiple) "全部标记已看" else "标记已看"
+        }
+    }
+
+    /** 文件行已看/未看切换文案。 */
+    fun fileWatchToggleLabel(progress: PlaybackProgress?): String =
+        if (progress?.finished == true) "标记未看" else "标记已看"
+
+    /** 手动标记后要写入播放器节流基线的值; 只对当前活动且匹配 fileId 的文件生效。 */
+    data class ManualMarkBaseline(
+        val lastSavedPos: Double,
+        val lastSavedFinished: Boolean,
+        val lastSaveAt: Long,
+        val resetFinishedOnStart: Boolean,
+        val manualFinishedOverride: Boolean,
+    )
+
+    /**
+     * 手动标记后同步播放器节流基线 (不打断播放/不 seek):
+     * 标记值作为最近保存值, resetFinishedOnStart 置 false, 并记下本次会话的手动 finished 覆盖。
+     */
+    fun syncManualMarkBaseline(
+        markedPositionSec: Double,
+        markedFinished: Boolean,
+        nowMs: Long,
+    ): ManualMarkBaseline = ManualMarkBaseline(
+        lastSavedPos = markedPositionSec,
+        lastSavedFinished = markedFinished,
+        lastSaveAt = nowMs,
+        resetFinishedOnStart = false,
+        manualFinishedOverride = markedFinished,
+    )
+
+    /**
+     * 手动标记优先于本次播放会话里的自动保存: finished 与本会话手动覆盖冲突时抑制保存,
+     * 避免定时/seek/暂停用旧 finished=false 或当前播放位置把手动已看覆盖掉。
+     */
+    fun shouldSuppressSaveForManualMark(manualFinishedOverride: Boolean?, finished: Boolean): Boolean =
+        manualFinishedOverride != null && manualFinishedOverride != finished
+
     /** 本次是否值得发一次进度: 强制 / finished 变化 / 位置变化 >= 2s。 */
     fun shouldSaveProgress(
         lastSavedPos: Double?,

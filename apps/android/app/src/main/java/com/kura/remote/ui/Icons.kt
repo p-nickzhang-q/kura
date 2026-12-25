@@ -19,7 +19,7 @@ import androidx.compose.ui.unit.dp
 /** 自绘图标 (24x24 网格), 避免额外下载 material-icons 依赖, 线条与网页内联 SVG 对齐。 */
 enum class KuraIconKind {
     Search, Filter, Refresh, Settings, Back, Play, Pause, Back10, Forward10,
-    Fullscreen, Link, Film, Close, External, Rotate, Info,
+    Fullscreen, Link, Film, Close, External, Rotate, Info, Check,
 }
 
 @Composable
@@ -145,6 +145,9 @@ private fun DrawScope.drawKuraIcon(kind: KuraIconKind, tint: Color) {
             drawCircle(tint, radius = 8.5f * u, center = p(12f, 12f), style = strokeStyle)
             drawCircle(tint, radius = 1.05f * u, center = p(12f, 8.2f))
             line(12f, 11.2f, 12f, 16.4f)
+        }
+        KuraIconKind.Check -> {
+            poly(5f, 12.5f, 10f, 17.5f, 19f, 7f)
         }
     }
 }

@@ -36,6 +36,8 @@ class DetailState(private val app: AppState, val key: String) {
     var error by mutableStateOf<String?>(null)
     /** /api/capabilities; 旧端没有 hls 字段时 hls=null。失败为 null 不阻断详情。 */
     var capabilities by mutableStateOf<ServerCapabilities?>(null)
+    /** 手动标记已看/未看时同步当前播放器节流基线 (详情页的 PlayerController 注册; 只对活动匹配文件生效)。 */
+    var onPlaybackMarked: ((fileId: Int, progress: PlaybackProgress) -> Unit)? = null
 
     private var loadSeq = 0
     // 单调递增的本地时间戳: 手机与电脑时钟有偏差时也能保证乐观更新不被旧值覆盖。
@@ -131,6 +133,46 @@ class DetailState(private val app: AppState, val key: String) {
             } catch (_: Exception) {
                 // 静默: 进度保存失败不能影响播放
             }
+        }
+    }
+
+    /**
+     * 手动标记单个文件已看/未看: 先构造标记进度 (未知时长回退 1s), 乐观更新本地 + 同步播放器基线,
+     * 再独立异步 POST /playback; 失败静默并保留乐观结果, 不阻断其他文件。
+     */
+    fun markFileWatched(fileId: Int, watched: Boolean) {
+        val cfg = app.config ?: return
+        val file = files.firstOrNull { it.id == fileId } ?: return
+        val payload = PlaybackLogic.markPlaybackState(file, watched) ?: return
+        val localStamp = maxOf(System.currentTimeMillis(), maxUpdatedAt + 1)
+        val localProgress = PlaybackProgress(
+            positionSec = payload.positionSec,
+            durationSec = payload.durationSec,
+            finished = payload.finished,
+            updatedAt = localStamp,
+        )
+        applyProgressLocal(fileId, localProgress)
+        onPlaybackMarked?.invoke(fileId, localProgress)
+        app.scope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { KuraApi(cfg).postPlayback(payload) }
+                if (result != null) applyProgressLocal(fileId, result)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // 静默: 单个文件标记失败不能阻断其他文件或播放
+            }
+        }
+    }
+
+    /**
+     * 手动标记条目所有文件已看/未看: 逐文件独立提交 /playback,
+     * 一个失败不阻断其它 (与网页 toggleItemWatched 同口径)。
+     */
+    fun markItemWatched(watched: Boolean) {
+        val snapshot = files.toList()
+        for (file in snapshot) {
+            markFileWatched(file.id, watched)
         }
     }
 

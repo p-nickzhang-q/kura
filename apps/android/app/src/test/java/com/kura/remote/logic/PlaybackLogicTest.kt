@@ -186,6 +186,111 @@ class PlaybackLogicTest {
     }
 
     @Test
+    fun markPlaybackDurationFallbackOrder() {
+        val base = file(1, null)
+        assertEquals(
+            720.0,
+            PlaybackLogic.markPlaybackDuration(
+                base.copy(durationSec = 720.0, progress = PlaybackProgress(10.0, 500.0, false, 1)),
+            ),
+            0.0,
+        )
+        val progressOnly = PlaybackProgress(10.0, 500.0, false, 1)
+        assertEquals(500.0, PlaybackLogic.markPlaybackDuration(base.copy(durationSec = null, progress = progressOnly)), 0.0)
+        assertEquals(500.0, PlaybackLogic.markPlaybackDuration(base.copy(durationSec = 0.0, progress = progressOnly)), 0.0)
+        assertEquals(500.0, PlaybackLogic.markPlaybackDuration(base.copy(durationSec = -1.0, progress = progressOnly)), 0.0)
+        assertEquals(500.0, PlaybackLogic.markPlaybackDuration(base.copy(durationSec = Double.NaN, progress = progressOnly)), 0.0)
+        assertEquals(
+            500.0,
+            PlaybackLogic.markPlaybackDuration(base.copy(durationSec = Double.POSITIVE_INFINITY, progress = progressOnly)),
+            0.0,
+        )
+        assertEquals(1.0, PlaybackLogic.markPlaybackDuration(base.copy(durationSec = null, progress = null)), 0.0)
+        assertEquals(
+            1.0,
+            PlaybackLogic.markPlaybackDuration(
+                base.copy(durationSec = -5.0, progress = PlaybackProgress(10.0, 0.0, false, 1)),
+            ),
+            0.0,
+        )
+        assertEquals(
+            1.0,
+            PlaybackLogic.markPlaybackDuration(
+                base.copy(durationSec = Double.NaN, progress = PlaybackProgress(10.0, Double.NaN, false, 1)),
+            ),
+            0.0,
+        )
+    }
+
+    @Test
+    fun markPlaybackStateBuildsWatchedAndUnwatchedPayloads() {
+        val known = file(7, null).copy(durationSec = 600.0)
+        val watched = PlaybackLogic.markPlaybackState(known, true)!!
+        assertEquals(7, watched.fileId)
+        assertEquals(600.0, watched.positionSec, 0.0)
+        assertEquals(600.0, watched.durationSec, 0.0)
+        assertTrue(watched.finished)
+        val unwatched = PlaybackLogic.markPlaybackState(known, false)!!
+        assertEquals(7, unwatched.fileId)
+        assertEquals(0.0, unwatched.positionSec, 0.0)
+        assertEquals(600.0, unwatched.durationSec, 0.0)
+        assertFalse(unwatched.finished)
+        // file.durationSec 缺失时用已有进度时长
+        val fromProgress = file(8, PlaybackProgress(10.0, 300.0, false, 1)).copy(durationSec = null)
+        assertEquals(300.0, PlaybackLogic.markPlaybackState(fromProgress, true)!!.positionSec, 0.0)
+        // 未知时长回退 1s; 展示层不能把 1s 当真实总时长显示 00:01
+        val unknown = file(9, null).copy(durationSec = null)
+        val unknownWatched = PlaybackLogic.markPlaybackState(unknown, true)!!
+        assertEquals(1.0, unknownWatched.durationSec, 0.0)
+        assertEquals(1.0, unknownWatched.positionSec, 0.0)
+        assertTrue(unknownWatched.finished)
+        assertEquals(
+            "已看",
+            Format.progressSummaryText(
+                PlaybackProgress(unknownWatched.positionSec, unknownWatched.durationSec, true, 1),
+            ),
+        )
+        // 非法 fileId 仍由 buildPlaybackPayload 拒绝
+        assertNull(PlaybackLogic.markPlaybackState(unknown.copy(id = 0), true))
+    }
+
+    @Test
+    fun manualWatchToggleLabelsMatchWeb() {
+        val one = listOf(file(1, null))
+        val two = listOf(file(1, null), file(2, null))
+        assertEquals("标记未看", PlaybackLogic.itemWatchToggleLabel(one, true))
+        assertEquals("标记已看", PlaybackLogic.itemWatchToggleLabel(one, false))
+        assertEquals("全部标记未看", PlaybackLogic.itemWatchToggleLabel(two, true))
+        assertEquals("全部标记已看", PlaybackLogic.itemWatchToggleLabel(two, false))
+        assertEquals("标记已看", PlaybackLogic.itemWatchToggleLabel(emptyList(), false))
+        assertEquals("标记未看", PlaybackLogic.fileWatchToggleLabel(PlaybackProgress(600.0, 600.0, true, 1)))
+        assertEquals("标记已看", PlaybackLogic.fileWatchToggleLabel(PlaybackProgress(10.0, 600.0, false, 1)))
+        assertEquals("标记已看", PlaybackLogic.fileWatchToggleLabel(null))
+    }
+
+    @Test
+    fun manualMarkSyncsBaselineAndSuppressesConflictingSaves() {
+        val baseline = PlaybackLogic.syncManualMarkBaseline(600.0, true, nowMs = 1234L)
+        assertEquals(600.0, baseline.lastSavedPos, 0.0)
+        assertTrue(baseline.lastSavedFinished)
+        assertEquals(1234L, baseline.lastSaveAt)
+        assertFalse(baseline.resetFinishedOnStart)
+        assertTrue(baseline.manualFinishedOverride)
+        val unwatched = PlaybackLogic.syncManualMarkBaseline(0.0, false, nowMs = 99L)
+        assertEquals(0.0, unwatched.lastSavedPos, 0.0)
+        assertFalse(unwatched.lastSavedFinished)
+        assertFalse(unwatched.resetFinishedOnStart)
+        assertFalse(unwatched.manualFinishedOverride)
+        // 手动标记优先: 冲突的自动保存被抑制, 一致或未手动标记时照常保存
+        assertTrue(PlaybackLogic.shouldSuppressSaveForManualMark(true, false))
+        assertFalse(PlaybackLogic.shouldSuppressSaveForManualMark(true, true))
+        assertTrue(PlaybackLogic.shouldSuppressSaveForManualMark(false, true))
+        assertFalse(PlaybackLogic.shouldSuppressSaveForManualMark(false, false))
+        assertFalse(PlaybackLogic.shouldSuppressSaveForManualMark(null, true))
+        assertFalse(PlaybackLogic.shouldSuppressSaveForManualMark(null, false))
+    }
+
+    @Test
     fun mainActionLabel() {
         assertEquals("继续播放 02:00", PlaybackLogic.mainActionLabel(false, ResumeInfo(1, 120.0, 600.0, 1)))
         assertEquals("重新播放", PlaybackLogic.mainActionLabel(true, null))

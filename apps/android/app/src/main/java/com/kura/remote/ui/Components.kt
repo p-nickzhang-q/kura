@@ -39,6 +39,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -181,17 +183,42 @@ fun KuraButton(
     enabled: Boolean = true,
     icon: KuraIconKind? = null,
     height: Dp = 44.dp,
+    /** 次要按钮的已看/已选状态视觉区分 (is-on 等价)。 */
+    active: Boolean = false,
+    /** 无障碍切换状态 (aria-pressed 等价); null 不声明。 */
+    stateDescription: String? = null,
 ) {
     val shape = RoundedCornerShape(12.dp)
-    val background = if (primary) KuraColors.Accent else Color(0x0DF4F6FA)
-    val borderColor = if (primary) Color.Transparent else KuraColors.Line
-    val contentColor = if (primary) KuraColors.Ink else KuraColors.Text
+    val activeBackground = KuraColors.Ok.copy(alpha = 0.14f)
+    val activeBorder = KuraColors.Ok.copy(alpha = 0.42f)
+    val background = when {
+        primary -> KuraColors.Accent
+        active -> activeBackground
+        else -> Color(0x0DF4F6FA)
+    }
+    val borderColor = when {
+        primary -> Color.Transparent
+        active -> activeBorder
+        else -> KuraColors.Line
+    }
+    val contentColor = when {
+        primary -> KuraColors.Ink
+        active -> KuraColors.Ok
+        else -> KuraColors.Text
+    }
     Row(
         modifier = modifier
             .height(height)
             .clip(shape)
             .background(if (enabled) background else background.copy(alpha = 0.55f))
             .border(1.dp, borderColor, shape)
+            .then(
+                if (stateDescription != null) {
+                    Modifier.semantics { this.stateDescription = stateDescription }
+                } else {
+                    Modifier
+                },
+            )
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 14.dp),
         horizontalArrangement = Arrangement.Center,

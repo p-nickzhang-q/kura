@@ -17,6 +17,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.kura.remote.AppState
 import com.kura.remote.data.KuraApi
 import com.kura.remote.data.MediaFile
+import com.kura.remote.data.PlaybackProgress
 import com.kura.remote.data.ServerCapabilities
 import com.kura.remote.data.ServerConfig
 import com.kura.remote.data.ServerPlaybackInfo
@@ -184,6 +185,10 @@ class PlayerController(
     private var lastSavedFinished: Boolean? = null
     private var lastSaveAt = 0L
     private var resetFinishedOnStart = false
+    // 本次播放会话中手动标记的 finished 覆盖 (null = 无手动覆盖): 冲突的自动保存一律抑制,
+    // 避免手动已看被下一次定时/seek/暂停保存用旧 finished=false 覆盖。
+    private var manualFinishedOverride: Boolean? = null
+    private var manualOverrideBeforeStop: Boolean? = null
     private var seekSaveJob: Job? = null
     private var autoHideJob: Job? = null
     private var hudFadeJob: Job? = null
@@ -565,6 +570,27 @@ class PlayerController(
 
     /* ---------- 播放会话 ---------- */
 
+    /**
+     * 详情页手动标记当前活动文件已看/未看后调用: 只同步节流基线, 不打断播放/不 seek;
+     * 若标记的不是当前活动文件或当前未在跟踪进度则忽略。
+     */
+    fun syncManualMarkedProgress(fileId: Int, progress: PlaybackProgress) {
+        val active = activeFile ?: return
+        if (!tracking || active.id != fileId) return
+        seekSaveJob?.cancel()
+        seekSaveJob = null
+        val baseline = PlaybackLogic.syncManualMarkBaseline(
+            markedPositionSec = progress.positionSec,
+            markedFinished = progress.finished,
+            nowMs = System.currentTimeMillis(),
+        )
+        lastSavedPos = baseline.lastSavedPos
+        lastSavedFinished = baseline.lastSavedFinished
+        lastSaveAt = baseline.lastSaveAt
+        resetFinishedOnStart = baseline.resetFinishedOnStart
+        manualFinishedOverride = baseline.manualFinishedOverride
+    }
+
     /** 从详情主按钮/文件行启动某个文件; 先保存上一个文件进度再切换。 */
     fun playFile(file: MediaFile, startSec: Double = 0.0) {
         beginNewPlayback(
@@ -850,7 +876,9 @@ class PlayerController(
         lastSavedPos = null
         lastSavedFinished = null
         lastSaveAt = System.currentTimeMillis()
-        resetFinishedOnStart = resetOverride ?: (file.progress?.finished == true && start <= 0.0)
+        // 手动标记优先: 已手动标记时不让「从头重播清已看」在源切换/生命周期恢复时推翻它。
+        resetFinishedOnStart = (resetOverride ?: (file.progress?.finished == true && start <= 0.0)) &&
+            manualFinishedOverride == null
         controlsHidden = false
         showControls()
 
@@ -1696,6 +1724,10 @@ class PlayerController(
         if (!pos.isFinite() || pos < 0) pos = 0.0
         pos = pos.coerceIn(0.0, duration)
         val finishedFlag = PlaybackLogic.resolveFinished(pos, duration, finished)
+        if (PlaybackLogic.shouldSuppressSaveForManualMark(manualFinishedOverride, finishedFlag)) {
+            lastSaveAt = System.currentTimeMillis()
+            return false
+        }
         if (!PlaybackLogic.shouldSaveProgress(lastSavedPos, lastSavedFinished, pos, finishedFlag, force)) {
             return false
         }
@@ -1728,6 +1760,7 @@ class PlayerController(
         lastSavedPos = null
         lastSavedFinished = null
         resetFinishedOnStart = false
+        manualFinishedOverride = null
     }
 
     /** 从头重播已看文件: 源可播放后立刻保存 position=0, finished=false, 清掉「已看」。 */
@@ -1786,6 +1819,7 @@ class PlayerController(
         flushProgress(force = true)
         resumePositionAfterStop = captureSwitchPosition()
         wasPlayingBeforeStop = !ended && playIntent && errorMessage == null
+        manualOverrideBeforeStop = manualFinishedOverride
         stopProgressTracking()
         clearPlaybackInfo()
         clearAutoHide()
@@ -1804,6 +1838,8 @@ class PlayerController(
         if (!releasedByStop) return
         releasedByStop = false
         cancelPendingSeek()
+        manualFinishedOverride = manualOverrideBeforeStop
+        manualOverrideBeforeStop = null
         val file = activeFile ?: return
         if (detail.item == null) return
         val keepDur = durationSec
