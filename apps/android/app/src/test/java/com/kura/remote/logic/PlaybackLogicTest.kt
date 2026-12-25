@@ -281,10 +281,10 @@ class PlaybackLogicTest {
         assertFalse(unwatched.lastSavedFinished)
         assertFalse(unwatched.resetFinishedOnStart)
         assertFalse(unwatched.manualFinishedOverride)
-        // 手动标记优先: 冲突的自动保存被抑制, 一致或未手动标记时照常保存
+        // 只保护手动已看不被旧 finished=false 覆盖; 手动未看不压制自动保存 (看完仍会自动已看)
         assertTrue(PlaybackLogic.shouldSuppressSaveForManualMark(true, false))
         assertFalse(PlaybackLogic.shouldSuppressSaveForManualMark(true, true))
-        assertTrue(PlaybackLogic.shouldSuppressSaveForManualMark(false, true))
+        assertFalse(PlaybackLogic.shouldSuppressSaveForManualMark(false, true))
         assertFalse(PlaybackLogic.shouldSuppressSaveForManualMark(false, false))
         assertFalse(PlaybackLogic.shouldSuppressSaveForManualMark(null, true))
         assertFalse(PlaybackLogic.shouldSuppressSaveForManualMark(null, false))

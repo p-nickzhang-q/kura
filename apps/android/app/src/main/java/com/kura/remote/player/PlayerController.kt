@@ -185,8 +185,8 @@ class PlayerController(
     private var lastSavedFinished: Boolean? = null
     private var lastSaveAt = 0L
     private var resetFinishedOnStart = false
-    // 本次播放会话中手动标记的 finished 覆盖 (null = 无手动覆盖): 冲突的自动保存一律抑制,
-    // 避免手动已看被下一次定时/seek/暂停保存用旧 finished=false 覆盖。
+    // 本次播放会话中手动标记的 finished 覆盖 (null = 无手动覆盖): 只保护手动已看 (true),
+    // 避免被下一次定时/seek/暂停保存用旧 finished=false 覆盖; 手动未看不压制自动已看。
     private var manualFinishedOverride: Boolean? = null
     private var manualOverrideBeforeStop: Boolean? = null
     private var seekSaveJob: Job? = null
@@ -1735,6 +1735,8 @@ class PlayerController(
         lastSavedFinished = finishedFlag
         lastSaveAt = System.currentTimeMillis()
         detail.postProgress(file.id, pos, duration, finishedFlag)
+        // 自动 finished=true 保存通过后清除手动覆盖, 避免影响后续重播/生命周期恢复。
+        if (finishedFlag) manualFinishedOverride = null
         return true
     }
 

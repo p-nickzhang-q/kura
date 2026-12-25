@@ -300,7 +300,7 @@ object PlaybackLogic {
 
     /**
      * 手动标记后同步播放器节流基线 (不打断播放/不 seek):
-     * 标记值作为最近保存值, resetFinishedOnStart 置 false, 并记下本次会话的手动 finished 覆盖。
+     * 标记值作为最近保存值, resetFinishedOnStart 置 false; 手动已看时记下本次会话的 finished 覆盖。
      */
     fun syncManualMarkBaseline(
         markedPositionSec: Double,
@@ -315,11 +315,11 @@ object PlaybackLogic {
     )
 
     /**
-     * 手动标记优先于本次播放会话里的自动保存: finished 与本会话手动覆盖冲突时抑制保存,
-     * 避免定时/seek/暂停用旧 finished=false 或当前播放位置把手动已看覆盖掉。
+     * 只保护手动「标记已看」不被本次会话后续旧 finished=false 保存覆盖 (定时/seek/暂停);
+     * 手动「未看」不压制自动保存, 继续播放到 95%/播完时仍会自动标记已看。
      */
     fun shouldSuppressSaveForManualMark(manualFinishedOverride: Boolean?, finished: Boolean): Boolean =
-        manualFinishedOverride != null && manualFinishedOverride != finished
+        manualFinishedOverride == true && !finished
 
     /** 本次是否值得发一次进度: 强制 / finished 变化 / 位置变化 >= 2s。 */
     fun shouldSaveProgress(
