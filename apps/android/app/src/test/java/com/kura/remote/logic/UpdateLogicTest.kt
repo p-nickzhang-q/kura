@@ -75,6 +75,53 @@ class UpdateLogicTest {
     }
 
     @Test
+    fun githubEncodedPlusInReleaseDownloadUrlIsAcceptedStrictly() {
+        val encoded = "https://github.com/p-nickzhang-q/kura/releases/download/v0.6.84%2B686/Kura-0.6.84-android.apk"
+        val lower = "https://github.com/p-nickzhang-q/kura/releases/download/v0.6.84%2b686/Kura-0.6.84-android.apk"
+        val literal = "https://github.com/p-nickzhang-q/kura/releases/download/v0.6.84+686/Kura-0.6.84-android.apk"
+        assertTrue(UpdateUrls.isValidReleaseAssetUrl(encoded, "Kura-0.6.84-android.apk"))
+        assertTrue(UpdateUrls.isValidReleaseAssetUrl(lower, "Kura-0.6.84-android.apk"))
+        assertTrue(UpdateUrls.isValidReleaseAssetUrl(literal, "Kura-0.6.84-android.apk"))
+        assertTrue(UpdateUrls.isAllowedExternalUrl(encoded))
+        assertEquals(encoded, UpdateUrls.buildDownloadUrl(encoded, UpdateDownloadSource.GITHUB_OFFICIAL))
+        val proxy = UpdateUrls.buildDownloadUrl(encoded, UpdateDownloadSource.GH_PROXY)
+        assertNotNull(proxy)
+        assertEquals("https://gh-proxy.com/$encoded", proxy)
+        assertTrue(UpdateUrls.isAllowedExternalUrl(proxy!!))
+        val fast = UpdateUrls.buildDownloadUrl(encoded, UpdateDownloadSource.GHFAST)
+        assertNotNull(fast)
+        assertTrue(UpdateUrls.isAllowedExternalUrl(fast!!))
+        assertTrue(UpdateUrls.isAllowedExternalUrl("https://github.com/p-nickzhang-q/kura/releases/tag/v0.6.84%2B686"))
+        // encoded 资产能被 pickApkAsset 选中, expectedName 仍严格匹配
+        val asset = UpdateAsset("Kura-0.6.84-android.apk", encoded, 51_000_000)
+        assertEquals(
+            asset,
+            pickApkAsset(listOf(UpdateAsset("other.txt", "$literal.x", 1), asset), listOf("arm64-v8a")),
+        )
+        assertFalse(UpdateUrls.isValidReleaseAssetUrl(encoded, "Kura-0.6.84-android-arm64-v8a.apk"))
+        // 归一化只认 %2B/%2b, 其它百分号编码一律拒绝
+        assertEquals("https://x/v0.6.84+686/a.apk", decodeGitHubPlus("https://x/v0.6.84%2B686/a.apk"))
+        assertEquals("https://x/v0.6.84+686/a.apk", decodeGitHubPlus("https://x/v0.6.84%2b686/a.apk"))
+        val badEncoded = listOf(
+            "https://github.com/p-nickzhang-q/kura/releases/download/v0.6.84%2f686/Kura-0.6.84-android.apk",
+            "https://github.com/p-nickzhang-q/kura/releases/download/v0.6.84%252B686/Kura-0.6.84-android.apk",
+            "https://github.com/p-nickzhang-q/kura/releases/download/v0.6.84%2B686/Kura-0.6.84-android.apk?token=1",
+            "https://github.com/p-nickzhang-q/kura/releases/download/..%2f/../Kura-0.6.84-android.apk",
+            "https://github.com/p-nickzhang-q/kura/releases/download/v0.6.84%2B%2F686/Kura-0.6.84-android.apk",
+            "https://github.com/p-nickzhang-q/kura/releases/download/v0.6.84%2B686/Kura-0.6.84-android.apk%00",
+            "https://evil.example/p-nickzhang-q/kura/releases/download/v0.6.84%2B686/Kura-0.6.84-android.apk",
+        )
+        for (url in badEncoded) {
+            assertFalse("应拒绝: $url", UpdateUrls.isValidReleaseAssetUrl(url))
+            assertFalse("应拒绝: $url", UpdateUrls.isAllowedExternalUrl(url))
+            assertNull("应拒绝: $url", UpdateUrls.buildDownloadUrl(url, UpdateDownloadSource.GITHUB_OFFICIAL))
+        }
+        assertNull(decodeGitHubPlus("https://x/%2f"))
+        assertNull(decodeGitHubPlus("https://x/%"))
+        assertNull(decodeGitHubPlus("https://x/%2"))
+    }
+
+    @Test
     fun versionComparisonUsesVersionCodeOnlyAsTieBreak() {
         assertTrue(isUpdateAvailable(SemVer(0, 6, 77), null, SemVer(0, 6, 76), 676))
         assertTrue(isUpdateAvailable(SemVer(0, 6, 77), 660, SemVer(0, 6, 76), 676))

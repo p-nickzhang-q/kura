@@ -113,6 +113,8 @@ ABI `arm64-v8a` + `armeabi-v7a`（libVLC 原生库压缩打包，debug APK 约 5
 - **Android APK 资产命名约定**：Release 需上传 `Kura-<version>-android.apk`（通用）或
   `Kura-<version>-android-<abi>.apk`（`arm64-v8a` / `armeabi-v7a` / `x86_64` / `x86` / `universal`），
   且 asset URL 必须是 `https://github.com/p-nickzhang-q/kura/releases/download/<tag>/<同名文件>`。
+  GitHub API 会把 tag 里的 `+` 编码成 `%2B`（如 `v0.6.84%2B686`）：校验时仅兼容 `%2B`/`%2b` 并解码为 `+`，
+  其它任何百分号编码（`%2f`/`%3A`/`%252B`/编码 query 等）仍然一律拒绝。
   App 按 `Build.SUPPORTED_ABIS` 选匹配架构，其次通用包；无匹配/无 APK/链接不合规时明确说明原因，
   不提供下载按钮，改为「打开 Releases 页面」。
 - 下载源明确可选：**GitHub 官方直链 / 国内公益加速 `gh-proxy.com` / 备用 `ghfast.top`**。

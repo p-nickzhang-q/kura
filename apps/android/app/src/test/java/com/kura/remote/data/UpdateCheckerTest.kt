@@ -82,6 +82,25 @@ class UpdateCheckerTest {
     }
 
     @Test
+    fun githubEncodedPlusAssetUrlStillPicksDownloadableApk() = runBlocking {
+        val encoded = "https://github.com/p-nickzhang-q/kura/releases/download/v0.6.84%2B686/Kura-0.6.84-android.apk"
+        val json = releaseJson(
+            tag = "v0.6.84+686",
+            htmlUrl = "https://github.com/p-nickzhang-q/kura/releases/tag/v0.6.84%2B686",
+            assets = listOf(Triple("Kura-0.6.84-android.apk", encoded, 51_000_000L)),
+        )
+        val result = UpdateChecker(client = FakeClient { UpdateHttpResponse.Ok(200, json) })
+            .check(current.copy(versionName = "0.6.84", versionCode = 685))
+        assertTrue(result is UpdateCheckResult.Available)
+        val available = result as UpdateCheckResult.Available
+        assertEquals("0.6.84", available.latestVersion)
+        assertEquals(686, available.latestVersionCode)
+        assertEquals(encoded, available.asset?.downloadUrl)
+        assertNull(available.assetMissingMessage)
+        assertEquals("https://github.com/p-nickzhang-q/kura/releases/tag/v0.6.84%2B686", available.releaseUrl)
+    }
+
+    @Test
     fun sameVersionIsUpToDateAndUsesVersionCodeAsTieBreak() = runBlocking {
         val same = UpdateChecker(client = FakeClient { UpdateHttpResponse.Ok(200, releaseJson(tag = "v0.6.76")) })
             .check(current)

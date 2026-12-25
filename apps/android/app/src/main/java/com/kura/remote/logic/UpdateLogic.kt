@@ -242,7 +242,8 @@ object UpdateUrls {
     }
 
     fun isValidReleasePageUrl(url: String): Boolean {
-        val uri = strictHttps(url) ?: return false
+        val normalized = decodeGitHubPlus(url) ?: return false
+        val uri = strictHttps(normalized) ?: return false
         if (uri.host != "github.com") return false
         return RELEASE_PAGE_PATH.matches(uri.rawPath.orEmpty())
     }
@@ -252,7 +253,9 @@ object UpdateUrls {
 
     /** 只接受 GitHub 官方 release download 路径下、文件名与资产名一致的 Kura Android APK。 */
     fun isValidReleaseAssetUrl(url: String, expectedName: String? = null): Boolean {
-        val uri = strictHttps(url) ?: return false
+        // GitHub API 会把 tag 里的 `+` 编码成 `%2B`; 只归一化这一种编码, 其它 `%XX` 仍由 strictHttps 拒绝。
+        val normalized = decodeGitHubPlus(url) ?: return false
+        val uri = strictHttps(normalized) ?: return false
         if (uri.host != "github.com") return false
         val match = ASSET_PATH.matchEntire(uri.rawPath.orEmpty()) ?: return false
         val fileName = match.groupValues[2]
@@ -278,7 +281,9 @@ object UpdateUrls {
     }
 
     private fun mirrorTarget(url: String): String? {
-        val uri = strictHttps(url) ?: return null
+        // 镜像路径直拼官方 URL, 可能带 GitHub 的 `%2B` tag 编码; 同样只归一化这一种编码。
+        val normalized = decodeGitHubPlus(url) ?: return null
+        val uri = strictHttps(normalized) ?: return null
         val host = uri.host ?: return null
         if (host !in ALLOWED_MIRROR_HOSTS) return null
         val path = uri.rawPath.orEmpty()
@@ -306,6 +311,31 @@ object UpdateUrls {
             UpdateDownloadSource.GHFAST -> buildMirrorUrl(GHFAST_PREFIX, assetUrl)
         }
     }
+}
+
+/**
+ * 只解码 GitHub Release 对 tag/路径中 `+` 的百分号编码 (`%2B` / `%2b`);
+ * 其它任何 `%` 编码 (如 `%2f`、`%252B`) 一律返回 null, 交给调用方拒绝。
+ */
+internal fun decodeGitHubPlus(raw: String): String? {
+    if (raw.indexOf('%') < 0) return raw
+    val out = StringBuilder(raw.length)
+    var i = 0
+    while (i < raw.length) {
+        val ch = raw[i]
+        if (ch == '%') {
+            if (i + 2 < raw.length && raw[i + 1] == '2' && (raw[i + 2] == 'B' || raw[i + 2] == 'b')) {
+                out.append('+')
+                i += 3
+            } else {
+                return null
+            }
+        } else {
+            out.append(ch)
+            i += 1
+        }
+    }
+    return out.toString()
 }
 
 private fun normalizeAbi(raw: String): String = when (raw.trim().lowercase()) {
