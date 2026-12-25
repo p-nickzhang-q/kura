@@ -59,6 +59,7 @@ describe("服务端 P4 安全头与脱敏", () => {
     await mkdir(join(webDir, "assets"), { recursive: true });
     await writeFile(join(webDir, "index.html"), '<!doctype html><html><body><div id="app"></div></body></html>');
     await writeFile(join(webDir, "assets", "index-test.js"), 'console.log("shell");');
+    await writeFile(join(webDir, "favicon.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
     info = await startKuraServer(rt, { token: TOKEN, version: VERSION, port: 0, host: "127.0.0.1", webDir });
     base = `http://127.0.0.1:${info.port}`;
   });
@@ -77,6 +78,9 @@ describe("服务端 P4 安全头与脱敏", () => {
       ["/assets/index-test.js"],
       ["/assets/missing.js"],
       ["/assets/..%2Findex.html"],
+      ["/favicon.png"],
+      ["/favicon.ico"],
+      ["/apple-touch-icon.png"],
       ["/icons/icon-192.png"],
       ["/sw.js"],
       ["/"],

@@ -3013,18 +3013,14 @@ svg { display: block; flex: none; }
   gap: 28px;
 }
 .brand { display: flex; align-items: center; gap: 12px; padding: 0 4px; }
+/* 品牌块直接用现有 Kura 图标 (/icons/icon-192.png, 公开 PWA 资产), 不再用字母占位 */
 .brand-mark {
   width: 40px;
   height: 40px;
   border-radius: 12px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--accent);
-  color: var(--ink);
-  font-family: var(--font-display);
-  font-size: 22px;
-  font-weight: 700;
+  display: block;
+  object-fit: cover;
+  background: var(--surface-2);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 20px rgba(124, 150, 255, 0.25);
   flex: none;
 }
@@ -3819,7 +3815,7 @@ svg { display: block; flex: none; }
     margin-bottom: 16px;
   }
   .m-brand { display: flex; align-items: center; gap: 12px; grid-area: brand; min-width: 0; }
-  .m-brand .brand-mark { width: 36px; height: 36px; border-radius: 10px; font-size: 19px; }
+  .m-brand .brand-mark { width: 36px; height: 36px; border-radius: 10px; }
   .m-brand-title { font-family: var(--font-display); font-size: 20px; font-weight: 700; line-height: 1.1; }
   .m-status { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; margin-top: 4px; }
   .m-status .dot { width: 6px; height: 6px; box-shadow: none; }
@@ -3920,7 +3916,7 @@ svg { display: block; flex: none; }
 <div class="shell" id="list-view">
   <aside class="rail">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">K</span>
+      <img class="brand-mark" src="/icons/icon-192.png" width="40" height="40" alt="" aria-hidden="true">
       <div>
         <div class="brand-title">Kura</div>
         <div class="brand-sub">远程播放</div>
@@ -3936,7 +3932,7 @@ svg { display: block; flex: none; }
   <main class="content">
     <header class="topbar">
       <div class="m-brand">
-        <span class="brand-mark" aria-hidden="true">K</span>
+        <img class="brand-mark" src="/icons/icon-192.png" width="36" height="36" alt="" aria-hidden="true">
         <div>
           <div class="m-brand-title">Kura</div>
           <div class="m-status"><span class="dot" aria-hidden="true"></span> 局域网已连接</div>

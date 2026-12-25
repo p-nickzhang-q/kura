@@ -32,6 +32,7 @@ RUN pnpm install --frozen-lockfile --ignore-scripts --filter @kura/server... --f
 COPY packages/core/src packages/core/src
 COPY packages/server/src packages/server/src
 COPY apps/desktop/index.html apps/desktop/index.html
+COPY apps/desktop/public apps/desktop/public
 COPY apps/desktop/vite.config.ts apps/desktop/vite.config.ts
 COPY apps/desktop/tsconfig.json apps/desktop/tsconfig.json
 COPY apps/desktop/src apps/desktop/src

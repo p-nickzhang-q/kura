@@ -6,6 +6,12 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: kura-res: kura-file:"
     />
+    <meta name="theme-color" content="#090B0F" />
+    <!-- 复用仓库现有的 Kura 应用图标 (apps/desktop/public 由 Vite 拷进 dist 根):
+         相对路径让 Electron 的 loadFile 与浏览器 http://host/ 两种加载方式都能找到。 -->
+    <link rel="icon" href="./favicon.ico" sizes="any" />
+    <link rel="icon" type="image/png" sizes="512x512" href="./favicon.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
     <title>Kura</title>
   </head>
   <body>

@@ -2348,6 +2348,14 @@ describe("PWA: 图标、manifest 与公开静态路由", () => {
     expect(html).toContain('<meta name="apple-mobile-web-app-title" content="Kura">');
     expect(html).toContain('<link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">');
     expect(html).toContain('<link rel="apple-touch-icon" href="/apple-touch-icon.png">');
+    // 品牌块用现有 Kura 图标 (桌面 rail 与移动 m-brand 两处), 不再用字母 K 占位
+    expect((html.match(/class="brand-mark"/g) ?? []).length).toBe(2);
+    expect(html).toContain('<img class="brand-mark" src="/icons/icon-192.png" width="40" height="40" alt="" aria-hidden="true">');
+    expect(html).toContain('<img class="brand-mark" src="/icons/icon-192.png" width="36" height="36" alt="" aria-hidden="true">');
+    expect(html).not.toContain('<span class="brand-mark"');
+    expect(html).not.toContain('>K</span>');
+    // 图标来自公开 PWA 资产 (无外网资源)
+    expect(html).toContain(".m-brand .brand-mark { width: 36px; height: 36px; border-radius: 10px; }");
     // 没有旧的空 data: icon 占位
     expect(html).not.toContain('rel="icon" href="data:,"');
     // standalone 样式与安全上下文判断

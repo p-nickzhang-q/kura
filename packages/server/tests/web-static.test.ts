@@ -11,6 +11,8 @@ import { startKuraServer } from "../src/server";
  * 规则:
  *  - `/` / `/index.html` / `/assets/*` 是公开的应用外壳 (不含库数据, 让浏览器能显示
  *    「缺少/无效 token」提示), `/assets/*` 只按精确路径读文件、禁止穿越;
+ *  - 根级 favicon / apple-touch-icon 按精确文件名白名单公开 (浏览器取 favicon 不带 token),
+ *    其它根文件仍不暴露;
  *  - 所有数据路由 (`/api/*` 等) 与 LAN 播放页 `/lan` 仍然先鉴权, 无/错 token 一律 404;
  *  - PWA 公开资产 (`/icons/*`、`/sw.js`) 与 `/healthz` 保持既有公开行为。
  */
@@ -28,8 +30,12 @@ describe("服务端 P3: 静态托管 / token / LAN 页新路径", () => {
   let info: Awaited<ReturnType<typeof startKuraServer>>;
   let base: string;
   const indexHtml =
-    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><script type="module" crossorigin src="./assets/index-abc123.js"></script>' +
+    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><link rel="icon" href="./favicon.png">' +
+    '<link rel="icon" href="./favicon.ico"><link rel="apple-touch-icon" href="./apple-touch-icon.png">' +
+    '<script type="module" crossorigin src="./assets/index-abc123.js"></script>' +
     '<link rel="stylesheet" crossorigin href="./assets/index-abc123.css"></head><body><div id="app"></div></body></html>';
+  const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const icoBytes = Buffer.from([0x00, 0x00, 0x01, 0x00, 0x01, 0x00]);
 
   beforeEach(async () => {
     root = await mkdtemp(join(tmpdir(), "kura-server-web-"));
@@ -39,6 +45,9 @@ describe("服务端 P3: 静态托管 / token / LAN 页新路径", () => {
     await writeFile(join(webDir, "index.html"), indexHtml);
     await writeFile(join(webDir, "assets", "index-abc123.js"), 'console.log("kura-ui");');
     await writeFile(join(webDir, "assets", "index-abc123.css"), "body{color:#fff}");
+    await writeFile(join(webDir, "favicon.png"), Buffer.concat([pngMagic, Buffer.from("fake-png-body")]));
+    await writeFile(join(webDir, "favicon.ico"), icoBytes);
+    await writeFile(join(webDir, "apple-touch-icon.png"), Buffer.concat([pngMagic, Buffer.from("fake-touch-body")]));
     await writeFile(join(webDir, "secret.txt"), "not-an-asset");
     const outside = join(root, "outside.js");
     await writeFile(outside, "outside-secret");
@@ -63,6 +72,9 @@ describe("服务端 P3: 静态托管 / token / LAN 页新路径", () => {
       const html = await res.text();
       expect(html).toContain('<div id="app"></div>');
       expect(html).toContain("./assets/index-abc123.js");
+      expect(html).toContain('href="./favicon.png"');
+      expect(html).toContain('href="./favicon.ico"');
+      expect(html).toContain('href="./apple-touch-icon.png"');
       expect(html).not.toContain(TOKEN);
     }
     const head = await fetch(`${base}/`, { method: "HEAD" });
@@ -94,8 +106,53 @@ describe("服务端 P3: 静态托管 / token / LAN 页新路径", () => {
     expect((await fetch(`${base}/assets/%2e%2e%2fsecret.txt`)).status).toBe(404);
     expect((await fetch(`${base}/assets/escape.js`)).status).toBe(404);
     expect((await fetch(`${base}/assets/index-abc123.js`, { method: "POST" })).status).toBe(405);
-    // 只有 assets 目录里的文件能经静态路由读, webDir 根下其它文件不暴露
-    expect((await fetch(`${base}/secret.txt`)).status).toBe(404);
+  });
+
+  test("根级 favicon 白名单无 token 可取、类型正确; 其它根文件与未知路径仍 404", async () => {
+    const cases: [string, string, string][] = [
+      ["/favicon.png", "image/png", "fake-png-body"],
+      ["/favicon.ico", "image/x-icon", ""],
+      ["/apple-touch-icon.png", "image/png", "fake-touch-body"],
+    ];
+    for (const [route, contentType, marker] of cases) {
+      const res = await fetch(`${base}${route}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe(contentType);
+      expect(res.headers.get("cache-control")).toBe("public, max-age=86400");
+      expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+      const body = Buffer.from(await res.arrayBuffer());
+      expect(body.byteLength).toBe(Number(res.headers.get("content-length")));
+      expect(body.byteLength).toBeGreaterThan(0);
+      if (marker) expect(body.toString("utf8")).toContain(marker);
+      expect(body.toString("utf8")).not.toContain(TOKEN);
+
+      const head = await fetch(`${base}${route}`, { method: "HEAD" });
+      expect(head.status).toBe(200);
+      expect(head.headers.get("content-type")).toBe(contentType);
+      expect(Number(head.headers.get("content-length"))).toBe(body.byteLength);
+      expect((await head.arrayBuffer()).byteLength).toBe(0);
+
+      const post = await fetch(`${base}${route}`, { method: "POST" });
+      expect(post.status).toBe(405);
+      expect(post.headers.get("allow")).toBe("GET, HEAD");
+    }
+
+    // 白名单只认精确文件名: 根下其它文件、相似名、目录枚举与穿越一律不暴露
+    for (const route of [
+      "/secret.txt",
+      "/favicon.png.bak",
+      "/favicon-192.png",
+      "/favicon.ico/extra",
+      "/apple-touch-icon.png/extra",
+    ]) {
+      const res = await fetch(`${base}${route}`);
+      expect(res.status).toBe(404);
+      const text = await res.text();
+      expect(text).not.toContain("fake-png-body");
+      expect(text).not.toContain("not-an-asset");
+    }
+    expect((await fetch(`${base}/assets/..%2Ffavicon.png`)).status).toBe(404);
   });
 
   test("数据路由与 LAN 页仍先鉴权: 无/错 token 一律 404; 正确 token 正常", async () => {
