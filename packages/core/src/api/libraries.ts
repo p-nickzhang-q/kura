@@ -49,6 +49,19 @@ export interface LibraryListInput {
   reachTimeoutMs?: number;
 }
 
+/**
+ * LAN 播放页只读库列表: 只暴露选库所需的最小字段, 不含 root/template/密钥。
+ * 顺序与 `listLibraries` 一致 (sort_order 优先, 否则按名字)。
+ */
+export function lanLibrariesApi(rt: Runtime): JsonValue {
+  return listLibraries(rt.db).map((library) => ({
+    id: library.id,
+    name: library.name,
+    domain: library.domain,
+    ...(typeof library.sortOrder === "number" ? { sortOrder: library.sortOrder } : {}),
+  })) as unknown as JsonValue;
+}
+
 /** `library:list` / `GET /api/libraries`: 库列表 + rootMissing (盘没插/未挂载)。 */
 export async function libraryListApi(rt: Runtime, input: LibraryListInput = {}): Promise<JsonValue> {
   const libraries = listLibraries(rt.db);

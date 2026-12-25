@@ -108,7 +108,8 @@ TMDB、图片下载）都按**同一套**代理解析：
 | GET/HEAD | `/lan`、`/lan/` | 内联 LAN 播放页（需 token；manifest 链接含当前 token）；桌面内嵌 LAN 仍在 `/` |
 | GET | `/manifest.webmanifest` | PWA manifest（`start_url=/lan?token=...`；需鉴权） |
 | GET/HEAD | `/icons/icon-192.png`、`/icons/icon-512.png`、`/icons/icon-maskable-512.png`、`/apple-touch-icon.png`、`/sw.js` | 公开静态资产（不鉴权，仅固定路径） |
-| GET/HEAD | `/api/items` | 条目列表（筛选/分页/封面/播放聚合；与桌面 LAN 同形 JSON） |
+| GET/HEAD | `/api/items` | 条目列表（筛选/分页/封面/播放聚合；支持 `libraryId` 按库过滤；与桌面 LAN 同形 JSON） |
+| GET/HEAD | `/api/libraries` | LAN 选库用最小库列表（`id`/`name`/`domain`/`sortOrder?`，不含 `root`；服务端管理面同路径优先返回更完整库数组） |
 | GET/HEAD | `/api/item?key=` | 条目详情 + 文件列表 + 探测编码 + 进度 |
 | GET/HEAD | `/api/facets` | 筛选候选值（limit 1..200，默认 80） |
 | GET/HEAD | `/api/capabilities` | 宿主能力；见下「能力位」 |

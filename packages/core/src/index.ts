@@ -311,6 +311,7 @@ export {
   listItemsApiFromQuery,
   listLanItems,
   parseLanFilters,
+  parseLanLibraryId,
 } from "./api/items";
 export { facetsApi, facetsApiFromQuery, listLanFacets } from "./api/facets";
 export type { FacetsApiInput } from "./api/facets";
@@ -320,6 +321,7 @@ export type { CapabilitiesInput, ServerCapabilities } from "./api/capabilities";
 export { httpFor, sourcesFor, translatorFor, tmdbFor } from "./api/deps";
 export type { ApiDeps } from "./api/deps";
 export {
+  lanLibrariesApi,
   libraryAddApi,
   libraryCleanupApi,
   libraryListApi,

@@ -109,6 +109,7 @@ describe("服务端 HTTP: /healthz / token 门槛 / 只读播放", () => {
       ["/lan/"],
       ["/manifest.webmanifest"],
       ["/api/items"],
+      ["/api/libraries"],
       ["/api/item?key=ABC-001"],
       ["/api/facets"],
       ["/api/capabilities"],
@@ -340,6 +341,77 @@ describe("服务端 HTTP: /healthz / token 门槛 / 只读播放", () => {
     expect((await fetch(`${base}${auth(`/transcode/${fileId}?mode=weird`)}`)).status).toBe(400);
     expect((await fetch(`${base}${auth(`/hls/${fileId}/seg/abc.ts`)}`)).status).toBe(400);
     expect((await fetch(`${base}${auth("/hls/999999/index.m3u8")}`)).status).toBe(404);
+  });
+
+  test("按媒体库筛选: /api/libraries 与 /api/items?libraryId= 与桌面 LAN 同口径", async () => {
+    const libList = (await (await fetch(`${base}${auth("/api/libraries")}`)).json()) as {
+      id: number;
+      name: string;
+    }[];
+    expect(libList.length).toBe(1);
+    const first = libList[0]!;
+    expect(first.name).toBe("片库");
+
+    // 再建第二个库, 条目只在对应库出现; 多库条目在两库都出现
+    const movies2 = join(root, "movies2");
+    const lib2 = createLibrary(rt.db, { name: "片库2", root: movies2, domain: "av" });
+    rt.db.run("insert into items (number, content_type, title) values (?, 'censored', '片二')", ["BBB-001"]);
+    rt.db.run("insert into items (number, content_type, title) values (?, 'censored', '双库')", ["MMM-001"]);
+    rt.db.run(
+      "insert into media_files (path, library_id, number, size, mtime_ms) values (?, ?, ?, ?, ?)",
+      [join(movies2, "BBB-001", "BBB-001.mp4"), lib2.id, "BBB-001", 1024, 1],
+    );
+    rt.db.run(
+      "insert into media_files (path, library_id, number, size, mtime_ms) values (?, ?, ?, ?, ?)",
+      [join(root, "movies", "MMM-001", "MMM-001.mp4"), first.id, "MMM-001", 1024, 1],
+    );
+    rt.db.run(
+      "insert into media_files (path, library_id, number, size, mtime_ms) values (?, ?, ?, ?, ?)",
+      [join(movies2, "MMM-001", "MMM-001.mp4"), lib2.id, "MMM-001", 1024, 1],
+    );
+
+    const listFor = async (qs: string) => {
+      const res = await fetch(`${base}${auth(`/api/items?${qs}`)}`);
+      expect(res.status).toBe(200);
+      return (await res.json()) as { items: { key: string }[]; total: number };
+    };
+    const lib1Items = await listFor(`libraryId=${first.id}&limit=50`);
+    expect(lib1Items.total).toBe(2);
+    expect(lib1Items.items.map((item) => item.key).sort()).toEqual(["ABC-001", "MMM-001"]);
+    const lib2Items = await listFor(`libraryId=${lib2.id}&limit=50`);
+    expect(lib2Items.total).toBe(2);
+    expect(lib2Items.items.map((item) => item.key).sort()).toEqual(["BBB-001", "MMM-001"]);
+    // 非法 libraryId 忽略 -> 全部 3 条; 不会当成 q 搜索 (q 里搜不到 "libraryId=..." 之类)
+    const allItems = await listFor("libraryId=abc&limit=50");
+    expect(allItems.total).toBe(3);
+    const badZero = await listFor("libraryId=0&limit=50");
+    expect(badZero.total).toBe(3);
+    const qOnly = await listFor(`q=${encodeURIComponent("libraryId=3")}`);
+    expect(qOnly.total).toBe(0);
+    // 服务端 /api/libraries 仍是管理面完整数组 (含 id/name), 桌面内嵌 LAN 返回最小字段
+    const libsRes = await fetch(`${base}${auth("/api/libraries")}`);
+    const libs = (await libsRes.json()) as { id: number; name: string; root: string }[];
+    expect(libs.map((lib) => [lib.name, lib.id])).toEqual([
+      ["片库", first.id],
+      ["片库2", lib2.id],
+    ]);
+    expect(libs.every((lib) => typeof lib.root === "string")).toBe(true);
+
+    lanInfo = await startLanServer(rt, { token: lanToken, port: 48636, portAttempts: 1, host: "127.0.0.1" });
+    lanBase = `http://127.0.0.1:${lanInfo.port}`;
+    const desktopLibsRes = await fetch(`${lanBase}${auth("/api/libraries", lanToken)}`);
+    expect(desktopLibsRes.status).toBe(200);
+    const desktopLibs = (await desktopLibsRes.json()) as Record<string, unknown>[];
+    expect(desktopLibs.map((lib) => ({ id: lib.id, name: lib.name }))).toEqual(
+      libs.map((lib) => ({ id: lib.id, name: lib.name })),
+    );
+    expect(JSON.stringify(desktopLibs)).not.toContain("root");
+    expect(JSON.stringify(desktopLibs)).not.toContain("movies");
+    // 桌面内嵌 LAN 的 libraryId 过滤结果与服务端一致
+    const desktopLib2 = (await (
+      await fetch(`${lanBase}${auth(`/api/items?libraryId=${lib2.id}&limit=50`, lanToken)}`)
+    ).json()) as { items: { key: string }[]; total: number };
+    expect(desktopLib2).toEqual(lib2Items);
   });
 
   test("与桌面内嵌 LAN 对同一请求返回同形 JSON / 同样的 Range 与图片字节", async () => {

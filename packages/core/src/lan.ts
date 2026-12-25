@@ -128,6 +128,7 @@ import {
   transcodeCapabilities,
   listLanItems,
   listLanFacets,
+  lanLibrariesApi,
   getItemApi,
   listItemsApiFromQuery,
   facetsApiFromQuery,
@@ -1209,6 +1210,7 @@ export type LanRoute =
   | { name: "page" }
   | { name: "manifest" }
   | { name: "api-items" }
+  | { name: "api-libraries" }
   | { name: "api-item" }
   | { name: "api-facets" }
   | { name: "api-capabilities" }
@@ -1225,6 +1227,7 @@ export function classifyLanRoute(pathname: string): LanRoute {
   if (pathname === "/" || pathname === "/index.html") return { name: "page" };
   if (pathname === "/manifest.webmanifest") return { name: "manifest" };
   if (pathname === "/api/items") return { name: "api-items" };
+  if (pathname === "/api/libraries") return { name: "api-libraries" };
   if (pathname === "/api/item") return { name: "api-item" };
   if (pathname === "/api/facets") return { name: "api-facets" };
   if (pathname === "/api/capabilities") return { name: "api-capabilities" };
@@ -2673,6 +2676,10 @@ export async function handleKuraRequest(
     sendJson(res, 200, await listItemsApiFromQuery(rt, url.searchParams), head);
     return;
   }
+  if (route.name === "api-libraries") {
+    sendJson(res, 200, lanLibrariesApi(rt), head);
+    return;
+  }
   if (route.name === "api-item") {
     try {
       sendJson(res, 200, await getItemApi(rt, { key: url.searchParams.get("key") ?? "" }), head);
@@ -3093,6 +3100,26 @@ svg { display: block; flex: none; }
   background: rgba(244, 246, 250, 0.04);
 }
 .top-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.library-bar { display: flex; align-items: center; gap: 10px; margin: 0 0 16px; }
+.library-label { color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: 0.04em; white-space: nowrap; }
+.library-select {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(320px, 100%);
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  outline: none;
+  transition: border-color 180ms ease, background-color 180ms ease;
+}
+.library-select:hover { border-color: var(--line-strong); }
+.library-select:focus { border-color: rgba(124, 150, 255, 0.55); }
 .lib-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
 .eyebrow { color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: 0.08em; margin: 0 0 8px; }
 .lib-head h1 { font-family: var(--font-display); font-size: clamp(28px, 3vw, 36px); font-weight: 600; letter-spacing: -0.01em; line-height: 1.1; margin: 0; }
@@ -3824,6 +3851,8 @@ svg { display: block; flex: none; }
   .top-actions { display: contents; }
   #reload { grid-area: reload; }
   #filter-open { grid-area: filter; background: var(--surface); font-weight: 500; padding: 0 12px; }
+  .library-bar { margin-bottom: 12px; }
+  .library-select { flex: 1; max-width: none; font-size: 15px; }
   .m-chips { display: flex; gap: 8px; overflow-x: auto; margin: 0 -16px 16px; padding: 0 16px; scrollbar-width: none; }
   .m-chips::-webkit-scrollbar { display: none; }
   .m-chips .chip { flex: 0 0 auto; min-height: 40px; }
@@ -3955,6 +3984,11 @@ svg { display: block; flex: none; }
         </button>
       </div>
     </header>
+
+    <div id="library-bar" class="library-bar" hidden>
+      <label class="library-label" for="library-filter">媒体库</label>
+      <select id="library-filter" class="library-select" aria-label="媒体库"></select>
+    </div>
 
     <div id="quick-chips" class="m-chips" aria-label="快捷筛选"></div>
 
@@ -4178,6 +4212,8 @@ svg { display: block; flex: none; }
     offset: 0,
     limit: 24,
     q: "",
+    libraryId: "",
+    libraries: [],
     total: 0,
     libraryTotal: null,
     loading: false,
@@ -4200,6 +4236,8 @@ svg { display: block; flex: none; }
   var moreBtn = document.getElementById("more");
   var searchInput = document.getElementById("search-input");
   var activeFiltersEl = document.getElementById("active-filters");
+  var libraryBar = document.getElementById("library-bar");
+  var librarySelect = document.getElementById("library-filter");
   var filterOpenBtn = document.getElementById("filter-open");
   var filterCountEl = document.getElementById("filter-count");
   var filterPanel = document.getElementById("filter-panel");
@@ -4507,8 +4545,17 @@ svg { display: block; flex: none; }
   function renderEmpty(filtered) {
     var box = el("div", "empty");
     if (filtered) {
+      var onlyLibrary = Boolean(state.libraryId) && !state.q && activeFiltersCount() === 0;
       box.appendChild(el("h3", "", "没有符合条件的影片"));
-      box.appendChild(el("p", "", "试试移除筛选或换个关键词。"));
+      box.appendChild(el("p", "", onlyLibrary ? "当前媒体库里还没有影片，可以切换到「全部库」。" : "试试移除筛选或换个关键词。"));
+      if (state.libraryId) {
+        var allBtn = document.createElement("button");
+        allBtn.type = "button";
+        allBtn.className = "btn btn-ghost";
+        allBtn.textContent = "切回全部库";
+        allBtn.addEventListener("click", function () { applyLibraryFilter(""); });
+        box.appendChild(allBtn);
+      }
       var btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn btn-ghost";
@@ -4536,6 +4583,58 @@ svg { display: block; flex: none; }
     if (f.cracked) n++;
     if (f.missing) n++;
     return n;
+  }
+  function libraryNameFor(id) {
+    var libs = state.libraries || [];
+    for (var i = 0; i < libs.length; i++) {
+      if (String(libs[i].id) === String(id)) return libs[i].name;
+    }
+    return id ? ("库 " + id) : "";
+  }
+  function renderLibraryFilter() {
+    if (!libraryBar || !librarySelect) return;
+    var libs = state.libraries || [];
+    libraryBar.hidden = libs.length <= 1;
+    clear(librarySelect);
+    var all = document.createElement("option");
+    all.value = "";
+    all.textContent = "全部库";
+    librarySelect.appendChild(all);
+    libs.forEach(function (lib) {
+      var opt = document.createElement("option");
+      opt.value = String(lib.id);
+      opt.textContent = lib.name;
+      librarySelect.appendChild(opt);
+    });
+    var selected = state.libraryId ? String(state.libraryId) : "";
+    var known = false;
+    libs.forEach(function (lib) { if (String(lib.id) === selected) known = true; });
+    if (!known) selected = "";
+    state.libraryId = selected ? Number(selected) : "";
+    librarySelect.value = selected;
+    librarySelect.disabled = libs.length <= 1;
+  }
+  function loadLibraries() {
+    return fetchApi("/api/libraries").then(function (data) {
+      var list = Array.isArray(data) ? data : (data && Array.isArray(data.libraries) ? data.libraries : []);
+      var out = [];
+      var seen = {};
+      list.forEach(function (item) {
+        if (!item) return;
+        var id = Number(item.id);
+        if (!isFinite(id) || id <= 0 || Math.floor(id) !== id || seen[id]) return;
+        seen[id] = true;
+        var name = item.name === undefined || item.name === null ? "" : String(item.name).trim();
+        out.push({ id: id, name: name || ("库 " + id) });
+      });
+      state.libraries = out;
+      renderLibraryFilter();
+      renderActiveFilters();
+      updateHeader();
+    }).catch(function () {
+      state.libraries = [];
+      renderLibraryFilter();
+    });
   }
   function updateFilterButton() {
     var n = activeFiltersCount();
@@ -4596,7 +4695,7 @@ svg { display: block; flex: none; }
 
   function updateHeader() {
     var f = state.filters;
-    var title = "全部影片";
+    var title = state.libraryId ? libraryNameFor(state.libraryId) : "全部影片";
     if (f.favorite) title = "收藏";
     else if (f.cracked) title = "破解版";
     else if (f.missing) title = "缺封面";
@@ -4624,6 +4723,12 @@ svg { display: block; flex: none; }
     var chips = [];
     if (state.q) {
       chips.push({ label: "搜索: " + state.q, remove: function () { state.q = ""; searchInput.value = ""; } });
+    }
+    if (state.libraryId) {
+      chips.push({ label: "媒体库: " + libraryNameFor(state.libraryId), remove: function () {
+        state.libraryId = "";
+        if (librarySelect) librarySelect.value = "";
+      } });
     }
     if (f.type) chips.push({ label: "类型: " + typeLabel(f.type), remove: function () { f.type = ""; } });
     if (f.state) chips.push({ label: "状态: " + (STATE_LABEL[f.state] || f.state), remove: function () { f.state = ""; } });
@@ -4680,7 +4785,7 @@ svg { display: block; flex: none; }
       btn.addEventListener("click", onClick);
       railNav.appendChild(btn);
     }
-    addItem("全部影片", libraryTotal(), isAllFilters(f), "grid", function () { resetAll(); });
+    addItem("全部影片", libraryTotal(), isAllFilters(f) && !state.libraryId, "grid", function () { resetAll(); });
     addItem("收藏", state.facets ? state.facets.favorites : null, f.favorite === true, "star", function () { navFlag("favorite"); });
     addItem("破解版", state.facets ? state.facets.cracked : null, f.cracked === true, "bolt", function () { navFlag("cracked"); });
     addItem("缺封面", state.facets ? state.facets.missingPoster : null, f.missing === true, "image", function () { navFlag("missing"); });
@@ -4708,7 +4813,7 @@ svg { display: block; flex: none; }
       c.addEventListener("click", onClick);
       quickChipsEl.appendChild(c);
     }
-    addChip("全部", isAllFilters(f), function () { resetAll(); });
+    addChip("全部", isAllFilters(f) && !state.libraryId, function () { resetAll(); });
     addChip("收藏", f.favorite === true, function () { navFlag("favorite"); });
     addChip("破解", f.cracked === true, function () { navFlag("cracked"); });
     addChip("缺封面", f.missing === true, function () { navFlag("missing"); });
@@ -4729,6 +4834,8 @@ svg { display: block; flex: none; }
     state.filterQuery = "";
     filterSearch.value = "";
     state.draft = emptyFilters();
+    state.libraryId = "";
+    if (librarySelect) librarySelect.value = "";
     finishFilterChange(true);
   }
 
@@ -4753,6 +4860,18 @@ svg { display: block; flex: none; }
     loadItems(true);
   }
 
+  function applyLibraryFilter(value) {
+    var next = value === "" || value === null || value === undefined ? "" : Number(value);
+    if (next !== "" && (!isFinite(next) || next <= 0 || Math.floor(next) !== next)) return;
+    if (next === state.libraryId) {
+      if (librarySelect) librarySelect.value = next ? String(next) : "";
+      return;
+    }
+    state.libraryId = next;
+    if (librarySelect) librarySelect.value = next ? String(next) : "";
+    finishFilterChange(true);
+  }
+
   function buildItemsPath(offset) {
     var parts = ["limit=" + state.limit, "offset=" + offset];
     function add(key, value) {
@@ -4760,6 +4879,7 @@ svg { display: block; flex: none; }
       parts.push(encodeURIComponent(key) + "=" + encodeURIComponent(String(value)));
     }
     add("q", state.q);
+    add("libraryId", state.libraryId);
     var f = state.filters;
     add("type", typeFilterValue(f.type));
     add("state", f.state);
@@ -4800,13 +4920,13 @@ svg { display: block; flex: none; }
       var items = data.items || [];
       if (reset) clear(cardsEl);
       state.total = data.total || 0;
-      if (!state.q && activeFiltersCount() === 0) state.libraryTotal = state.total;
+      if (!state.q && activeFiltersCount() === 0 && !state.libraryId) state.libraryTotal = state.total;
       items.forEach(function (item) { cardsEl.appendChild(renderCard(item)); });
       state.offset += items.length;
       state.listLoaded = true;
       statusEl.textContent = "";
       if (state.total === 0) {
-        renderEmpty(Boolean(state.q) || activeFiltersCount() > 0);
+        renderEmpty(Boolean(state.q) || activeFiltersCount() > 0 || Boolean(state.libraryId));
       }
       moreBtn.disabled = false;
       moreBtn.textContent = "加载更多";
@@ -7651,8 +7771,12 @@ svg { display: block; flex: none; }
     finishFilterChange(true);
   });
   document.getElementById("reload").addEventListener("click", function () {
+    loadLibraries();
     loadFacets();
     finishFilterChange(false);
+  });
+  if (librarySelect) librarySelect.addEventListener("change", function () {
+    applyLibraryFilter(librarySelect.value);
   });
   moreBtn.addEventListener("click", function () {
     if (!state.loading) loadItems(false);
@@ -7704,6 +7828,7 @@ svg { display: block; flex: none; }
   updateFilterButton();
   updatePlayUi();
   loadCapabilities();
+  loadLibraries();
   renderNav();
   renderQuickChips();
   updateHeader();

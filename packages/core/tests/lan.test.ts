@@ -226,6 +226,7 @@ describe("路由与路径白名单", () => {
     expect(classifyLanRoute("/")).toEqual({ name: "page" });
     expect(classifyLanRoute("/index.html")).toEqual({ name: "page" });
     expect(classifyLanRoute("/api/items")).toEqual({ name: "api-items" });
+    expect(classifyLanRoute("/api/libraries")).toEqual({ name: "api-libraries" });
     expect(classifyLanRoute("/api/item")).toEqual({ name: "api-item" });
     expect(classifyLanRoute("/api/facets")).toEqual({ name: "api-facets" });
     expect(classifyLanRoute("/api/capabilities")).toEqual({ name: "api-capabilities" });
@@ -351,6 +352,135 @@ describe("手机页筛选参数与只读查询", () => {
     expect(parseLanFilters(new URLSearchParams("tags=a,b")).tags).toEqual(["a,b"]);
   });
 
+  test("libraryId: 只解析正整数, 非法/<=0 忽略, 与 q 互不混淆", () => {
+    expect(parseLanFilters(new URLSearchParams("libraryId=3"))).toEqual({ libraryId: 3 });
+    expect(parseLanFilters(new URLSearchParams("libraryId=03"))).toEqual({ libraryId: 3 });
+    expect(parseLanFilters(new URLSearchParams("q=ABC&libraryId=3&type=censored"))).toEqual({
+      q: "ABC",
+      libraryId: 3,
+      type: "censored",
+    });
+    for (const bad of ["0", "-1", "abc", "1.5", "1e2", "", " ", "3x", "999999999999999999999999"]) {
+      expect(parseLanFilters(new URLSearchParams(`libraryId=${encodeURIComponent(bad)}`))).toEqual({});
+    }
+    // q 里出现 libraryId=3 只是普通搜索词
+    const qOnly = parseLanFilters(new URLSearchParams("q=libraryId%3D3"));
+    expect(qOnly).toEqual({ q: "libraryId=3" });
+    expect(qOnly.libraryId).toBeUndefined();
+  });
+
+  test("按 libraryId 过滤: 两库各自返回本库条目, 多库条目各库都出现, 非法值忽略", async () => {
+    const root = await mkdtemp(join(tmpdir(), "kura-lan-library-"));
+    const rt = await openRuntime({ dataDir: join(root, "data") });
+    try {
+      const libA = createLibrary(rt.db, { name: "库1", root: join(root, "lib-a"), domain: "av" });
+      const libB = createLibrary(rt.db, { name: "库2", root: join(root, "lib-b"), domain: "av" });
+      for (const [number, title] of [
+        ["AAA-001", "仅库1"],
+        ["BBB-001", "仅库2"],
+        ["MMM-001", "双库"],
+      ] as const) {
+        rt.db.run("insert into items (number, content_type, title) values (?, 'censored', ?)", [number, title]);
+      }
+      const addFile = (libraryId: number, number: string, path: string) => {
+        rt.db.run(
+          "insert into media_files (path, library_id, number, size, mtime_ms) values (?, ?, ?, ?, ?)",
+          [path, libraryId, number, 1024, 1],
+        );
+      };
+      addFile(libA.id, "AAA-001", join(root, "lib-a", "AAA-001", "AAA-001.mp4"));
+      addFile(libB.id, "BBB-001", join(root, "lib-b", "BBB-001", "BBB-001.mp4"));
+      addFile(libA.id, "MMM-001", join(root, "lib-a", "MMM-001", "MMM-001.mp4"));
+      addFile(libB.id, "MMM-001", join(root, "lib-b", "MMM-001", "MMM-001.mp4"));
+
+      const query = (qs: string) => listLanItems(rt, new URLSearchParams(qs));
+      const all = query("");
+      expect(all.total).toBe(3);
+      expect(all.filters).toEqual({});
+
+      const inA = query(`libraryId=${libA.id}`);
+      expect(inA.filters).toEqual({ libraryId: libA.id });
+      expect(inA.total).toBe(2);
+      expect(inA.items.map((item) => item.key).sort()).toEqual(["AAA-001", "MMM-001"]);
+
+      const inB = query(`libraryId=${libB.id}`);
+      expect(inB.total).toBe(2);
+      expect(inB.items.map((item) => item.key).sort()).toEqual(["BBB-001", "MMM-001"]);
+
+      // 组合筛选与分页仍按库生效
+      const combo = query(`libraryId=${libA.id}&q=${encodeURIComponent("双库")}`);
+      expect(combo.total).toBe(1);
+      expect(combo.items[0]!.key).toBe("MMM-001");
+      const paged = query(`libraryId=${libA.id}&limit=1&offset=1`);
+      expect(paged.total).toBe(2);
+      expect(paged.items.length).toBe(1);
+
+      // 非法 libraryId 忽略 => 退回全部库
+      for (const bad of ["abc", "0", "-5", "1.5", ""]) {
+        const unfiltered = query(`libraryId=${encodeURIComponent(bad)}`);
+        expect(unfiltered.filters).toEqual({});
+        expect(unfiltered.total).toBe(3);
+      }
+      // 不存在的库 => 空结果, total 一致
+      const missing = query("libraryId=99999");
+      expect(missing.total).toBe(0);
+      expect(missing.items).toEqual([]);
+    } finally {
+      rt.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("/api/libraries: 鉴权/方法/最小字段/顺序, 不暴露 root", async () => {
+    const token = generateLanToken();
+    const root = await mkdtemp(join(tmpdir(), "kura-lan-libraries-"));
+    const rt = await openRuntime({ dataDir: join(root, "data") });
+    const info = await startLanServer(rt, { token, port: 48634, portAttempts: 1, host: "127.0.0.1" });
+    try {
+      const secretA = join(root, "SECRET-ROOT-A");
+      const secretB = join(root, "SECRET-ROOT-B");
+      const libA = createLibrary(rt.db, { name: "库 A", root: secretA, domain: "av" });
+      const libB = createLibrary(rt.db, { name: "库 B", root: secretB, domain: "video" });
+      // 按现有 listLibraries 顺序: sort_order 优先 (库 B=1 在 库 A=2 前)
+      rt.db.run("update libraries set sort_order = 2 where id = ?", [libA.id]);
+      rt.db.run("update libraries set sort_order = 1 where id = ?", [libB.id]);
+      const base = `http://127.0.0.1:${info.port}`;
+      const query = `token=${encodeURIComponent(token)}`;
+
+      // 无/错 token 404, 不泄露路由存在
+      expect((await fetch(`${base}/api/libraries`)).status).toBe(404);
+      expect((await fetch(`${base}/api/libraries?token=wrong`)).status).toBe(404);
+
+      const res = await fetch(`${base}/api/libraries?${query}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("application/json");
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      const body = (await res.json()) as Array<Record<string, unknown>>;
+      expect(body).toEqual([
+        { id: libB.id, name: "库 B", domain: "video", sortOrder: 1 },
+        { id: libA.id, name: "库 A", domain: "av", sortOrder: 2 },
+      ]);
+      const raw = JSON.stringify(body);
+      expect(raw).not.toContain("SECRET-ROOT");
+      expect(raw).not.toContain("root");
+      for (const entry of body) expect(entry).not.toHaveProperty("root");
+
+      const head = await fetch(`${base}/api/libraries?${query}`, { method: "HEAD" });
+      expect(head.status).toBe(200);
+      expect(Number(head.headers.get("content-length"))).toBeGreaterThan(0);
+      expect((await head.arrayBuffer()).byteLength).toBe(0);
+
+      const post = await fetch(`${base}/api/libraries?${query}`, { method: "POST" });
+      expect(post.status).toBe(405);
+      expect(post.headers.get("allow")).toBe("GET, HEAD");
+      expect((await fetch(`${base}/api/libraries?${query}`, { method: "PUT" })).status).toBe(405);
+    } finally {
+      await info.close();
+      rt.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("type=__untyped__ 转成 untyped 哨兵, 不设 type; 非法 type 仍忽略", () => {
     expect(LAN_UNTYPED_FILTER).toBe("__untyped__");
     expect(LAN_UNTYPED_LABEL).toBe("影视");
@@ -371,6 +501,30 @@ describe("手机页筛选参数与只读查询", () => {
     expect(parsed.tags?.[29]).toBe("tag-29");
     expect(parsed.actors).toEqual(["x".repeat(200)]);
     expect(parseLanFilters(new URLSearchParams("q=" + "q".repeat(250))).q).toBe("q".repeat(200));
+  });
+
+  test("远程播放页含媒体库筛选控件、libraryId 参数与 /api/libraries 调用", () => {
+    const html = renderLanPlayerPage("tok");
+    expect(html).toContain('id="library-bar"');
+    expect(html).toContain('id="library-filter"');
+    expect(html).toContain('aria-label="媒体库"');
+    expect(html).toContain("全部库");
+    expect(html).toContain("/api/libraries");
+    expect(html).toContain("function loadLibraries()");
+    expect(html).toContain('add("libraryId", state.libraryId);');
+    expect(html).toContain("libraryId: \"\"");
+    expect(html).toContain("function applyLibraryFilter(value)");
+    expect(html).toContain("renderEmpty(Boolean(state.q) || activeFiltersCount() > 0 || Boolean(state.libraryId))");
+    expect(html).toContain("切回全部库");
+    expect(html).toContain('librarySelect.addEventListener("change"');
+    expect(html).toContain('label: "媒体库: " + libraryNameFor(state.libraryId)');
+    // 页面里不引入外网资源
+    expect(html).not.toContain("http://");
+    expect(html).not.toContain("https://");
+    // 服务端 /lan 同一份页面也有该控件
+    const serverHtml = renderLanPlayerPage("tok", "server");
+    expect(serverHtml).toContain('id="library-filter"');
+    expect(serverHtml).toContain("/api/libraries");
   });
 
   test("facets 端点同样要求 token, 结构来自 itemFacets 且 limit 有上限", () => {
@@ -2497,6 +2651,7 @@ describe("PWA: 图标、manifest 与公开静态路由", () => {
 
       // 其它 API 无 token 仍 404, 路由存在性不泄漏
       expect((await fetch(`${base}/api/items`)).status).toBe(404);
+      expect((await fetch(`${base}/api/libraries`)).status).toBe(404);
       expect((await fetch(`${base}/api/item?key=ABC-123`)).status).toBe(404);
       expect((await fetch(`${base}/api/facets`)).status).toBe(404);
       expect((await fetch(`${base}/api/capabilities`)).status).toBe(404);

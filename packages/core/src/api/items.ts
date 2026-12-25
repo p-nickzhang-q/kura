@@ -72,14 +72,27 @@ function queryMulti(params: URLSearchParams, name: string): string[] | undefined
   return out.length > 0 ? out : undefined;
 }
 
+/** 解析 `libraryId`: 只接受正安全整数; 非法/<=0 忽略而不抛。 */
+export function parseLanLibraryId(params: URLSearchParams): number | undefined {
+  const raw = params.get("libraryId");
+  if (raw === null) return undefined;
+  const text = raw.trim();
+  if (!/^\d+$/.test(text)) return undefined;
+  const id = Number(text);
+  return Number.isSafeInteger(id) && id > 0 ? id : undefined;
+}
+
 /**
  * 解析 /api/items 的筛选参数, 非法值忽略而不报错 (手机端筛选面板的选项可能随库变化)。
  * `favorite=1` / `cracked=1` / `missing=poster`; `tags` 多选 AND, `actors` 多选 OR。
+ * `libraryId` 只接受正整数, 与 q 是各自独立的参数。
  */
 export function parseLanFilters(params: URLSearchParams): LanItemFilters {
   const filters: LanItemFilters = {};
   const q = queryText(params, "q");
   if (q) filters.q = q;
+  const libraryId = parseLanLibraryId(params);
+  if (libraryId !== undefined) filters.libraryId = libraryId;
   const type = queryText(params, "type");
   if (type === LAN_UNTYPED_FILTER) filters.untyped = true;
   else if (type && (CONTENT_TYPES as readonly string[]).includes(type)) filters.type = type;
