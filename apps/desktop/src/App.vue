@@ -8,6 +8,8 @@ import { subscribeKuraEvents } from "./composables/useKuraEvents";
 import AppTitleBar from "./components/AppTitleBar.vue";
 import TokenGate from "./components/TokenGate.vue";
 import PathPickerModal from "./components/PathPickerModal.vue";
+import CoverThumb from "./components/CoverThumb.vue";
+import { displayTitle, itemMetaLine, posterInitial } from "./components/itemPresentation";
 
 const api = inject(KURA_API_KEY)!;
 
@@ -2050,33 +2052,6 @@ async function jumpToPage(): Promise<void> {
     return;
   }
   await goPage(Math.round(target) - 1);
-}
-
-/**
- * 列表里的标题: 去掉开头的番号。
- *
- * 来源站给的标题常是「MIMK-182 住院期间…」, 但番号在左边那一列已经写了一遍,
- * 标题列又最缺宽度, 重复的这九个字符不如让给正文。
- */
-function displayTitle(item: KuraItem): string {
-  if (!item.title) return "未刮削";
-  const escaped = item.number.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const stripped = item.title.replace(new RegExp(`^${escaped}[\\s:：\\-–—|]*`, "i"), "");
-  // 标题如果就是番号本身 (没刮到真标题), 别把它清成空
-  return stripped || item.title;
-}
-
-/**
- * 海报墙占位卡片上那个大字。
- *
- * 不能直接 `.slice(0, 1)`: 《黑神话：悟空》的第一"字"是「《」, 放到 44px 就是个孤零零的
- * 书名号, 看着像渲染坏了。取第一个真正的字母 / 数字 / 汉字。
- */
-function posterInitial(item: KuraItem): string {
-  const match = displayTitle(item).match(/[\p{L}\p{N}]/u);
-  if (match) return match[0].toUpperCase();
-  // 标题全是符号时退回番号的第一个字符, 再不行给个占位符 —— 占位卡不能空着
-  return item.number.trim().slice(0, 1).toUpperCase() || "?";
 }
 
 /** 侧栏库名与路径重复时不显示路径 (库里叫"电影库", 路径尾巴也是它)。 */
@@ -4423,15 +4398,14 @@ async function testDmm(): Promise<void> {
                   :class="{ active: detailKey === item.key, picked: picked.includes(item.key) }"
                 >
                   <button type="button" class="poster-open" :title="displayTitle(item)" @click="openDetail(item)">
-                    <img
-                      v-if="item.coverUrl"
-                      :src="imageUrl(item.coverUrl) ?? undefined"
+                    <!-- 图 404 / 盘拔了也会回退到首字占位, 不再是裂图 -->
+                    <CoverThumb
+                      :src="imageUrl(item.coverUrl)"
                       :alt="displayTitle(item)"
-                      loading="lazy"
-                      decoding="async"
+                      :initial="posterInitial(item)"
+                      img-class="poster-img"
+                      blank-class="poster-blank"
                     />
-                    <!-- 没图: 拿标题首字当占位。画个灰框图标反而像出错 -->
-                    <span v-else class="poster-blank" aria-hidden="true">{{ posterInitial(item) }}</span>
                     <span class="poster-shade" aria-hidden="true" />
                     <!--
                       角标一列排在左上 (类型 / 破解 / 集数 / 锁); 右上角留给收藏星标,
@@ -4483,10 +4457,11 @@ async function testDmm(): Promise<void> {
                 </article>
               </div>
 
-              <table v-if="viewMode === 'list' && items.length > 0">
+              <table v-if="viewMode === 'list' && items.length > 0" class="items-table">
                 <thead>
                   <tr>
                     <th class="pick" />
+                    <th class="cover-col">封面</th>
                     <th
                       v-for="column in [
                         { field: 'number', label: '番号' },
@@ -4518,6 +4493,16 @@ async function testDmm(): Promise<void> {
                         type="checkbox"
                         :checked="picked.includes(item.key)"
                         @change="toggle(item.key)"
+                      />
+                    </td>
+                    <!-- 封面缩略图: 找片时先看图认片; 点击事件冒泡到整行打开详情, 不嵌套按钮 -->
+                    <td class="cover-cell">
+                      <CoverThumb
+                        :src="imageUrl(item.coverUrl)"
+                        :alt="displayTitle(item)"
+                        :initial="posterInitial(item)"
+                        img-class="list-cover"
+                        blank-class="list-cover list-cover-blank"
                       />
                     </td>
                     <td class="num-cell">
@@ -4556,6 +4541,10 @@ async function testDmm(): Promise<void> {
                         >
                           {{ item.episodeStats.bound }}/{{ item.episodeStats.declared }}
                         </span>
+                      </div>
+                      <!-- 识别信息: 日期 / 时长 / 标签 / 原文标题, 缺的项不占位 -->
+                      <div v-if="itemMetaLine(item)" class="title-meta" :title="itemMetaLine(item)">
+                        {{ itemMetaLine(item) }}
                       </div>
                     </td>
                     <td>
@@ -8064,6 +8053,52 @@ td.title-cell {
   min-width: 240px;
   max-width: 380px;
   white-space: normal;
+}
+
+/* 标题下的识别信息: 日期 / 时长 / 标签 / 原文标题, 一行截断, 完整内容看 title */
+.title-meta {
+  margin-top: 3px;
+  font-size: var(--fs-label);
+  line-height: 1.4;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 列表封面缩略图: 46×66 (2:3)。找片时先看图认片; 再小看不出人脸, 再大会把标题挤没。 */
+.items-table {
+  min-width: 680px;
+}
+
+th.cover-col,
+td.cover-cell {
+  width: 46px;
+  padding-right: 4px;
+}
+
+td.cover-cell {
+  max-width: 46px;
+  vertical-align: middle;
+}
+
+.list-cover {
+  display: block;
+  width: 46px;
+  height: 66px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  object-fit: cover;
+  background: var(--panel-2);
+}
+
+.list-cover-blank {
+  display: grid;
+  place-items: center;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text-faint);
+  background: linear-gradient(160deg, var(--panel-3), var(--panel));
 }
 
 /* 两行截断必须作用在单元格内部: 直接把 td 变成 -webkit-box 会让表格行高错乱 */

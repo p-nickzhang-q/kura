@@ -225,6 +225,8 @@ interface KuraItem {
   /** 影视条目才有: 集数角标。 */
   episodeStats?: KuraEpisodeStats;
   title?: string;
+  /** 翻译前/来源给的原文标题 (翻译过的条目 `title` 是中文, 这里留原文)。 */
+  titleOriginal?: string;
   plot?: string;
   release_date?: string;
   duration_min?: number;
