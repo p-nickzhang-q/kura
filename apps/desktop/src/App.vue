@@ -9505,13 +9505,3 @@ td.pick {
 
 </style>
 
-
-/* 「重新刮削」的结果紧跟按钮: 长页面里顶部那条提示没人看得到 */
-.scraped-note {
-  font-size: 12px;
-  line-height: 16px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 260px;
-}
