@@ -7,6 +7,9 @@
       content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data: kura-res: kura-file:"
     />
     <meta name="theme-color" content="#090B0F" />
+    <!-- 手机浏览器没有这行会按 ~980px 默认视口渲染整页再缩小的桌面布局 (主人截图反馈的就是它)。
+         Electron 桌面端不读 viewport meta, 加了不影响; 不锁 maximum-scale, 保留双指放大。 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
     <!-- 复用仓库现有的 Kura 应用图标 (apps/desktop/public 由 Vite 拷进 dist 根):
          相对路径让 Electron 的 loadFile 与浏览器 http://host/ 两种加载方式都能找到。 -->
     <link rel="icon" href="./favicon.ico" sizes="any" />

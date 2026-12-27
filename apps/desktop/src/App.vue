@@ -745,9 +745,25 @@ function applyToken(token: string): void {
 
 const selected = computed(() => libraries.value.find((library) => library.id === selectedId.value) ?? null);
 
+/* ---- 移动端窄屏: 侧栏抽屉 ----
+   ≤768px 时侧栏不再占位, 变成从左侧滑出的抽屉 (CSS 在文件末尾的窄屏断点里)。
+   isNarrow 用 matchMedia 跟踪而不只靠 CSS: 回到宽屏时要自动收起抽屉, 桌面窗口拉窄同理。 */
+const sideOpen = ref(false);
+/* 初始值直接问 matchMedia, 免得首帧按宽屏画一下再跳成抽屉 */
+const isNarrow = ref(window.matchMedia("(max-width: 768px)").matches);
+let narrowMql: MediaQueryList | null = null;
+
+function onNarrowChange(event: MediaQueryListEvent): void {
+  isNarrow.value = event.matches;
+  if (!event.matches) sideOpen.value = false;
+}
+
 onMounted(async () => {
   tabStripWheelEl = tabStripEl.value;
   tabStripWheelEl?.addEventListener("wheel", onTabStripWheel, { passive: false });
+  narrowMql = window.matchMedia("(max-width: 768px)");
+  isNarrow.value = narrowMql.matches;
+  narrowMql.addEventListener("change", onNarrowChange);
   window.addEventListener("pointerdown", onWindowPointerDown, true);
   // 渲染进程里的未捕获异常也显示出来 (以前只在 DevTools 里能看到)
   window.addEventListener("keydown", onKeydown);
@@ -830,6 +846,8 @@ onUnmounted(() => {
   stopTasksPolling();
   tabStripWheelEl?.removeEventListener("wheel", onTabStripWheel);
   tabStripWheelEl = null;
+  narrowMql?.removeEventListener("change", onNarrowChange);
+  narrowMql = null;
   window.removeEventListener("pointerdown", onWindowPointerDown, true);
   window.removeEventListener("keydown", onKeydown);
   unsubscribeEvents?.();
@@ -1286,6 +1304,11 @@ function onKeydown(event: KeyboardEvent): void {
     return;
   }
   if (event.key === "Escape") {
+    if (sideOpen.value) {
+      sideOpen.value = false;
+      event.preventDefault();
+      return;
+    }
     if (tabMenu.value) {
       closeTabMenu();
       event.preventDefault();
@@ -2572,6 +2595,8 @@ function selectLibrary(id: number | null): void {
   page.value = 0;
   picked.value = [];
   closeAllDetailTabs();
+  // 窄屏抽屉里选库后顺手收起, 不然抽屉盖着刚切过来的列表
+  sideOpen.value = false;
   // 选库当下就同步下拉, 不必等条目/待办那几路请求回来
   syncDimensionFromSelected();
   void onScopeChange();
@@ -3678,6 +3703,17 @@ async function testDmm(): Promise<void> {
   <AppTitleBar :busy="busy" :maximized="windowMaximized" />
   <main class="shell">
     <header class="top">
+      <!-- 窄屏下侧栏变抽屉, 汉堡按钮是唯一入口; 宽屏不渲染 -->
+      <button
+        v-if="isNarrow"
+        type="button"
+        class="side-toggle"
+        aria-label="打开媒体库侧栏"
+        :aria-expanded="sideOpen"
+        @click="sideOpen = !sideOpen"
+      >
+        ☰
+      </button>
       <!-- 品牌名在标题栏上, 这里只留规模; 版本/引擎/schema 是排障信息, 挪到了设置页 -->
       <span v-if="info" class="meta">条目 {{ info.items.toLocaleString() }} · 文件 {{ info.mediaFiles.toLocaleString() }}</span>
     </header>
@@ -3687,19 +3723,31 @@ async function testDmm(): Promise<void> {
     </div>
 
     <div class="body">
-      <aside class="side">
+      <aside class="side" :class="{ open: sideOpen }">
         <div class="side-head">
           <span>媒体库</span>
-          <button
-            class="ghost"
-            type="button"
-            aria-label="添加媒体库"
-            title="添加媒体库"
-            :disabled="busy"
-            @click="libMenu = !libMenu"
-          >
-            +
-          </button>
+          <span class="side-head-btns">
+            <button
+              v-if="isNarrow"
+              class="ghost side-close"
+              type="button"
+              aria-label="收起侧栏"
+              title="收起侧栏"
+              @click="sideOpen = false"
+            >
+              ✕
+            </button>
+            <button
+              class="ghost"
+              type="button"
+              aria-label="添加媒体库"
+              title="添加媒体库"
+              :disabled="busy"
+              @click="libMenu = !libMenu"
+            >
+              +
+            </button>
+          </span>
           <!-- 域决定识别方式、来源与模板, 建库时落定就改不了, 所以必须先选 -->
           <div v-if="libMenu" class="lib-menu" role="menu">
             <button type="button" role="menuitem" @click="addLibrary('av')">
@@ -3715,7 +3763,7 @@ async function testDmm(): Promise<void> {
         <ul class="libs" :class="{ 'is-dragging': dragId !== null }">
           <!-- 「全部库」不是真库, 只是把范围放宽: 扫描会挨个跑 -->
           <li :class="{ active: selectedId === null }">
-            <button type="button" class="lib" @click="selectedId = null; onScopeChange()">
+            <button type="button" class="lib" @click="selectedId = null; sideOpen = false; onScopeChange()">
               <strong>全部库</strong>
               <small>{{ libraries.length }} 个媒体库 · {{ info?.items ?? 0 }} 条</small>
             </button>
@@ -3865,6 +3913,8 @@ async function testDmm(): Promise<void> {
           </span>
         </p>
       </aside>
+      <!-- 窄屏抽屉打开时的遮罩: 点一下收起 (宽屏不渲染) -->
+      <div v-if="isNarrow && sideOpen" class="side-scrim" aria-hidden="true" @click="sideOpen = false" />
 
       <section class="main">
         <nav class="tabs">
@@ -9501,6 +9551,144 @@ td.pick {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+/* ---------------------------------------------------------------- 移动端窄屏
+   手机视口靠 index.html 的 viewport meta 补上 (没有它手机浏览器按 ~980px 默认
+   视口渲染整页再缩小, 就是主人截图里那个「桌面布局压缩到手机上」)。
+   这里 ≤768px: 侧栏变左侧抽屉, 顶栏/待办行/详情字段按窄宽重排。
+   桌面与网页共用这份 UI: 桌面窗口拉到 768px 以下同样得到抽屉布局, 口径一致。 */
+
+/* 汉堡/收起按钮只在窄屏出现; 宽屏下侧栏头部包裹层不参与布局, 保持原样 */
+.side-toggle,
+.side-close {
+  display: none;
+}
+
+.side-head-btns {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+@media (max-width: 768px) {
+  /* 顶栏只剩一行规模信息: 收紧边距, 把竖向空间让给内容 */
+  .top {
+    padding: 10px 12px;
+    gap: 10px;
+    align-items: center;
+  }
+
+  .side-toggle {
+    display: grid;
+    place-items: center;
+    align-self: center;
+    flex: none;
+    width: 38px;
+    height: 30px;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text);
+    font-size: 15px;
+    line-height: 1;
+  }
+
+  .side-close {
+    display: grid;
+    place-items: center;
+  }
+
+  .main {
+    padding: 10px 12px;
+    gap: 10px;
+  }
+
+  /* 侧栏 → 抽屉: 默认藏在画布外, .open 滑入; top 让位自绘标题栏 (36px, 与 .shell 一致) */
+  .side {
+    position: fixed;
+    z-index: 50;
+    top: 36px;
+    bottom: 0;
+    left: 0;
+    width: min(300px, 84vw);
+    background: var(--panel);
+    box-shadow: 16px 0 40px rgba(0, 0, 0, 0.5);
+    transform: translateX(-104%);
+    transition: transform 180ms var(--ease);
+  }
+
+  .side.open {
+    transform: translateX(0);
+  }
+
+  .side-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 45;
+    background: rgba(9, 11, 15, 0.55);
+  }
+
+  /* 待办行: 四列在窄屏挤不下, 改两行 —— 上: 序号+标题, 下: 数量+按钮 */
+  .todo-row {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      "step what"
+      "num  act";
+    row-gap: 10px;
+    padding: 12px;
+  }
+
+  .todo-step { grid-area: step; }
+  .todo-what { grid-area: what; }
+  .todo-num { grid-area: num; text-align: left; }
+  .todo-act { grid-area: act; }
+
+  /* 详情页: 单列, 海报在上字段在下; 字段行标签单独一行, 值/锁定/来源在下 */
+  .detail-body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    padding: 16px 12px 40px;
+  }
+
+  .detail-banner {
+    min-height: 180px;
+    padding: 12px 12px 16px;
+  }
+
+  .detail-fields li {
+    grid-template-columns: minmax(0, 1fr) 36px 64px;
+    grid-template-areas:
+      "label label label"
+      "value pin   from";
+    column-gap: 8px;
+  }
+
+  .detail-fields .label { grid-area: label; }
+  .detail-fields .value { grid-area: value; }
+  .detail-fields .pin { grid-area: pin; }
+  .detail-fields .from { grid-area: from; }
+
+  /* Ctrl K 面板: 宽屏固定 640px, 窄屏撑满留边 */
+  .palette-veil {
+    padding: 48px 12px 0;
+  }
+
+  .palette {
+    width: 100%;
+  }
+
+  /* 弹层留白收紧 */
+  .nfo-modal,
+  .lightbox {
+    padding: 12px;
+  }
+
+  /* 海报墙列距收紧一点: 窄屏下两列之间的缝隙不再那么宽 */
+  .poster-wall {
+    gap: 10px;
+  }
 }
 
 </style>
