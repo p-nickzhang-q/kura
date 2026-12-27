@@ -30,7 +30,7 @@ docker run -d --name kura-server \
   -v kura-data:/data \
   -v /volume1/video:/media \
   --restart unless-stopped \
-  kura-server:0.6.84
+  kura-server:latest
 ```
 
 - **端口**：容器内固定 `8080`，宿主映射建议 `48620:8080`（与桌面内嵌 LAN 默认端口同号，好记）。
