@@ -9,9 +9,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # bun 固定版本 (与本地开发一致): latest 曾拉到 1.5.0, 代理转发 URL 丢掉默认端口 :80 弄挂 proxy 测试
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: 1.3.10
+      # runner 镜像不再保证带 ffmpeg (ubuntu-26.04 起没有), 转码测试要显式装
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
