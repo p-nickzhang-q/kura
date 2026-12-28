@@ -3486,6 +3486,9 @@ async function makeFakeHardwareFfmpeg(
     "const logPath = process.env.KURA_HW_LOG || '';",
     "if (logPath) fs.appendFileSync(logPath, JSON.stringify({ args, hw, probe }) + '\\n');",
     "const mode = process.env.KURA_FAKE_HW_MODE || 'success';",
+    // 诊断日志: 记录每次 spawn 的模式/是否硬件/退出码, CI 失败时可直接定位 (KURA_HW_DEBUG_LOG)
+    "const dbg = process.env.KURA_HW_DEBUG_LOG || '';",
+    "function dbgLog(obj) { if (dbg) fs.appendFileSync(dbg, JSON.stringify(obj) + '\\n'); }",
     "if (probe) {",
     "  // 模拟同机软件基线与硬编候选的代表性探测耗时与输出; 120ms 基线 / 0ms NVENC / 20ms QSV",
     "  let delay = 0;",
@@ -3519,8 +3522,8 @@ async function makeFakeHardwareFfmpeg(
     "}",
     "function delegate(useSoftware) {",
     "  const c = spawn(real, useSoftware ? toSoftware(args) : args, { stdio: 'inherit' });",
-    "  c.on('error', () => process.exit(1));",
-    "  c.on('exit', (code) => process.exit(code == null ? 1 : code));",
+    "  c.on('error', (e) => { dbgLog({ delegate: useSoftware, err: String(e) }); process.exit(1); });",
+    "  c.on('exit', (code) => { dbgLog({ delegate: useSoftware, exit: code }); process.exit(code == null ? 1 : code); });",
     "}",
     "if (!hw) { delegate(false); } else if (mode === 'false-positive' || mode === 'qsv-slow') {",
     "  process.stderr.write('fake hardware init failed\\n');",
@@ -3528,9 +3531,11 @@ async function makeFakeHardwareFfmpeg(
     "} else if (mode === 'partial-fail') {",
     "  const sw = toSoftware(args);",
     "  const limit = Number(process.env.KURA_PARTIAL_BYTES || '4096');",
-    "  const c = spawn(real, sw, { stdio: ['ignore', 'pipe', 'ignore'] });",
+    "  const c = spawn(real, sw, { stdio: ['ignore', 'pipe', 'pipe'] });",
+    "  let errBuf = '';",
+    "  c.stderr.on('data', (d) => { errBuf += d.toString(); });",
     "  let sent = 0; let done = false;",
-    "  const finish = (code) => { if (done) return; done = true; try { c.kill('SIGKILL'); } catch (_) {} process.exit(code); };",
+    "  const finish = (code) => { if (done) return; done = true; dbgLog({ partial: true, code, sent, limit, err: errBuf.slice(-800) }); try { c.kill('SIGKILL'); } catch (_) {} process.exit(code); };",
     "  c.stdout.on('data', (chunk) => {",
     "    if (done) return;",
     "    if (sent < limit) {",
@@ -4414,6 +4419,8 @@ describe("阶段 4: 可选硬件转码真实 LAN 路由 (合成素材 + 受控�
 
   test("HLS 已发出完整段后硬编失败: 不在旧会话上续拼, 同一段序号重建软件会话且缓存隔离", async () => {
     if (!hasTools) return;
+    const dbgPath = join(root!, "hw-debug.log");
+    process.env.KURA_HW_DEBUG_LOG = dbgPath;
     const { wrapperPath, logPath } = await makeFakeHardwareFfmpeg(root!, "partial-fail", 300000);
     process.env.KURA_PARTIAL_HOLD_MS = "600";
     const setup = await setupOne(root!, "HW-HPART", [
@@ -4435,8 +4442,9 @@ describe("阶段 4: 可选硬件转码真实 LAN 路由 (合成素材 + 受控�
       await pl.text();
       // 600ms 后硬编在已产出至少一段后失败; 等待中的第 2 段请求应被安全重建的软件会话满足
       const seg2 = await fetchSegment(base, fileId, auth, 2);
-      // 非 200 时把响应正文带进断言, 方便在 CI 日志里直接看到失败原因 (例如 ffmpeg 8 下的转码错误)
-      expect(seg2.status, seg2.status === 200 ? undefined : `seg2 body: ${seg2.body.toString("utf8").slice(0, 500)}`).toBe(200);
+      // 非 200 时把响应正文与 wrapper 诊断日志带进断言, 方便在 CI 日志里直接定位
+      const dbgDump = seg2.status === 200 ? "" : ` | dbg: ${(await readFile(dbgPath, "utf8").catch(() => "")).slice(-1500)}`;
+      expect(seg2.status, `seg2 body: ${seg2.body.toString("utf8").slice(0, 300)}${dbgDump}`).toBe(200);
       expect(seg2.body[0]).toBe(0x47);
       expect(seg2.body.byteLength).toBeGreaterThan(1024);
       await writeBuffer(join(root!, "hpart-seg2.ts"), seg2.body);
