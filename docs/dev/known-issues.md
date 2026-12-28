@@ -392,3 +392,32 @@ NVENC/QSV/AMF；单项有界超时默认 3s，候选超时按 `min(3s, max(1s, 2
 输出异常、缓存去重、关闭配置不探测；真实 LAN 路由受控假 ffmpeg 覆盖 QSV 慢被拒后 HLS 只用 libx264、
 关闭配置零探测，既有硬编成功/假阳性/网页与 HLS 回退用例保持通过；全量 `bun test`、`pnpm typecheck`、
 桌面构建通过。未在真实 Windows 硬件上复测修复后的 QSV/NVENC；开发机 Linux 无真实 GPU。
+
+## 10. 安卓拖动进度后画面直接跳到片尾停住并误记「已看」 — ✅ 已修 (当前源码)
+
+**来源**: 主人报 (2026-12-28, Android 0.6.84+688, NAS 192.168.31.63)。多次出现, 都发生在拖动进度时;
+当天装了日志版 APK 后当场复现一次 (MIGD-443)。
+
+**现象**: 播放中快速连续拖动进度条 (本次会话 2 分钟内 64 次 seek), 某一次拖动后画面直接跳到片尾停住,
+条目被记成「已看」。
+
+**实测日志 (KuraPerf, 复现现场)**:
+- 最后一次 seek 目标 7005s / 总长 10371s (67%), `SEEK_APPLY` 后 `SEEK_FIRST_FRAME` 显示播放位置**正确落在目标**;
+- **50ms 后** libVLC 发出 `EndReached` —— 位置离片尾还差 56 分钟, 不可能是真播完;
+- 本地缓存代理 289 次取数请求全部 206, 无失败无截断, 排除代理侧;
+- App 收到 `EndReached` 按「播完」处理: `positionSec=duration` + `flushProgress(finished=true)` → 跳片尾 + 误记已看。
+
+**根因**: libVLC (`libvlc-all:3.7.0`, `:input-fast-seek`) 内核在快速连续 seek 下的竞态, 把 seek 后
+重缓冲误判为流结束。内核内部为何误报无源码级证据 (推测), 但「seek 成功落地 → 50ms 后假 EndReached」
+的时序在日志里是实锤。App 侧拖动映射/钳制/合并逻辑均无缺陷。
+
+**修法** (安卓端, `PlaybackLogic` + `PlayerController`):
+1. **假结束防护**: `EndReached` 到达时若「刚下发过 seek (3s 宽限) 且位置离片尾 >10s」判定为误报 —
+   不记已看、不跳片尾, 从当前位置 `beginNewPlayback` 恢复一次播放; 每次用户手势 (时间轴拖动/画面横拖)
+   只允许恢复一次, 防循环。
+2. **连续 seek 提交合并**: 拖动/横拖松手的提交若距上一次下发 <300ms, 并入最新目标, 窗口末只下发一次
+   (`SEEK_MERGED` 日志), 降低内核被连续轰炸的概率。暂停时合并中的目标锁定暂停意图, 不自动续播。
+
+**验收**: `PlaybackLogicTest.falseEndOnlyFiresRightAfterSeekAndFarFromEnd` 覆盖阈值/宽限期/非法输入
+(24 例全过); 真机日志版验证: 30 次 <300ms 连发只下发 10 次真实 seek, 全程无假结束; 正常 seek 落点不变。
+libVLC 内核误报本身无法从 App 侧根治, 防护是行为层兜底; 网页版 `<video>` 无此问题, 不涉及。

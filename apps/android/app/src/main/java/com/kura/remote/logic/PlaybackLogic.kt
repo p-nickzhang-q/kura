@@ -26,6 +26,13 @@ object PlaybackLogic {
     const val SEEK_COALESCE_MS = 200L
     const val SEEK_STEP_SEC = 10.0
 
+    /** 假结束防护 (known-issues 10): libVLC 快速连续 seek 会偶发误报 EndReached。 */
+    const val FALSE_END_TAIL_SEC = 10.0
+    const val FALSE_END_GRACE_MS = 3000L
+
+    /** 连续 seek 提交合并窗口: 拖动/横拖松手后的提交在窗口内合并成最新目标。 */
+    const val SEEK_COMMIT_MERGE_MS = 300L
+
     data class SeekIntentResult(
         val target: Double,
         val immediate: Boolean,
@@ -151,6 +158,24 @@ object PlaybackLogic {
         val tol = if (tolerance.isFinite() && tolerance > 0) tolerance else 0.0
         if (bufferedPosition - current <= tol * 2) return false
         return target >= current - tol && target <= bufferedPosition - tol
+    }
+
+    /**
+     * 假结束判定: 刚提交过 seek (宽限期内) 就收到「播放结束」, 但位置离片尾还远 ——
+     * 这是 libVLC 内核在快速连续 seek 下的误报 (seek 本身已落地), 不是真播完。
+     * 调用方据此不记已看/不跳片尾, 从当前位置恢复一次播放。
+     */
+    fun isFalseEnd(
+        positionSec: Double,
+        durationSec: Double,
+        msSinceLastSeek: Long,
+        tailSec: Double = FALSE_END_TAIL_SEC,
+        graceMs: Long = FALSE_END_GRACE_MS,
+    ): Boolean {
+        if (!durationSec.isFinite() || durationSec <= 0.0) return false
+        if (!positionSec.isFinite() || positionSec < 0.0) return false
+        if (msSinceLastSeek < 0L || msSinceLastSeek > graceMs) return false
+        return durationSec - positionSec > tailSec
     }
 
     /** 已看: 显式 finished=true, 或位置 >= 时长 * 0.95; 显式 false 不推翻 95% 兜底。 */

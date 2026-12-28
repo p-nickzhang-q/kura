@@ -38,6 +38,25 @@ class PlaybackLogicTest {
     }
 
     @Test
+    fun falseEndOnlyFiresRightAfterSeekAndFarFromEnd() {
+        // 刚提交过 seek 且离片尾还远 → 假结束 (MIGD-443 现场: 67% 处 50ms 后收到 EndReached)
+        assertTrue(PlaybackLogic.isFalseEnd(7005.0, 10371.0, 50L))
+        // 距上次 seek 超过宽限期 → 不是假结束 (真实播完场景)
+        assertFalse(PlaybackLogic.isFalseEnd(7005.0, 10371.0, PlaybackLogic.FALSE_END_GRACE_MS + 1L))
+        // 位置离片尾不到 10s → 真播完, 不拦
+        assertFalse(PlaybackLogic.isFalseEnd(10371.0 - 9.0, 10371.0, 50L))
+        // 阈值边界: 正好差 10s 不算
+        assertFalse(PlaybackLogic.isFalseEnd(10361.0, 10371.0, 50L))
+        // 无有效时长 / 非法位置 / 负宽限 → 不触发
+        assertFalse(PlaybackLogic.isFalseEnd(0.0, 0.0, 50L))
+        assertFalse(PlaybackLogic.isFalseEnd(Double.NaN, 100.0, 50L))
+        assertFalse(PlaybackLogic.isFalseEnd(10.0, 100.0, -1L))
+        // 宽限期边界内的两端
+        assertTrue(PlaybackLogic.isFalseEnd(10.0, 100.0, 0L))
+        assertTrue(PlaybackLogic.isFalseEnd(10.0, 100.0, PlaybackLogic.FALSE_END_GRACE_MS))
+    }
+
+    @Test
     fun resumableWindowIs5sToDurationMinus10s() {
         assertFalse(PlaybackLogic.isResumableProgress(null))
         assertFalse(PlaybackLogic.isResumableProgress(PlaybackProgress(4.9, 600.0, false, 1)))

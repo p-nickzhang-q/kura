@@ -219,6 +219,14 @@ class PlayerController(
     private var seekTimingStartedAt = 0L
     private var seekTimingTargetSec: Double? = null
     private var seekTimingLogged = false
+    /** 最近一次真正下发 seek 的时刻 (elapsedRealtime): 假结束防护的宽限期基准。 */
+    private var lastSeekApplyAtMs = 0L
+    /** 假结束防护: 每次用户手势 (时间轴拖动/画面横拖) 最多自动恢复一次, 防循环。 */
+    private var falseEndRecoveryUsed = false
+    /** 连续 seek 提交合并: 上一次提交后不足 SEEK_COMMIT_MERGE_MS 的提交并入最新目标, 窗口末提交一次。 */
+    private var commitSeekJob: Job? = null
+    private var commitSeekTarget: Double? = null
+    private var commitSeekWasPlaying = false
 
     /* ---------- 音频焦点 (libVLC 不自带 Android 音频焦点处理) ---------- */
 
@@ -974,6 +982,8 @@ class PlayerController(
             MediaPlayer.Event.Paused -> {
                 isPlaying = false
                 isBuffering = false
+                // 暂停时若还有合并中的 seek: 锁定暂停意图, 窗口末提交不会自动续播。
+                if (commitSeekTarget != null) commitSeekWasPlaying = false
                 KuraPerf.log(
                     "PAUSED",
                     "path=$path absPos=${KuraPerf.sec(currentAbsPosition())} t=+${sinceAttemptMs()}ms",
@@ -990,9 +1000,36 @@ class PlayerController(
             MediaPlayer.Event.EndReached -> {
                 isPlaying = false
                 isBuffering = false
+                val dur = currentDuration()
+                val pos = currentAbsPosition()
+                val sinceSeekMs =
+                    if (lastSeekApplyAtMs > 0L) SystemClock.elapsedRealtime() - lastSeekApplyAtMs else Long.MAX_VALUE
+                val guardFile = activeFile
+                if (!falseEndRecoveryUsed && guardFile != null &&
+                    PlaybackLogic.isFalseEnd(pos, dur, sinceSeekMs)
+                ) {
+                    // libVLC 快速连续 seek 后的假结束 (known-issues 10): seek 已落地、位置离片尾还远,
+                    // 不记已看不跳片尾, 从当前位置恢复一次播放 (每次手势只恢复一次, 防循环)。
+                    falseEndRecoveryUsed = true
+                    KuraPerf.log(
+                        "FALSE_END_GUARD",
+                        "path=$path pos=${KuraPerf.sec(pos)} duration=${KuraPerf.sec(dur)}" +
+                            " sinceSeekMs=$sinceSeekMs t=+${sinceAttemptMs()}ms",
+                    )
+                    ended = false
+                    beginNewPlayback(
+                        file = guardFile,
+                        startSec = pos,
+                        autoPlay = true,
+                        resetOverride = null,
+                        flushPrevious = false,
+                        keepAttempts = true,
+                        keepDurationSec = dur,
+                    )
+                    return
+                }
                 ended = true
                 playIntent = false
-                val dur = currentDuration()
                 if (dur > 0) positionSec = dur
                 KuraPerf.log("ENDED", "path=$path duration=${KuraPerf.sec(dur)} t=+${sinceAttemptMs()}ms")
                 flushProgress(force = true, finished = true)
@@ -1381,6 +1418,10 @@ class PlayerController(
         pendingSeekJob = null
         pendingSeekState.clear()
         pendingSeekPreview = null
+        // 未下发的合并提交也是待提交意图: 重开播/失败/离开/退后台等复位点一并丢弃。
+        commitSeekJob?.cancel()
+        commitSeekJob = null
+        commitSeekTarget = null
     }
 
     private fun schedulePendingSeek() {
@@ -1460,7 +1501,29 @@ class PlayerController(
             return
         }
         val resume = wasPlaying ?: playIntent
+        // 连续提交合并: 离上一次下发太近时不马上打内核, 并入最新目标等窗口末提交一次;
+        // 窗口过后重入 seekTo 时间距已满足, 自然落到真实下发。
+        val nowMs = SystemClock.elapsedRealtime()
+        if (lastSeekApplyAtMs > 0L && nowMs - lastSeekApplyAtMs < PlaybackLogic.SEEK_COMMIT_MERGE_MS) {
+            commitSeekTarget = clamped
+            commitSeekWasPlaying = resume
+            commitSeekJob?.cancel()
+            commitSeekJob = mainScope.launch {
+                delay(PlaybackLogic.SEEK_COMMIT_MERGE_MS)
+                val pending = commitSeekTarget
+                commitSeekTarget = null
+                if (pending != null) seekTo(pending, commitSeekWasPlaying)
+            }
+            KuraPerf.log(
+                "SEEK_MERGED",
+                "path=$activePath target=${KuraPerf.sec(clamped)} gapMs=${nowMs - lastSeekApplyAtMs}",
+            )
+            timelinePreview = null
+            showControls()
+            return
+        }
         val targetMs = VlcPlaybackPolicy.seekTimeMs(clamped, duration)
+        lastSeekApplyAtMs = SystemClock.elapsedRealtime()
         armSeekTiming(clamped)
         pushCachePosition(clamped, duration, "SEEK", force = true)
         if (!mediaReady || !pendingStartApplied) {
@@ -1529,6 +1592,7 @@ class PlayerController(
     }
 
     fun beginScrub(startAbs: Double, wasPlaying: Boolean) {
+        falseEndRecoveryUsed = false
         cancelPendingSeek()
         scrubStartAbs = startAbs
         scrubWasPlaying = wasPlaying
@@ -1588,6 +1652,7 @@ class PlayerController(
     fun beginTimelineDrag() {
         val duration = currentDuration()
         if (duration <= 0) return
+        falseEndRecoveryUsed = false
         cancelPendingSeek()
         val wasPlaying = playIntent && !ended && errorMessage == null
         // 按下/移动只更新预览, 不实际 seek; 松手时真实定位一次, 取消零次。
