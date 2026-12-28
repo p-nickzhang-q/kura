@@ -4435,7 +4435,8 @@ describe("阶段 4: 可选硬件转码真实 LAN 路由 (合成素材 + 受控�
       await pl.text();
       // 600ms 后硬编在已产出至少一段后失败; 等待中的第 2 段请求应被安全重建的软件会话满足
       const seg2 = await fetchSegment(base, fileId, auth, 2);
-      expect(seg2.status).toBe(200);
+      // 非 200 时把响应正文带进断言, 方便在 CI 日志里直接看到失败原因 (例如 ffmpeg 8 下的转码错误)
+      expect(seg2.status, seg2.status === 200 ? undefined : `seg2 body: ${seg2.body.toString("utf8").slice(0, 500)}`).toBe(200);
       expect(seg2.body[0]).toBe(0x47);
       expect(seg2.body.byteLength).toBeGreaterThan(1024);
       await writeBuffer(join(root!, "hpart-seg2.ts"), seg2.body);
