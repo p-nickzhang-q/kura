@@ -9,7 +9,7 @@ import { basename } from "node:path";
 import { normalizePathForMatch } from "../path-map";
 import { AppError, EXIT } from "../exit";
 import { CONTENT_TYPES, CONTENT_TYPE_LABEL, DOMAIN_LABEL } from "../domain/types";
-import { countItems, getItem, listItems, type ListItemOptions } from "../tasks/scrape";
+import { countItems, getItem, isItemSortField, listItems, type ItemSort, type ListItemOptions } from "../tasks/scrape";
 import { getPlaybackMap, summarizeItemPlayback, summarizeItemsPlayback, type PlaybackFileEntry } from "../playback";
 import {
   buildCopyCodecs,
@@ -83,6 +83,25 @@ export function parseLanLibraryId(params: URLSearchParams): number | undefined {
 }
 
 /**
+ * 解析 /api/items 的排序参数: `sort=<字段>` 或 `sort=<字段>:desc`。
+ * 字段只认 `SORT_COLUMNS` 白名单; 非法/未知值忽略 (保持默认排序), 不报错。
+ */
+export function parseLanSort(params: URLSearchParams): ItemSort | undefined {
+  const raw = params.get("sort");
+  if (raw === null) return undefined;
+  const text = raw.trim().toLowerCase();
+  if (!text) return undefined;
+  const parts = text.split(":");
+  if (parts.length > 2) return undefined;
+  const field = parts[0]!;
+  if (!isItemSortField(field)) return undefined;
+  const direction = parts[1];
+  if (direction === undefined || direction === "") return { field };
+  if (direction === "desc") return { field, desc: true };
+  return undefined;
+}
+
+/**
  * 解析 /api/items 的筛选参数, 非法值忽略而不报错 (手机端筛选面板的选项可能随库变化)。
  * `favorite=1` / `cracked=1` / `missing=poster`; `tags` 多选 AND, `actors` 多选 OR。
  * `libraryId` 只接受正整数, 与 q 是各自独立的参数。
@@ -118,9 +137,10 @@ export function parseLanFilters(params: URLSearchParams): LanItemFilters {
 
 export function listLanItems(rt: Runtime, params: URLSearchParams) {
   const filters = parseLanFilters(params);
+  const sort = parseLanSort(params);
   const limit = clampInt(params.get("limit"), 24, 1, 50);
   const offset = clampInt(params.get("offset"), 0, 0, 1_000_000);
-  const items = listItems(rt, { ...filters, limit, offset });
+  const items = listItems(rt, { ...filters, limit, offset, ...(sort ? { sort } : {}) });
   const total = countItems(rt, filters);
   return { items, total, limit, offset, filters };
 }
@@ -234,6 +254,8 @@ export interface ListItemsApiInput {
   filters: LanItemFilters;
   limit: number;
   offset: number;
+  /** 排序; 不给按默认(文件加入顺序倒序)。 */
+  sort?: ItemSort;
 }
 
 /**
@@ -241,8 +263,13 @@ export interface ListItemsApiInput {
  * 与旧 lan.ts 的 listApi 返回完全同形 (items/total/limit/offset)。
  */
 export async function listItemsApi(rt: Runtime, input: ListItemsApiInput): Promise<JsonValue> {
-  const { filters, limit, offset } = input;
-  const result = { items: listItems(rt, { ...filters, limit, offset }), total: countItems(rt, filters), limit, offset };
+  const { filters, limit, offset, sort } = input;
+  const result = {
+    items: listItems(rt, { ...filters, limit, offset, ...(sort ? { sort } : {}) }),
+    total: countItems(rt, filters),
+    limit,
+    offset,
+  };
   // 一页条目一次聚合 (media_files left join playback_progress), 不逐条查 SQL。
   const playback = summarizeItemsPlayback(
     rt,
@@ -263,12 +290,13 @@ export async function listItemsApi(rt: Runtime, input: ListItemsApiInput): Promi
   return { items: rows, total: result.total, limit: result.limit, offset: result.offset } as unknown as JsonValue;
 }
 
-/** 传输适配: 从 query 解析筛选与分页 (limit 1..50, offset 0..1e6), 调用 listItemsApi。 */
+/** 传输适配: 从 query 解析筛选、排序与分页 (limit 1..50, offset 0..1e6), 调用 listItemsApi。 */
 export async function listItemsApiFromQuery(rt: Runtime, params: URLSearchParams): Promise<JsonValue> {
   const filters = parseLanFilters(params);
+  const sort = parseLanSort(params);
   const limit = clampInt(params.get("limit"), 24, 1, 50);
   const offset = clampInt(params.get("offset"), 0, 0, 1_000_000);
-  return listItemsApi(rt, { filters, limit, offset });
+  return listItemsApi(rt, { filters, limit, offset, ...(sort ? { sort } : {}) });
 }
 
 /** GET /api/item?key= 的 service: 详情 + 文件列表 + 探测编码 + 播放进度; 不存在抛 404。 */

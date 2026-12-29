@@ -510,7 +510,8 @@ private fun LibraryGrid(
         item(span = { GridItemSpan(maxLineSpan) }) {
             TitleRow(library)
         }
-        val hasActiveChips = FilterQuery.isEmptyFiltered(library.q, library.filters, library.libraryId)
+        val hasActiveChips = FilterQuery.isEmptyFiltered(library.q, library.filters, library.libraryId) ||
+            library.filters.sort.isNotEmpty()
         if (hasActiveChips) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 ActiveFiltersRow(library)
@@ -669,6 +670,12 @@ private fun ActiveFiltersRow(library: LibraryState) {
     if (f.missing) {
         chips += "只看缺封面" to {
             library.filters = f.copy(missing = false)
+            library.finishFilterChange(true)
+        }
+    }
+    if (f.sort.isNotEmpty()) {
+        chips += "排序: ${FilterQuery.sortLabel(f.sort)}" to {
+            library.filters = f.copy(sort = "")
             library.finishFilterChange(true)
         }
     }

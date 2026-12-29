@@ -16,6 +16,7 @@ import {
   openRuntime,
   parseLanFilters,
   parseLanPlaybackPayload,
+  parseLanSort,
   planLanFileResponse,
   recordPlaybackApi,
   resolveItemImagePath,
@@ -83,6 +84,41 @@ describe("api service 层: 条目 / facets / capabilities", () => {
     expect(parseLanFilters(new URLSearchParams("type=__untyped__")).untyped).toBe(true);
     const missing = await listItemsApiFromQuery(rt, new URLSearchParams("studio=不存在"));
     expect((missing as unknown as { total: number }).total).toBe(0);
+  });
+
+  test("parseLanSort 只认白名单字段与 :desc; listItemsApiFromQuery 透传排序", async () => {
+    expect(parseLanSort(new URLSearchParams("sort=release"))).toEqual({ field: "release" });
+    expect(parseLanSort(new URLSearchParams("sort= release:desc "))).toEqual({ field: "release", desc: true });
+    expect(parseLanSort(new URLSearchParams("sort=number:DESC"))).toEqual({ field: "number", desc: true });
+    for (const bad of ["", "evil", "toString", "__proto__", "release:sideways", "release:desc:x", "release:"]) {
+      const expected = bad === "release:" ? { field: "release" } : undefined;
+      expect(parseLanSort(new URLSearchParams(`sort=${encodeURIComponent(bad)}`))).toEqual(expected);
+    }
+    expect(parseLanSort(new URLSearchParams(""))).toBeUndefined();
+
+    rt.db.run("insert into items (number, content_type, title, release_date) values (?, 'censored', ?, ?)", [
+      "BBB-002",
+      "片二",
+      "2020-01-01",
+    ]);
+    rt.db.run("insert into items (number, content_type, title, release_date) values (?, 'censored', ?, ?)", [
+      "CCC-003",
+      "片三",
+      "2024-01-01",
+    ]);
+    const list = async (qs: string) => {
+      const res = (await listItemsApiFromQuery(rt, new URLSearchParams(qs))) as unknown as {
+        items: { key: string }[];
+        total: number;
+      };
+      expect(res.total).toBe(3);
+      return res.items.map((item) => item.key);
+    };
+    // 空值(ABC-001 没发行日期)固定排最后, 与方向无关
+    expect(await list("sort=release&limit=10")).toEqual(["BBB-002", "CCC-003", "ABC-001"]);
+    expect(await list("sort=release:desc&limit=10")).toEqual(["CCC-003", "BBB-002", "ABC-001"]);
+    // 非法排序忽略 -> 默认排序 (最近加入在前); 这里只验证服务仍正常返回
+    expect((await list("sort=evil&limit=10")).length).toBe(3);
   });
 
   test("getItemApi 返回详情与文件列表; 不存在抛 AppError(NOT_FOUND)", async () => {

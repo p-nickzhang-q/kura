@@ -384,6 +384,11 @@ describe("服务端 HTTP: /healthz / token 门槛 / 只读播放", () => {
     // 非法 libraryId 忽略 -> 全部 3 条; 不会当成 q 搜索 (q 里搜不到 "libraryId=..." 之类)
     const allItems = await listFor("libraryId=abc&limit=50");
     expect(allItems.total).toBe(3);
+    // 排序参数同口径走 GET /api/items?sort=<字段>[:desc]
+    const sorted = await listFor("sort=number:desc&limit=50");
+    expect(sorted.items.map((item) => item.key)).toEqual(["MMM-001", "BBB-001", "ABC-001"]);
+    const badSort = await listFor("sort=evil&limit=50");
+    expect(badSort.total).toBe(3);
     const badZero = await listFor("libraryId=0&limit=50");
     expect(badZero.total).toBe(3);
     const qOnly = await listFor(`q=${encodeURIComponent("libraryId=3")}`);

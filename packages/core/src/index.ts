@@ -312,6 +312,7 @@ export {
   listLanItems,
   parseLanFilters,
   parseLanLibraryId,
+  parseLanSort,
 } from "./api/items";
 export { facetsApi, facetsApiFromQuery, listLanFacets } from "./api/facets";
 export type { FacetsApiInput } from "./api/facets";

@@ -41,6 +41,31 @@ class FiltersTest {
     }
 
     @Test
+    fun sortQueryAndCycleMatchWeb() {
+        assertEquals(
+            "/api/items?limit=24&offset=0&type=censored&sort=release%3Adesc",
+            FilterQuery.buildItemsQuery(Filters(type = "censored", sort = "release:desc"), "", 0, 24),
+        )
+        assertEquals("默认", FilterQuery.sortLabel(""))
+        assertEquals("发行日期 ↑", FilterQuery.sortLabel("release"))
+        assertEquals("发行日期 ↓", FilterQuery.sortLabel("release:desc"))
+        assertEquals("release:desc", FilterQuery.cycleSort("release", "release"))
+        assertEquals("", FilterQuery.cycleSort("release:desc", "release"))
+        assertEquals("number", FilterQuery.cycleSort("release:desc", "number"))
+        assertEquals(0, FilterQuery.activeFiltersCount(Filters(sort = "release:desc")))
+        assertTrue(FilterQuery.isAllFilters(Filters(sort = "release:desc")))
+        assertEquals(
+            listOf("number", "title", "studio", "release", "duration", "updated"),
+            FilterQuery.SORT_ORDER,
+        )
+        // 快捷筛选不清掉当前排序
+        assertEquals(
+            Filters(favorite = true, sort = "release:desc"),
+            FilterQuery.navFlag(Filters(sort = "release:desc"), "favorite"),
+        )
+    }
+
+    @Test
     fun titleMatchesWebPrecedence() {
         assertEquals("全部影片", FilterQuery.libraryTitle(Filters()))
         assertEquals("收藏", FilterQuery.libraryTitle(Filters(favorite = true, type = "censored")))

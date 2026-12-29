@@ -4115,6 +4115,10 @@ svg { display: block; flex: none; }
       <div id="f-type" class="chip-row"></div>
     </section>
     <section class="fgroup">
+      <h3>排序 <small>点字段切换 ↑↓，再点回到默认</small></h3>
+      <div id="f-sort" class="chip-row"></div>
+    </section>
+    <section class="fgroup">
       <h3>搜候选</h3>
       <input id="filter-search" class="fsearch" type="search" placeholder="搜片商 / 厂牌 / 系列 / 导演 / 标签 / 演员" autocomplete="off" aria-label="搜片商厂牌系列导演标签演员">
     </section>
@@ -4168,6 +4172,15 @@ svg { display: block; flex: none; }
   var UNTYPED_LABEL = "${LAN_UNTYPED_LABEL}";
   var TYPE_ART = { censored: "a", uncensored: "c", fc2: "f", chinese: "b", amateur: "d", western: "e", anime: "g", ugc: "h" };
   var STATE_LABEL = { unscraped: "未刮削", scraped: "已刮削", exhausted: "抓取失败" };
+  // 排序字段与桌面端表头 / itemOrderBy 白名单同口径; 默认(空串)=按文件加入顺序倒序。
+  var SORT_OPTIONS = [
+    { value: "number", label: "番号" },
+    { value: "title", label: "标题" },
+    { value: "studio", label: "片商" },
+    { value: "release", label: "发行日期" },
+    { value: "duration", label: "时长" },
+    { value: "updated", label: "更新时间" }
+  ];
   var MULTI_LIMIT = 30;
   var RATES = [1, 1.25, 1.5, 2];
 
@@ -4207,6 +4220,26 @@ svg { display: block; flex: none; }
     return !f.type && !f.state && !f.studio && !f.label && !f.series && !f.director &&
       f.tags.length === 0 && f.actors.length === 0 && !f.favorite && !f.cracked && !f.missing;
   }
+  function sortFieldOf(sort) {
+    return sort ? String(sort).split(":")[0] : "";
+  }
+  function sortIsDesc(sort) {
+    return String(sort || "").split(":")[1] === "desc";
+  }
+  function sortLabel(sort) {
+    if (!sort) return "默认";
+    var field = sortFieldOf(sort);
+    var label = field;
+    for (var i = 0; i < SORT_OPTIONS.length; i++) {
+      if (SORT_OPTIONS[i].value === field) { label = SORT_OPTIONS[i].label; break; }
+    }
+    return label + (sortIsDesc(sort) ? " ↓" : " ↑");
+  }
+  function cycleSort(current, field) {
+    if (current === field) return field + ":desc";
+    if (current === field + ":desc") return "";
+    return field;
+  }
 
   var state = {
     offset: 0,
@@ -4222,6 +4255,8 @@ svg { display: block; flex: none; }
     listScrollY: 0,
     filters: emptyFilters(),
     draft: emptyFilters(),
+    sort: "",
+    draftSort: "",
     facets: null,
     facetsLoading: false,
     facetsError: "",
@@ -4745,6 +4780,7 @@ svg { display: block; flex: none; }
     if (f.favorite) chips.push({ label: "只看收藏", remove: function () { f.favorite = false; } });
     if (f.cracked) chips.push({ label: "只看破解", remove: function () { f.cracked = false; } });
     if (f.missing) chips.push({ label: "只看缺封面", remove: function () { f.missing = false; } });
+    if (state.sort) chips.push({ label: "排序: " + sortLabel(state.sort), remove: function () { state.sort = ""; } });
     if (chips.length === 0) {
       activeFiltersEl.hidden = true;
       updateFilterButton();
@@ -4834,6 +4870,8 @@ svg { display: block; flex: none; }
     state.filterQuery = "";
     filterSearch.value = "";
     state.draft = emptyFilters();
+    state.sort = "";
+    state.draftSort = "";
     state.libraryId = "";
     if (librarySelect) librarySelect.value = "";
     finishFilterChange(true);
@@ -4892,6 +4930,7 @@ svg { display: block; flex: none; }
     if (f.favorite) add("favorite", "1");
     if (f.cracked) add("cracked", "1");
     if (f.missing) add("missing", "poster");
+    add("sort", state.sort);
     return "/api/items?" + parts.join("&");
   }
 
@@ -5095,6 +5134,21 @@ svg { display: block; flex: none; }
       }));
     });
 
+    var sortBox = document.getElementById("f-sort");
+    clear(sortBox);
+    sortBox.appendChild(optionChip("默认", null, !state.draftSort, function () {
+      state.draftSort = "";
+      renderFilterPanel();
+    }));
+    SORT_OPTIONS.forEach(function (option) {
+      var active = sortFieldOf(state.draftSort) === option.value;
+      var arrow = active ? (sortIsDesc(state.draftSort) ? " ↓" : " ↑") : "";
+      sortBox.appendChild(optionChip(option.label + arrow, null, active, function () {
+        state.draftSort = cycleSort(state.draftSort, option.value);
+        renderFilterPanel();
+      }));
+    });
+
     renderSingle("f-studio", facetList("studios"), f.studio, function (value) { f.studio = value; });
     renderSingle("f-label", facetList("labels"), f.label, function (value) { f.label = value; });
     renderSingle("f-series", facetList("series"), f.series, function (value) { f.series = value; });
@@ -5123,6 +5177,7 @@ svg { display: block; flex: none; }
 
   function openFilterPanel() {
     state.draft = cloneFilters(state.filters);
+    state.draftSort = state.sort;
     state.filterQuery = "";
     filterSearch.value = "";
     filterPanel.hidden = false;
@@ -7796,12 +7851,14 @@ svg { display: block; flex: none; }
   });
   document.getElementById("filter-clear").addEventListener("click", function () {
     state.draft = emptyFilters();
+    state.draftSort = "";
     state.filterQuery = "";
     filterSearch.value = "";
     renderFilterPanel();
   });
   document.getElementById("filter-apply").addEventListener("click", function () {
     state.filters = cloneFilters(state.draft);
+    state.sort = state.draftSort;
     closeFilterPanel();
     finishFilterChange(true);
   });

@@ -518,6 +518,11 @@ describe("手机页筛选参数与只读查询", () => {
     expect(html).toContain("切回全部库");
     expect(html).toContain('librarySelect.addEventListener("change"');
     expect(html).toContain('label: "媒体库: " + libraryNameFor(state.libraryId)');
+    // 排序组: 与桌面端字段同口径, 拼进 buildItemsPath, 记住当前排序
+    expect(html).toContain('id="f-sort"');
+    expect(html).toContain('add("sort", state.sort);');
+    expect(html).toContain("function cycleSort(current, field)");
+    expect(html).toContain('state.draftSort = state.sort;');
     // 页面里不引入外网资源
     expect(html).not.toContain("http://");
     expect(html).not.toContain("https://");

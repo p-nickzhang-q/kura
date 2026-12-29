@@ -20,6 +20,8 @@ data class Filters(
     val favorite: Boolean = false,
     val cracked: Boolean = false,
     val missing: Boolean = false,
+    /** 排序: 空串=默认(按文件加入顺序倒序); 否则 `<字段>` 或 `<字段>:desc`。 */
+    val sort: String = "",
 )
 
 data class TypeOption(val value: String, val count: Int?)
@@ -50,6 +52,36 @@ object FilterQuery {
         "scraped" to "已刮削",
         "exhausted" to "抓取失败",
     )
+
+    /** 排序字段 (与桌面端表头 / core SORT_COLUMNS 白名单同口径)。 */
+    val SORT_ORDER: List<String> = listOf("number", "title", "studio", "release", "duration", "updated")
+
+    val SORT_LABEL: Map<String, String> = linkedMapOf(
+        "number" to "番号",
+        "title" to "标题",
+        "studio" to "片商",
+        "release" to "发行日期",
+        "duration" to "时长",
+        "updated" to "更新时间",
+    )
+
+    fun sortFieldOf(sort: String): String = if (sort.isEmpty()) "" else sort.substringBefore(':')
+
+    fun sortIsDesc(sort: String): Boolean = sort.endsWith(":desc")
+
+    fun sortLabel(sort: String): String {
+        if (sort.isEmpty()) return "默认"
+        val field = sortFieldOf(sort)
+        val label = SORT_LABEL[field] ?: field
+        return label + if (sortIsDesc(sort)) " ↓" else " ↑"
+    }
+
+    /** 点字段 chips 的循环: 升序 → 降序 → 默认。 */
+    fun cycleSort(current: String, field: String): String = when (current) {
+        field -> "$field:desc"
+        "$field:desc" -> ""
+        else -> field
+    }
 
     fun typeLabel(value: String): String {
         if (value == UNTYPED_VALUE) return UNTYPED_LABEL
@@ -105,6 +137,7 @@ object FilterQuery {
         if (f.favorite) add("favorite", "1")
         if (f.cracked) add("cracked", "1")
         if (f.missing) add("missing", "poster")
+        add("sort", f.sort)
         return "/api/items?" + parts.joinToString("&")
     }
 
@@ -176,6 +209,7 @@ object FilterQuery {
             favorite = key == "favorite",
             cracked = key == "cracked",
             missing = key == "missing",
+            sort = current.sort,
         )
     }
 

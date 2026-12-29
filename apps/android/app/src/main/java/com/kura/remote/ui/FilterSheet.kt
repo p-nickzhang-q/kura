@@ -167,6 +167,22 @@ fun FilterSheet(
                     }
                 }
 
+                FilterGroup(title = "排序", hint = "点字段切换 ↑↓，再点回到默认") {
+                    ChipFlow {
+                        OptionChip("默认", null, draft.sort.isEmpty()) {
+                            draft = draft.copy(sort = "")
+                        }
+                        FilterQuery.SORT_ORDER.forEach { field ->
+                            val active = FilterQuery.sortFieldOf(draft.sort) == field
+                            val label = FilterQuery.SORT_LABEL[field] ?: field
+                            val arrow = if (active) (if (FilterQuery.sortIsDesc(draft.sort)) " ↓" else " ↑") else ""
+                            OptionChip(label + arrow, null, active) {
+                                draft = draft.copy(sort = FilterQuery.cycleSort(draft.sort, field))
+                            }
+                        }
+                    }
+                }
+
                 FilterGroup(title = "搜候选") {
                     KuraTextField(
                         value = query,

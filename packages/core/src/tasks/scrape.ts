@@ -713,7 +713,8 @@ const SORT_COLUMNS: Record<ItemSortField, string> = {
 const SORT_TEXT_FIELDS = new Set<ItemSortField>(["number", "title", "studio", "release"]);
 
 export function isItemSortField(value: string): value is ItemSortField {
-  return value in SORT_COLUMNS;
+  // 不用 `in`: 那会把 toString / __proto__ 这类继承属性也当成白名单字段。
+  return Object.prototype.hasOwnProperty.call(SORT_COLUMNS, value);
 }
 
 interface ItemOrderBy {
