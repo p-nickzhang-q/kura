@@ -104,7 +104,7 @@ Windows 桌面应用 + 面向 agent 的 CLI + 可选自托管服务端/网页版
 - **一份界面**：网页版与桌面端是同一份 Vue 构建产物（`KuraApi` 的 `ipc` / `http` 双传输）；`/lan?token=...` 是手机播放页。
 - **Android 零改动**：App 只需填 baseUrl + token；CLI 也能连同一个库（跨进程长任务租约锁，冲突返回可重试的退出码 `3` / HTTP 409）。
 - **迁移旧库**：`pathMappings` 把旧 Windows/桌面的逻辑路径映射到 Linux/NAS 挂载路径（库里永远存逻辑路径，不改数据库）；同路径挂载则零配置。
-- **镜像**：`registry.cn-hangzhou.aliyuncs.com/nickzhang/kura-server:latest`（始终取最新镜像，不锁版本号），AMD64，内置 `ffmpeg`/`ffprobe`；也可在仓库根自建：`docker build -f packages/server/Dockerfile -t kura-server:latest .`。
+- **镜像**：`registry.cn-hangzhou.aliyuncs.com/nickzhang/kura-server:latest`（始终取最新镜像，不锁版本号），多架构（AMD64 + ARM64），内置 `ffmpeg`/`ffprobe`；同一 tag、同一套拉法，Docker 会按机器架构自动选对应变体（想显式指定可加 `--platform linux/arm64` 或 `--platform linux/amd64`）；也可在仓库根自建：`docker build -f packages/server/Dockerfile -t kura-server:latest .`。
 
 **三步跑起来**：
 

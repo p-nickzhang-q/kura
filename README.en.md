@@ -251,7 +251,7 @@ Besides the desktop app and CLI, Kura has an **optional self-hosted server** ([A
 - **One UI**: the web UI is the same Vue build as the desktop app (`KuraApi` with `ipc` / `http` transports); `/lan?token=...` is the phone playback page.
 - **Android needs no changes**: the app just takes baseUrl + token. The CLI can open the same database too (cross-process lease lock for long tasks; conflicts return retryable exit code `3` / HTTP 409).
 - **Migrating an old library**: `pathMappings` maps logical paths from an old Windows/desktop library onto Linux/NAS mounts (the database always stores logical paths and is never rewritten); same-path mounts need no config.
-- **Image**: `registry.cn-hangzhou.aliyuncs.com/nickzhang/kura-server:latest` (always the newest image; no pinned version), AMD64, with `ffmpeg`/`ffprobe` built in. Or build it from the repo root: `docker build -f packages/server/Dockerfile -t kura-server:latest .`.
+- **Image**: `registry.cn-hangzhou.aliyuncs.com/nickzhang/kura-server:latest` (always the newest image; no pinned version), multi-arch (AMD64 + ARM64), with `ffmpeg`/`ffprobe` built in. Same tag and same commands; Docker picks the variant matching your machine (or pass `--platform linux/arm64` / `--platform linux/amd64` explicitly). Or build it from the repo root: `docker build -f packages/server/Dockerfile -t kura-server:latest .`.
 
 **Three steps**:
 

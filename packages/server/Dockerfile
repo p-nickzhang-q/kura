@@ -13,8 +13,11 @@
 # 媒体卷不做 chown (可能只读或属于宿主另一个 uid)。
 
 # ---------- build: 用 bun 打包服务端, 用 Vite 构建同一份渲染层产物 ----------
-FROM node:22-bookworm-slim AS build
-COPY --from=oven/bun:1 /usr/local/bin/bun /usr/local/bin/bun
+# 构建阶段固定跑在构建机架构 ($BUILDPLATFORM) 上: 产物是纯 JS 静态文件, 与目标架构无关;
+# 多架构构建 (amd64 + arm64) 时不必在模拟的 arm64 里跑 pnpm install / Vite。
+FROM --platform=$BUILDPLATFORM oven/bun:1 AS bun
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS build
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 RUN corepack enable
 WORKDIR /app
 
@@ -40,6 +43,7 @@ RUN pnpm --filter @kura/server build \
   && pnpm --filter @kura/desktop build:renderer
 
 # ---------- runtime: Node 22 + ffmpeg/ffprobe + setpriv (util-linux) ----------
+# 不带 --platform: 跟随目标平台 (多架构构建时每个平台各出一份, apt 装对应架构的 ffmpeg)。
 FROM node:22-bookworm-slim AS runtime
 # 版本与 schema 版本 (镜像元数据; 与 packages/server/src/version.ts、db/schema.ts 同步)
 ARG KURA_VERSION=0.6.84
